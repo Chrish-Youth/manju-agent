@@ -1,0 +1,46 @@
+# Local credentials and configuration (keep distributable examples).
+.env*
+!.env.example
+/config.json
+/config.local.json
+
+# Runtime data and user/generated assets.
+/data/
+/projects/
+/library/
+
+# Python environments, caches and build output.
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/build/
+/dist/
+/pip-*/
+/tmp*/
+*.log
+*.tmp
+
+# Model weights belong in the configured model directories.
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.gguf
+
+# Editor and operating-system files.
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+
+# Locally configured ComfyUI assets.
+/models/
+/workflow.png
+/comfy_nodes/manju_voice/bridge.json

@@ -1,0 +1,46 @@
+{
+  "kind": "video_upscale",
+  "api_workflow": "seedvr2-upscale.api.json",
+  "output_node": "save_video",
+  "output_kind": "video",
+  "capabilities": [
+    "video_upscale"
+  ],
+  "bindings": {
+    "source_video": [
+      {
+        "node_id": "source_video",
+        "input_name": "file",
+        "class_type": "LoadVideo"
+      }
+    ],
+    "multiplier": [
+      {
+        "node_id": "seedvr2/57",
+        "input_name": "resize_type.multiplier",
+        "class_type": "ResizeImageMaskNode"
+      }
+    ],
+    "seed": [
+      {
+        "node_id": "seedvr2/54",
+        "input_name": "seed",
+        "class_type": "KSampler"
+      }
+    ],
+    "split_latent": [
+      {
+        "node_id": "seedvr2/105",
+        "input_name": "value",
+        "class_type": "PrimitiveBoolean"
+      }
+    ],
+    "prefix": [
+      {
+        "node_id": "save_video",
+        "input_name": "filename_prefix",
+        "class_type": "SaveVideo"
+      }
+    ]
+  }
+}

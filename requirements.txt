@@ -1,0 +1,7 @@
+pydantic>=2.11,<3
+Pillow>=11,<13
+httpx>=0.28,<1
+dashscope>=1.27.7,<2
+websocket-client>=1.8,<2
+imageio-ffmpeg>=0.6,<1
+pywebview>=6.2.1,<7

@@ -1,0 +1,166 @@
+{
+  "kind": "image_to_video",
+  "api_workflow": "h3-ref2va-fine.api.json",
+  "output_node": "141",
+  "output_kind": "video",
+  "bindings": {
+    "aspect_ratio": [
+      {
+        "node_id": "146",
+        "input_name": "aspect_ratio",
+        "class_type": "ResolutionSelector"
+      }
+    ],
+    "megapixels": [
+      {
+        "node_id": "146",
+        "input_name": "megapixels",
+        "class_type": "ResolutionSelector"
+      }
+    ],
+    "prompt": [
+      {
+        "node_id": "143:131",
+        "class_type": "MiniMaxH3ReferenceToVideo",
+        "input_name": "prompt"
+      }
+    ],
+    "seed": [
+      {
+        "node_id": "143:129",
+        "input_name": "noise_seed",
+        "class_type": "RandomNoise"
+      }
+    ],
+    "duration": [
+      {
+        "node_id": "143:133",
+        "input_name": "value",
+        "class_type": "PrimitiveFloat"
+      }
+    ],
+    "prefix": [
+      {
+        "node_id": "141",
+        "input_name": "filename_prefix",
+        "class_type": "SaveVideo"
+      }
+    ],
+    "reference_1": [
+      {
+        "node_id": "agent_ref_1",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "reference_2": [
+      {
+        "node_id": "agent_ref_2",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "reference_3": [
+      {
+        "node_id": "agent_ref_3",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "reference_4": [
+      {
+        "node_id": "agent_ref_4",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "reference_5": [
+      {
+        "node_id": "agent_ref_5",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "reference_6": [
+      {
+        "node_id": "agent_ref_6",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "reference_7": [
+      {
+        "node_id": "agent_ref_7",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "reference_8": [
+      {
+        "node_id": "agent_ref_8",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "motion_1": [
+      {
+        "node_id": "agent_motion_1",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "motion_2": [
+      {
+        "node_id": "agent_motion_2",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ]
+  },
+  "capabilities": [
+    "ref2va"
+  ],
+  "profile": "fine",
+  "optional_media": {
+    "reference_1": {
+      "node_id": "143:131",
+      "input_name": "ref_images.ref_image_1"
+    },
+    "reference_2": {
+      "node_id": "143:131",
+      "input_name": "ref_images.ref_image_2"
+    },
+    "reference_3": {
+      "node_id": "143:131",
+      "input_name": "ref_images.ref_image_3"
+    },
+    "reference_4": {
+      "node_id": "143:131",
+      "input_name": "ref_images.ref_image_4"
+    },
+    "reference_5": {
+      "node_id": "143:131",
+      "input_name": "ref_images.ref_image_5"
+    },
+    "reference_6": {
+      "node_id": "143:131",
+      "input_name": "ref_images.ref_image_6"
+    },
+    "reference_7": {
+      "node_id": "143:131",
+      "input_name": "ref_images.ref_image_7"
+    },
+    "reference_8": {
+      "node_id": "143:131",
+      "input_name": "ref_images.ref_image_8"
+    },
+    "motion_1": {
+      "node_id": "143:131",
+      "input_name": "ref_videos.ref_video_1"
+    },
+    "motion_2": {
+      "node_id": "143:131",
+      "input_name": "ref_videos.ref_video_2"
+    }
+  }
+}

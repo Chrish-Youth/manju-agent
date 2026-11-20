@@ -1,0 +1,43 @@
+{
+  "kind": "text_to_image",
+  "api_workflow": "local-image.api.json",
+  "output_node": "9",
+  "output_kind": "image",
+  "bindings": {
+    "aspect_ratio": [
+      {
+        "node_id": "146",
+        "input_name": "aspect_ratio",
+        "class_type": "ResolutionSelector"
+      }
+    ],
+    "megapixels": [
+      {
+        "node_id": "146",
+        "input_name": "megapixels",
+        "class_type": "ResolutionSelector"
+      }
+    ],
+    "prompt": [
+      {
+        "node_id": "57:27",
+        "input_name": "text",
+        "class_type": "CLIPTextEncode"
+      }
+    ],
+    "seed": [
+      {
+        "node_id": "57:3",
+        "input_name": "seed",
+        "class_type": "KSampler"
+      }
+    ],
+    "prefix": [
+      {
+        "node_id": "9",
+        "input_name": "filename_prefix",
+        "class_type": "SaveImage"
+      }
+    ]
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "kind": "reference_image",
+  "capabilities": [
+    "reference_image"
+  ],
+  "output_node": "save",
+  "output_kind": "image",
+  "bindings": {
+    "prompt": [
+      {
+        "node_id": "positive",
+        "class_type": "TextEncodeQwenImageEditPlus",
+        "input_name": "prompt"
+      }
+    ],
+    "seed": [
+      {
+        "node_id": "sampler",
+        "class_type": "KSampler",
+        "input_name": "seed"
+      }
+    ],
+    "prefix": [
+      {
+        "node_id": "save",
+        "class_type": "SaveImage",
+        "input_name": "filename_prefix"
+      }
+    ],
+    "aspect_ratio": [
+      {
+        "node_id": "resolution",
+        "class_type": "ResolutionSelector",
+        "input_name": "aspect_ratio"
+      }
+    ],
+    "megapixels": [
+      {
+        "node_id": "resolution",
+        "class_type": "ResolutionSelector",
+        "input_name": "megapixels"
+      }
+    ],
+    "reference_1": [
+      {
+        "node_id": "ref1",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "reference_2": [
+      {
+        "node_id": "ref2",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ],
+    "reference_3": [
+      {
+        "node_id": "ref3",
+        "class_type": "LoadImage",
+        "input_name": "image"
+      }
+    ]
+  },
+  "optional_media": {
+    "reference_1": {
+      "node_id": "positive",
+      "input_name": "image1"
+    },
+    "reference_2": {
+      "node_id": "positive",
+      "input_name": "image2"
+    },
+    "reference_3": {
+      "node_id": "positive",
+      "input_name": "image3"
+    }
+  },
+  "optional_media_also": {
+    "reference_1": [{"node_id": "negative", "input_name": "image1"}],
+    "reference_2": [{"node_id": "negative", "input_name": "image2"}],
+    "reference_3": [{"node_id": "negative", "input_name": "image3"}]
+  },
+  "api_workflow": "reference-image.api.json"
+}

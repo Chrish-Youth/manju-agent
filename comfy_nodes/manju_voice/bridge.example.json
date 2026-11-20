@@ -1,0 +1,5 @@
+{
+  "root": "C:/path/to/manju-agent",
+  "python": "C:/path/to/manju-agent/.venv/Scripts/python.exe",
+  "port": 8189
+}

@@ -1,0 +1,91 @@
+{
+  "schema_version": "0.1",
+  "aliyun": {
+    "base_url": "",
+    "tts_ws_url": "",
+    "api_key_env": "DASHSCOPE_API_KEY",
+    "llm_model": "",
+    "llm_output_mode": "auto",
+    "shot_plan_max_tokens": 12000,
+    "tts_model": "",
+    "voices": {},
+    "timeout_seconds": 120,
+    "api_concurrency": 2,
+    "max_tts_characters_per_run": 10000
+  },
+  "comfyui": {
+    "base_url": "http://127.0.0.1:8188",
+    "poll_seconds": 2,
+    "job_timeout_seconds": 3600,
+    "image_workflow": "workflows/local-image.json",
+    "video_workflow": "workflows/local-video.json",
+    "reference_image_workflow": "workflows/reference-image.json",
+    "first_last_workflow": "workflows/h3-first-last.json",
+    "ref2va_workflow": "workflows/h3-ref2va.json",
+    "fine_video_workflow": "workflows/h3-fine.json",
+    "fine_first_last_workflow": "workflows/h3-first-last-fine.json",
+    "fine_ref2va_workflow": "workflows/h3-ref2va-fine.json",
+    "max_video_seconds": 8,
+    "aspect_ratio": "9:16",
+    "megapixels": 0.5
+  },
+  "media": {
+    "ffmpeg": "",
+    "ffprobe": "",
+    "font_file": "C:/Windows/Fonts/msyh.ttc",
+    "font_name": "Microsoft YaHei",
+    "width": 720,
+    "height": 1280,
+    "fps": 24,
+    "audio_sample_rate": 48000,
+    "dialogue_lead_seconds": 0.25,
+    "dialogue_gap_seconds": 0.15,
+    "dialogue_tail_seconds": 0.3,
+    "export_profile": "preview",
+    "native_audio_gain": 0.35,
+    "ambience_gain": 0.35,
+    "music_gain": 0.18
+  },
+  "upscale": {
+    "enabled": false,
+    "workflow": "workflows/seedvr2-upscale.json",
+    "multiplier": 2,
+    "split_latent": true
+  },
+  "quality": {
+    "enabled": false,
+    "vision_model": "",
+    "auto_repair": true,
+    "max_review_calls": 60,
+    "max_project_repairs": 8,
+    "video_enabled": false,
+    "video_auto_repair": false,
+    "max_video_review_calls": 20,
+    "max_video_repairs": 3,
+    "video_sampling": {"base_frames": 8, "max_frames": 20, "interval_frames": 5, "risk_window_seconds": 1, "max_extra_reviews": 1, "frame_width": 512},
+    "black_min_seconds": 0.5,
+    "asr_model": "",
+    "asr_max_calls": 0
+  },
+  "autonomy": {
+    "default_strategy": "autonomous",
+    "max_model_calls": 120,
+    "max_gpu_tasks": 60,
+    "max_repairs_per_problem": 2,
+    "max_repairs_per_shot": 4,
+    "max_episode_repairs": 20,
+    "max_runtime_seconds": 7200,
+    "max_cast_candidates": 2,
+    "max_evidence_reviews": 1,
+    "shot_concurrency": 2,
+    "allow_original_on_upscale_failure": true,
+    "allow_defective_delivery": false,
+    "estimated_model_call_cost": null
+  },
+  "limits": {
+    "max_shots": 30,
+    "max_jobs": 150,
+    "max_retries": 2,
+    "max_project_seconds": 600
+  }
+}

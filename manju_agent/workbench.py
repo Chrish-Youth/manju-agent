@@ -1,0 +1,1174 @@
+"""Local UI state; production stays in the existing asynchronous CLI worker."""
+from __future__ import annotations
+import base64
+from contextlib import closing
+import json
+import mimetypes
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+import httpx
+from .desktop import DesktopProject, DesktopWorker, DesktopWorkspace, frame_dimensions, read_script
+from .models import Plan, Settings
+from .references import import_asset,resolve,fingerprint,review_references
+from .routes import status as route_status
+from .comfy import ComfyClient
+from .media import artifact
+from .quality import ACCEPTED, context_for, run_id_for, technical_review
+from .video_quality import context_for as video_context, run_id_for as video_run_id
+from .upscale import policy as upscale_policy
+from .workflows import Workflow
+from .store import Store
+from .character_lock import enable as enable_cast, bind as bind_cast, make_lock, same_lock, look_request, shot_context, image_payload, input_map
+from .keyframe_edit import report_for, adopt
+from .util import AgentError, digest, file_hash, read_json, safe_error, write_json
+
+
+class Workbench:
+    def __init__(self, root: Path, *, worker_factory=DesktopWorker):
+        self.root = root.resolve()
+        self.workspace = DesktopWorkspace(self.root)
+        self.worker_factory = worker_factory
+        self.lock = self.workspace.lock
+        self.worker = self.thread = None
+        self.busy = False
+        self.logs, self.media = [], {}
+        self.error, self.phase, self.comfy = "", "等待剧本", "checking"
+        self.report, self.project, self.selected = None, None, 0
+        self.settings = Settings()
+        self.routes = {}
+        try:
+            self.settings = Settings.load(self.root)
+        except Exception as exc:
+            self.error = safe_error(exc)
+        self.routes=route_status(self.root,self.settings)
+        self.form = self.empty_form()
+        self.form["strategy"]=self.settings.autonomy.default_strategy
+        self._import_existing()
+        projects = self.workspace.history()
+        try:
+            draft = read_json(self.workspace.directory / "draft.json")
+            self.form.update({k: draft[k] for k in self.form if k in draft})
+            self.form["aspect"] = {"竖屏 9:16": "9:16", "横屏 16:9": "16:9", "方形 1:1": "1:1"}.get(self.form["aspect"], self.form["aspect"])
+            self.project = next((p for p in projects if p.project_id == draft.get("project_id")), None)
+        except (OSError, ValueError, TypeError):
+            pass
+        if not self.project and not self.form["story"] and projects:
+            self._select(next((p for p in projects if p.output_path), projects[0]))
+        elif self.project:
+            self.phase = self.project.stage
+            if "strategy" not in draft:self.form["strategy"]=self.project.production_strategy
+
+    @staticmethod
+    def empty_form():
+        return {"name": "我的漫剧", "story": "", "seconds": 30, "aspect": "9:16", "static_only": True,"strategy":"autonomous"}
+
+    def _rows(self, sql, args=()):
+        path = self.root / "data/state.db"
+        if not path.is_file():
+            return []
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
+                db.row_factory = sqlite3.Row
+                return [dict(row) for row in db.execute(sql, args)]
+        except sqlite3.Error:
+            return []
+
+    def _owned(self, path):
+        file = Path(path).resolve()
+        if not file.is_relative_to((self.root / "projects").resolve()):
+            raise AgentError("文件不属于当前工作区")
+        return file
+
+    def _import_existing(self):
+        known = {p.project_id for p in self.workspace.history()}
+        for row in self._rows("SELECT * FROM revisions"):
+            if row["project_id"] in known:
+                continue
+            try:
+                path = self._owned(row["path"])
+                plan = Plan.model_validate(read_json(path))
+                if plan.project_id != row["project_id"]:
+                    continue
+                source_story = path.parent / "story.txt"
+                text = source_story.read_text(encoding="utf-8") if source_story.is_file() else "\n".join([plan.title, *[s.description for s in plan.scenes], *[s.action for s in plan.shots], *[d.text for d in plan.dialogue]])
+                source = self.workspace.directory / "inputs" / (plan.project_id + ".txt")
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(text, encoding="utf-8")
+                output = ""
+                delivery_path = path.parent / "delivery.json"
+                if delivery_path.is_file():
+                    candidate = self._owned(read_json(delivery_path)["result"]["path"])
+                    if candidate.is_file():
+                        output = str(candidate)
+                seconds = plan.target_duration_seconds
+                width, height = frame_dimensions(plan.aspect_ratio, self.settings)
+                project = DesktopProject(plan.project_id, plan.title, digest([plan.title, text.strip(), seconds, plan.aspect_ratio]), str(source), seconds, plan.aspect_ratio, True, width, height, path.stat().st_mtime, path.stat().st_mtime, str(path), output, "制作完成" if output else "分镜就绪")
+                project.production_strategy=plan.production_strategy
+                if plan.production_strategy!="manual":project.static_only=all(s.workflow_kind=="text_to_image" for s in plan.shots)
+                self.workspace.save(project)
+            except (OSError, ValueError, KeyError, AgentError):
+                continue
+
+    def _select(self, project):
+        self.project = project
+        self.form = {"name": project.name, "story": Path(project.story_file).read_text(encoding="utf-8"), "seconds": project.seconds, "aspect": project.aspect, "static_only": project.static_only,"strategy":project.production_strategy}
+        self.selected = 0
+        self.phase, self.error, self.logs = project.stage, project.last_error, []
+
+    def save_draft(self):
+        write_json(self.workspace.directory / "draft.json", {**self.form, "project_id": self.project.project_id if self.project else ""})
+
+    def _plan(self):
+        if self.project and self.project.plan_path:
+            if isinstance(self.worker,DesktopWorker) and self.busy and self.project.production_strategy!="manual" and self.project.plan_path==self.worker.published_plan_path:
+                from .director import status
+                with closing(Store(self.root/"data/state.db")) as store:report=status(store,self.project.project_id)
+                if report and report.get("updated",0)>=self.worker.started_at and report.get("snapshot_path"):
+                    return Plan.model_validate(read_json(self._owned(report["snapshot_path"])))
+            return Plan.model_validate(read_json(self._owned(self.project.plan_path)))
+        return None
+
+    def _meta(self):
+        path = self.root / "projects" / self.project.project_id / "ui/director.json"
+        try:
+            value = read_json(path) if path.is_file() else {}
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_plan(self, plan):
+        self.settings.validate_plan(plan)
+        path = self.root / "projects" / plan.project_id / "ui" / ("plan-" + digest(plan.model_dump())[:20] + ".json")
+        write_json(path, plan.model_dump())
+        self.project.plan_path, self.project.output_path = str(path), ""
+        self.project.stage = "新版本待制作" if self.busy else "修改待制作"
+        if not self.busy:self.phase=self.project.stage
+        self.workspace.save(self.project)
+
+    def _asset(self, path, *, library_hash=None):
+        if not path:
+            return ""
+        try:
+            if library_hash is None:
+                file = self._owned(path)
+            else:
+                file = Path(path).resolve()
+                if not file.is_relative_to((self.root / "library").resolve()) or not file.is_file() or file_hash(file) != library_hash:
+                    self.media.pop(digest(str(file))[:32],None)
+                    return ""
+            if file.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".wav", ".mp3", ".mp4") or not file.is_file():
+                return ""
+            key = digest(str(file))[:32]
+            self.media[key] = file
+            return "/media/" + key
+        except (OSError, AgentError):
+            return ""
+
+    def snapshot(self):
+        with self.lock:
+            data=self._snapshot()
+            try: plan=self._plan()
+            except (AgentError,ValueError,OSError): plan=None
+            with closing(Store(self.root/"data/state.db")) as store:
+                from .director import status as director_status, settings_fingerprint
+                director=director_status(store,self.project.project_id) if self.project else None
+                data["director"]=director
+                data["review_preview"]=None
+                data["director_current"]=False
+                data["human_reviews"]=[]
+                if director and plan and director.get("snapshot_hash")==digest(plan.model_dump()):
+                    frozen=self.settings.model_copy(deep=True);frozen.media.width=self.project.width;frozen.media.height=self.project.height
+                    if director.get("settings_hash")==settings_fingerprint(frozen):
+                        data["director_current"]=True
+                        from .human_review import entries
+                        for item in entries(self.root,store,frozen,plan,director):
+                            def url_for(f):
+                                path=Path(f['path']).resolve()
+                                return self._asset(path,library_hash=f['sha256']) if path.is_relative_to((self.root/'library').resolve()) else self._asset(path)
+                            item['media']=url_for({"path":item['path'],"sha256":""}) if item.get('path') else ''
+                            item['frames']=[{**f,"url":url_for(f)} for f in item.get('frames',[])]
+                            item['references']=[{**f,"url":url_for(f)} for f in item.get('references',[])]
+                            data['human_reviews'].append({k:v for k,v in item.items() if k not in {'payload','files','scope_key','path'}})
+                        preview=director.get("review_preview")
+                        if director.get("result_state")=="needs_review":
+                            data["output"]=""
+                        if preview and preview.get("snapshot_hash")==digest(plan.model_dump()) and store.reusable(preview["job_id"]):
+                            path=Path(preview["path"])
+                            if path.is_file() and file_hash(path)==preview["sha256"]:
+                                data["review_preview"]={"url":self._asset(path),"ready":preview["ready"],"total":preview["total"],"review_only":True,"adopted":False}
+                        from .acceptance import current, output_sha
+                        from .contracts import requirements
+                        for shot,view in zip(plan.shots,data["shots"]):
+                            saved=director.get("stage_results",{}).get(shot.shot_id,{}).get("image",{})
+                            checked=store.assessment(saved.get("assessment",""))
+                            if checked and checked['status']=='accepted_manual' and checked.get('evidence',{}).get('human_review') and current(store,checked):
+                                selected=store.get(saved['job_id'])
+                                view.update(image=self._asset(selected['result']['path']),stale=False,director_assessment={'status':'accepted_manual','actor':'user','token':checked['token'],'verdict':{'summary':'人工审核通过；模型原结论保留。','issues':[]}},reference_input_map=selected['payload'].get('reference_input_map',[]))
+                            if checked and checked["status"] in {"accepted_agent","accepted_defective"} and current(store,checked) and checked["binding"]["job_id"]==saved.get("job_id"):
+                                review_job=store.get(checked["evidence"]["review_job"])
+                                context=review_job["payload"]["context"]
+                                refs=review_references(self.root,store,plan,shot)
+                                ids={c.character_id for c in shot.characters}
+                                refs={k:v for k,v in refs.items() if k in ids or any(k.startswith("outfit:"+cid+"/") for cid in ids)}
+                                expected_refs={k:{x:v.get(x) for x in ("asset_id","version","sha256","purpose","description")} for k,v in refs.items()}
+                                if store.reusable(review_job["job_id"]) and context["requirements"]==requirements(plan,shot,"image") and context["style"]==plan.style and context["references"]==expected_refs:
+                                    selected=store.get(saved["job_id"])
+                                    view.update(image=self._asset(selected["result"]["path"]),stale=False,director_assessment={"status":checked["status"],"actor":checked["actor"],"token":checked["token"],"verdict":checked["evidence"]["verdict"]},reference_input_map=selected["payload"].get("reference_input_map",[]))
+                            clip=director.get("shot_results",{}).get(shot.shot_id,{})
+                            if clip and store.reusable(clip["clip_job"]) and output_sha(store,clip["clip_job"])==clip["clip_sha256"]:
+                                selected=store.get(clip["clip_job"])
+                                view.update(clip=self._asset(selected["result"]["path"]),clip_duration=selected["result"]["duration"])
+                        data["image_count"]=sum(bool(v["image"] and not v["stale"]) for v in data["shots"])
+                if director and plan and director.get("snapshot_hash")==digest(plan.model_dump()) and director.get("result_state") in {"delivered","delivered_with_defects"}:
+                    frozen=self.settings.model_copy(deep=True);frozen.media.width=self.project.width;frozen.media.height=self.project.height
+                    if director.get("settings_hash")==settings_fingerprint(frozen) and store.reusable(director["delivery_job"]):
+                        try:
+                            bind_cast(self.root,store,plan,strict=True)
+                            data["output"]=self._asset(director["delivery"]["path"])
+                        except AgentError:pass
+                data["library"]=[{**item,"url":self._asset(item["path"],library_hash=item["sha256"])} for item in store.library()]
+            data["routes"]=self.routes
+            data["settings"]["generation"]=self.settings.comfyui.model_dump()
+            data["settings"]["media"]=self.settings.media.model_dump()
+            data["settings"]["upscale"]=self.settings.upscale.model_dump()
+            try: plan=self._plan()
+            except (AgentError,ValueError,OSError): plan=None
+            data["audio_tracks"]=[r.model_dump() for r in plan.audio_tracks] if plan else []
+            data["character_lock_enabled"] = bool(plan and plan.character_lock_enabled)
+            data["production_strategy"]=self.project.production_strategy if self.project else self.form["strategy"]
+            data["execution_plan_path"]=getattr(getattr(self.worker,"project",None),"plan_path","")
+            data["newer_draft_pending"]=bool(self.worker and self.project and self.project.plan_path!=getattr(self.worker,"published_plan_path",self.project.plan_path))
+            data["settings"]["autonomy"]=self.settings.autonomy.model_dump()
+            data["visual_identities"] = [i.model_dump() for i in plan.visual_identities] if plan else []
+            with closing(Store(self.root/"data/state.db")) as store:
+                _, data["casting_errors"] = bind_cast(self.root, store, plan, strict=False) if plan else (None, [])
+                data["problems"] = store.problem_records(plan.project_id if plan else self.project.project_id) if (plan or self.project) else []
+                data["pending_assessments"] = store.pending_assessments(plan.project_id) if plan else []
+                from .director import status
+                data["director"]=status(store,self.project.project_id) if self.project else None
+            from .story import issues_for, identity_proposals
+            try: data["planning_issues"] = issues_for(plan) if plan else []
+            except AgentError as exc: data["planning_issues"] = [exc.problem]
+            data["story_analysis"] = {"mode":"facts" if plan and plan.story_facts else "legacy_not_analyzed", "review":plan.semantic_review.model_dump() if plan and plan.semantic_review else None}
+            data["identity_proposals"] = identity_proposals(plan.story_facts) if plan and plan.story_facts else []
+            data["casting_ready"] = data["character_lock_enabled"] and not data["casting_errors"]
+            data["reference_targets"]={"character":[[c.character_id,c.name] for c in plan.characters],"outfit":[[o.outfit_id,c.name+" · "+o.description] for c in plan.characters for o in c.outfits],"scene":[[s.scene_id,s.description] for s in plan.scenes],"prop":[[p.prop_id,p.description] for p in plan.props]} if plan else {}
+            return data
+
+    def _snapshot(self):
+        with self.lock:
+            try:
+                plan = self._plan()
+            except (OSError, ValueError, AgentError) as exc:
+                plan = None
+                self.error = "保存的分镜无法读取：" + safe_error(exc)
+                self.phase = "需要处理"
+            shots, jobs, characters = [], [], []
+            export, image_count, voice_count = "", 0, 0
+            quality_gate = True
+            production_gate = True
+            if plan:
+                dimensions = frame_dimensions(plan.aspect_ratio, self.settings)
+                production_gate = (self.project.width, self.project.height) == dimensions
+                upscale_hash = ""
+                if self.settings.upscale.enabled:
+                    try:
+                        upscale_hash = Workflow(self.settings.local_path(self.root, self.settings.upscale.workflow)).hash
+                    except (AgentError, OSError, ValueError, KeyError, TypeError):
+                        pass
+                revision = digest(plan.model_dump())[:20]
+                rows = self._rows("SELECT * FROM jobs WHERE project_id=? ORDER BY updated DESC", (plan.project_id,))
+                latest = {}
+                for job in rows:
+                    key = (job["kind"], job["logical_id"])
+                    if key not in latest:
+                        job["payload"] = json.loads(job["payload"])
+                        job["result"] = json.loads(job["result"]) if job["result"] else {}
+                        latest[key] = job
+                current = self._rows("SELECT revision,path FROM revisions WHERE project_id=?", (plan.project_id,))
+                bound_jobs={r["job_id"] for r in self._rows("SELECT job_id FROM revision_jobs WHERE project_id=? AND revision=?",(plan.project_id,current[0]["revision"]))} if current else set()
+                matches = bool(current and current[0]["revision"] == revision)
+                # Older saved plans may omit fields added with defaults; compare normalized
+                # contents too so schema evolution does not hide an unchanged delivery.
+                if current and not matches:
+                    try:
+                        matches = Plan.model_validate(read_json(self._owned(current[0]["path"]))).model_dump() == plan.model_dump()
+                    except (OSError, ValueError, AgentError):
+                        pass
+                dialogue = {d.line_id: d for d in plan.dialogue}
+                meta = self._meta()
+                references = {r["character_id"]: json.loads(r["asset"]) for r in self._rows("SELECT character_id,asset FROM quality_references WHERE project_id=?", (plan.project_id,))}
+                with closing(Store(self.root/"data/state.db")) as store:
+                    video_reports=store.video_quality(plan.project_id,revision)
+                quality_rows = self._rows("SELECT q.shot_id,q.report FROM quality_runs q JOIN quality_bindings b ON b.run_id=q.run_id WHERE b.project_id=? AND b.revision=?", (plan.project_id, revision))
+                quality_reports = {r["shot_id"]: json.loads(r["report"]) for r in quality_rows}
+                for index, shot in enumerate(plan.shots):
+                    reference_error=""
+                    try:
+                        with closing(Store(self.root/"data/state.db")) as store:
+                            references=review_references(self.root,store,plan,shot)
+                            generation_refs=fingerprint(resolve(self.root,store,shot.image_references,media_type="image")) if shot.image_route=="reference" else []
+                    except AgentError as exc:
+                        reference_error=safe_error(exc);generation_refs=[]
+                    job = latest.get(("image", shot.shot_id), {})
+                    if plan.character_lock_enabled and not reference_error:
+                        try:
+                            simulated = job.get("payload", {}).get("simulated", False)
+                            w = None if simulated else Workflow(self.settings.local_path(self.root, self.settings.comfyui.reference_image_workflow if shot.image_route == "reference" else self.settings.comfyui.image_workflow))
+                            with closing(Store(self.root/"data/state.db")) as store:
+                                items = resolve(self.root, store, shot.image_references, media_type="image") if shot.image_route == "reference" else []
+                                expected_payload = image_payload(self.settings, plan, shot, w, items, simulated)
+                                expected_id = digest([plan.project_id, "image", shot.shot_id, digest(expected_payload)])[:32]
+                                job = store.get(expected_id)
+                        except (AgentError, OSError):
+                            pass
+                    payload = job.get("payload", {})
+                    image_url = self._asset(job.get("result", {}).get("path")) if job.get("state") == "succeeded" else ""
+                    fresh_image = bool(image_url and payload.get("prompt") == shot.positive_prompt and payload.get("seed") == shot.seed and payload.get("generation") == shot.generation and payload.get("aspect_ratio") == plan.aspect_ratio)
+                    fresh_image = fresh_image and not reference_error and payload.get("references",[])==generation_refs
+                    if plan.character_lock_enabled:
+                        try:
+                            w = Workflow(self.settings.local_path(self.root, self.settings.comfyui.reference_image_workflow if shot.image_route == "reference" else self.settings.comfyui.image_workflow)) if not payload.get("simulated") else None
+                            with closing(Store(self.root/"data/state.db")) as store:
+                                items = resolve(self.root, store, shot.image_references, media_type="image") if shot.image_route == "reference" else []
+                            fresh_image = fresh_image and payload == image_payload(self.settings, plan, shot, w, items, payload.get("simulated", False))
+                        except (AgentError, OSError):
+                            fresh_image = False
+                    quality = quality_reports.get(shot.shot_id) if self.settings.quality.enabled else None
+                    if quality:
+                        source_hash = job.get("result", {}).get("files", [{}])[0].get("sha256")
+                        expected_run = run_id_for(plan.project_id, shot.shot_id, job.get("job_id"), context_for(plan, shot, references), self.settings.quality, self.settings.aliyun.base_url, source_hash)
+                        if not fresh_image or quality["run_id"] != expected_run:
+                            quality = None
+                        elif quality["status"] in ACCEPTED:
+                            with closing(Store(self.root/"data/state.db")) as store:
+                                selected = store.get(quality["selected_job"])
+                                if (not store.reusable(job["job_id"]) or not store.reusable(selected["job_id"])
+                                        or quality.get("selected_sha256") != selected["result"]["files"][0]["sha256"]):
+                                    quality = None
+                    quality_view = None
+                    if quality:
+                        quality_view = {k: quality.get(k) for k in ("run_id", "status", "model", "note", "identity_checked", "selected_job")}
+                        quality_view["candidates"] = []
+                        for candidate in quality["candidates"]:
+                            candidate_rows = self._rows("SELECT * FROM jobs WHERE job_id=? AND project_id=?", (candidate["job_id"], plan.project_id))
+                            candidate_job = candidate_rows[0] if candidate_rows else {}
+                            result = json.loads(candidate_job["result"]) if candidate_job.get("result") else {}
+                            candidate_url = self._asset(result.get("path")) if candidate_job.get("state") == "succeeded" else ""
+                            quality_view["candidates"].append({**candidate, "image": candidate_url})
+                            if candidate["job_id"] == quality["selected_job"] and candidate_url and quality["status"] in ACCEPTED:
+                                image_url = candidate_url
+                        if quality["status"] not in ACCEPTED:
+                            quality_gate = False
+                    elif self.settings.quality.enabled:
+                        quality_gate = False
+                    editorial = None
+                    if plan.character_lock_enabled and fresh_image:
+                        with closing(Store(self.root/"data/state.db")) as store:
+                            if store.reusable(job["job_id"]):
+                                editorial = report_for(self.root, store, self.settings, plan, shot, job["job_id"], quality.get("selected_job") if quality else None, quality)
+                                editorial = {**editorial, "candidates": [{**c, "image": self._asset(store.get(c["job_id"])["result"]["path"]) if store.reusable(c["job_id"]) else ""} for c in editorial["candidates"]]}
+                                if editorial["status"] in {"accepted_manual","accepted_agent"}:
+                                    image_url = self._asset(store.get(editorial["selected_job"])["result"]["path"])
+                    if plan.character_lock_enabled and (not editorial or editorial["status"] not in {"accepted_manual","accepted_agent"}):
+                        quality_gate = False
+                    image_count += int(fresh_image)
+                    lines = []
+                    for lid in shot.dialogue_ids:
+                        line = dialogue[lid]
+                        job = latest.get(("tts", lid), {})
+                        audio_url = self._asset(job.get("result", {}).get("path")) if job.get("state") == "succeeded" else ""
+                        p = job.get("payload", {})
+                        fresh_voice = bool(audio_url and p.get("text") == line.text and p.get("generation") == line.generation and p.get("instructions") == line.emotion)
+                        voice_count += int(fresh_voice)
+                        lines.append({**line.model_dump(), "audio": audio_url if fresh_voice else "", "speaker": next(c.name for c in plan.characters if c.character_id == line.speaker_id)})
+                    clip_job = latest.get(("clip", shot.shot_id), {})
+                    clip = self._asset(clip_job.get("result", {}).get("path")) if matches and clip_job.get("job_id") in bound_jobs and clip_job.get("state") == "succeeded" else ""
+                    clip_payload = clip_job.get("payload", {})
+                    clip_media = clip_payload.get("media", {})
+                    clip_current = not clip_media or (clip_media.get("width"), clip_media.get("height")) == dimensions
+                    if clip_payload.get("is_video"):
+                        previous_policy = clip_payload.get("upscale", {"enabled": False})
+                        clip_current = clip_current and previous_policy == upscale_policy(self.settings) and clip_payload.get("upscale_generation", 0) == shot.upscale_generation
+                    if not clip_current:
+                        production_gate = False
+                        clip = ""
+                    clip_duration = clip_job.get("result", {}).get("duration") if clip else None
+                    if self.settings.quality.enabled:
+                        approved = quality and quality["status"] in ACCEPTED
+                        if approved and clip:
+                            selected_rows = self._rows("SELECT result FROM jobs WHERE job_id=?", (quality["selected_job"],))
+                            chosen = json.loads(selected_rows[0]["result"]) if selected_rows else {}
+                            chosen_hash = chosen.get("files", [{}])[0].get("sha256")
+                            clip_payload = clip_job.get("payload", {})
+                            source_hash = clip_payload.get("source_sha256")
+                            if clip_payload.get("is_video"):
+                                video = latest.get(("video", shot.shot_id), {})
+                                source_hash = video.get("payload", {}).get("keyframe_sha256") or video.get("payload", {}).get("first_frame_sha256")
+                            approved = bool(chosen_hash and source_hash == chosen_hash)
+                        if not approved:
+                            clip, clip_duration = "", None
+                    vqa=video_reports.get(shot.shot_id) if self.settings.quality.video_enabled else None
+                    if vqa:
+                        try:
+                            with closing(Store(self.root/"data/state.db")) as store:
+                                original=store.get(vqa["source_job"])
+                                expected=video_run_id(original["job_id"],video_context(plan,shot,original["payload"]),self.settings.quality,self.settings.aliyun.base_url,original["result"]["files"][0]["sha256"])
+                                if reference_error or expected!=vqa["run_id"] or not store.reusable(original["job_id"]) or vqa["status"] in ACCEPTED and (not store.reusable(vqa["selected_job"]) or vqa.get("selected_sha256")!=store.get(vqa["selected_job"])["result"]["files"][0]["sha256"]): vqa=None
+                        except (AgentError,KeyError): vqa=None
+                    if self.settings.quality.video_enabled and shot.workflow_kind!="text_to_image" and not self.project.static_only:
+                        if not vqa or vqa["status"] not in ACCEPTED:
+                            quality_gate=False;clip="";clip_duration=None
+                    if vqa:
+                        vqa={**vqa,"candidates":[{**c,"video":self._asset((json.loads(r[0]["result"]) if r and r[0]["result"] else {}).get("path"))} for c in vqa["candidates"] for r in [self._rows("SELECT result FROM jobs WHERE job_id=?",(c["job_id"],))]]}
+                    upscale_job = latest.get(("upscale", shot.shot_id), {})
+                    up_payload = upscale_job.get("payload", {})
+                    selected_video = (vqa or {}).get("selected_job") or latest.get(("video", shot.shot_id), {}).get("job_id")
+                    up_current = bool(self.settings.upscale.enabled and up_payload.get("source_job") == selected_video and up_payload.get("multiplier") == self.settings.upscale.multiplier and up_payload.get("split_latent") == self.settings.upscale.split_latent and up_payload.get("generation") == shot.upscale_generation and up_payload.get("workflow_hash") == upscale_hash and matches and upscale_job.get("job_id") in bound_jobs)
+                    upscale_view = {"state": upscale_job.get("state", "pending") if up_current else "pending", "current": up_current, "metrics": upscale_job.get("result", {}).get("upscale") if up_current else None}
+                    if clip_payload.get("is_video") and self.settings.upscale.enabled and (not up_current or upscale_job.get("state") != "succeeded" or clip_payload.get("source_job") != upscale_job.get("job_id")):
+                        production_gate = False
+                        clip, clip_duration = "", None
+                    prompt_job=latest.get(("video_prompt",shot.shot_id),{})
+                    compiled=prompt_job.get("result",{}).get("prompt","") if matches else ""
+                    shots.append({**shot.model_dump(), "upscale": upscale_view, "index": index + 1, "image": image_url, "stale": bool(image_url and not fresh_image), "clip": clip, "clip_duration": clip_duration, "quality": quality_view,"video_quality":vqa,"compiled_video_prompt":compiled,"reference_error":reference_error,"scene_description":next(s.description for s in plan.scenes if s.scene_id==shot.scene_id),"prop_descriptions":[p.description for p in plan.props if p.prop_id in shot.prop_ids], "lines": lines, "lighting": meta.get(shot.shot_id, {}).get("lighting", ""), "mood": meta.get(shot.shot_id, {}).get("mood", "")})
+                    shots[-1]["editorial"] = editorial
+                    shots[-1]["reference_input_map"] = payload.get("reference_input_map", []) if fresh_image else []
+                if matches and quality_gate and production_gate and self.project.output_path:
+                    export = self._asset(self.project.output_path)
+                characters = [c.model_dump() for c in plan.characters]
+                for character in characters:
+                    character["reference"] = self._asset(references.get(character["character_id"], {}).get("path"))
+                for job in latest.values():
+                    jobs.append({"kind": job["kind"], "id": job["logical_id"], "state": job["state"], "attempts": job["attempts"], "error": safe_error(RuntimeError(job["error"] or "")), "previous": not matches})
+            projects = [{"id": p.project_id, "name": p.name, "stage": p.stage, "seconds": p.seconds, "aspect": p.aspect} for p in self.workspace.history()]
+            phase = "画面质检待确认" if shots and plan.production_strategy=="manual" and self.settings.quality.enabled and not quality_gate and not self.busy and self.phase == "制作完成" else self.phase
+            return {"form": self.form.copy(), "plan_aspect": plan.aspect_ratio if plan else self.form["aspect"], "project_id": self.project.project_id if self.project else "", "busy": self.busy, "phase": phase, "error": self.error, "comfy": self.comfy, "shots": shots, "characters": characters, "selected": min(self.selected, max(0, len(shots)-1)), "output": export, "image_count": image_count, "voice_count": voice_count, "voice_total": len(plan.dialogue) if plan else 0, "projects": projects, "jobs": jobs, "logs": self.logs[-120:], "report": self.report, "settings": {"base_url": self.settings.aliyun.base_url, "tts_ws_url": self.settings.aliyun.tts_ws_url, "llm_model": self.settings.aliyun.llm_model, "tts_model": self.settings.aliyun.tts_model, "voices": self.settings.aliyun.voices.copy(), "quality": self.settings.quality.model_dump(), "comfy_url": self.settings.comfyui.base_url, "image_workflow": self.settings.comfyui.image_workflow, "video_workflow": self.settings.comfyui.video_workflow, "key_present": bool(os.environ.get(self.settings.aliyun.api_key_env)), "max_seconds": self.settings.limits.max_project_seconds}}
+
+    def save_settings(self, data):
+        """Edit only the exposed fields; preserve workflows, budgets and other configuration."""
+        allowed = {"base_url", "tts_ws_url", "llm_model", "tts_model", "voices", "comfy_url", "api_key", "quality","generation","media","upscale","autonomy"}
+        if set(data) - allowed:
+            raise AgentError("设置包含不支持的字段")
+        path = self.root / "config.json"
+        candidate = read_json(path) if path.is_file() else Settings().model_dump()
+        previous = path.read_bytes() if path.is_file() else None
+        candidate.setdefault("aliyun", {})
+        candidate.setdefault("comfyui", {})
+        for field in ("base_url", "tts_ws_url", "llm_model", "tts_model", "comfy_url"):
+            if field not in data:
+                continue
+            value = data[field]
+            if not isinstance(value, str) or len(value) > 2000 or any(c in value for c in "\r\n\x00"):
+                raise AgentError("模型或连接地址格式不正确")
+            value = value.strip()
+            if field in ("base_url", "tts_ws_url", "comfy_url"):
+                if field == "comfy_url" and not value:
+                    raise AgentError("请填写 ComfyUI 服务地址")
+                if value:
+                    try:
+                        url = urlsplit(value)
+                        schemes = ("ws", "wss") if field == "tts_ws_url" else ("http", "https")
+                        valid = url.scheme in schemes and url.hostname and not (url.username or url.password or url.query or url.fragment)
+                        url.port
+                    except ValueError:
+                        valid = False
+                    if not valid:
+                        raise AgentError("连接地址需要包含正确的协议与主机；密钥请填写在密钥栏")
+            target = candidate["comfyui"] if field == "comfy_url" else candidate["aliyun"]
+            target["base_url" if field == "comfy_url" else field] = value
+        if "voices" in data:
+            voices = data["voices"]
+            if not isinstance(voices, dict) or len(voices) > 200 or any(not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip() or len(k) > 200 or len(v) > 200 for k, v in voices.items()):
+                raise AgentError("音色映射需要由非空的角色名与音色 ID 组成")
+            candidate["aliyun"]["voices"] = voices
+        if "quality" in data:
+            if not isinstance(data["quality"], dict):
+                raise AgentError("画面质检设置格式不正确")
+            from .models import QualitySettings
+            QualitySettings.model_validate(data["quality"])
+            candidate["quality"] = {**candidate.get("quality",{}),**data["quality"]}
+        if "autonomy" in data:
+            from .models import AutonomySettings
+            if not isinstance(data["autonomy"],dict) or set(data["autonomy"])-set(AutonomySettings.model_fields):raise AgentError("自主预算含有不支持的字段")
+            candidate["autonomy"]={**candidate.get("autonomy",{}),**data["autonomy"]}
+            AutonomySettings.model_validate(candidate["autonomy"])
+        for group,fields in (("generation",{"image_workflow","video_workflow","reference_image_workflow","first_last_workflow","ref2va_workflow","fine_video_workflow","fine_first_last_workflow","fine_ref2va_workflow","max_video_seconds","megapixels"}),("media",{"width","height","export_profile","native_audio_gain","ambience_gain","music_gain"}),("upscale",{"enabled","workflow","multiplier","split_latent"})):
+            if group in data:
+                value=data[group]
+                if not isinstance(value,dict) or set(value)-fields:
+                    raise AgentError("生成路线或混音设置含有不支持的字段")
+                if group == "media" and ("width" in value) != ("height" in value):
+                    raise AgentError("请同时设置成片宽度和高度")
+                target="comfyui" if group=="generation" else group
+                candidate[target]={**candidate.get(target,{}),**value}
+        updated = Settings.model_validate(candidate)
+        key = data.get("api_key", "")
+        if not isinstance(key, str) or (key and not re.fullmatch(r"[A-Za-z0-9_.-]{8,512}", key)):
+            raise AgentError("API 密钥格式不正确，请只粘贴密钥内容")
+        env_path = self.root / ".env"
+        env_content = None
+        if key:
+            name = updated.aliyun.api_key_env
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                raise AgentError("密钥变量名不正确，请修复本机配置")
+            lines = env_path.read_text(encoding="utf-8-sig").splitlines() if env_path.is_file() else []
+            lines = [line for line in lines if line.strip().split("=", 1)[0].strip() != name]
+            env_content = "\n".join([*lines, f"{name}={key}", ""])
+        write_json(path, candidate)
+        try:
+            if env_content is not None:
+                temporary = env_path.with_suffix(".env.tmp")
+                try:
+                    temporary.write_text(env_content, encoding="utf-8")
+                    os.replace(temporary, env_path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                os.environ[updated.aliyun.api_key_env] = key
+        except OSError:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(previous)
+            raise AgentError("密钥未能保存，请检查本机文件权限；设置未更新") from None
+        self.settings = updated
+        self.report = None
+        self.comfy = "checking"
+        threading.Thread(target=self.check_connection, name="comfy-settings-check", daemon=True).start()
+
+    def _emit(self, kind, value):
+        with self.lock:
+            if kind == "phase":
+                self.phase = value
+            elif kind == "log":
+                self.logs.append(value)
+                if "] image_review" in value:
+                    self.phase = "正在检查关键帧"
+                elif "] image_candidate" in value:
+                    self.phase = "正在修复关键帧"
+                if value.startswith(("[开始]", "[恢复]")):
+                    for key, phase in (("] export", "正在合成成片"), ("] clip", "正在生成运镜片段"), ("] upscale", "正在放大已确认视频"), ("] video", "正在生成动态视频")):
+                        if key in value:
+                            self.phase = phase
+                            break
+            elif kind == "checked":
+                self.report = value
+                report = value.get("report") or {}
+                self.comfy = "connected" if report.get("comfyui", {}).get("reachable") else "disconnected"
+                if report.get("routes"): self.routes=report["routes"]
+                if self.worker and self.worker.action == "doctor":
+                    self.phase = "环境检查通过" if value.get("ok") else "环境需要处理"
+            elif kind == "complete":
+                self.phase = "角色定妆待确认" if value.get("character_confirmation") else "整集关键帧待确认" if value.get("awaiting_keyframe_confirmation") else "分镜就绪" if value.get("plan_only") else "整集关键帧就绪" if value.get("keyframes_only") else "制作完成"
+                if value.get("result_state")=="needs_review":self.phase="审片预览就绪 · 有镜头待处理" if value.get("review_preview") else "独立工作已保存 · 有镜头待处理"
+                if value.get("newer_draft_pending"):self.phase="执行快照已完成 · 新版本待制作"
+                self.error = ""
+            elif kind in ("failed", "stopped", "paused"):
+                self.phase = "已暂停" if kind=="paused" else "已停止" if kind == "stopped" else "需要处理"
+                self.error = (value or "") if kind=="failed" else ""
+            elif kind == "finished":
+                self.busy = False
+                self.worker = None
+                self.save_draft()
+
+    def check_connection(self):
+        try:
+            response = httpx.get(self.settings.comfyui.base_url.rstrip("/") + "/system_stats", timeout=3, trust_env=False)
+            connected = response.status_code == 200 and isinstance(response.json(), dict)
+        except Exception:
+            connected = False
+        with self.lock:
+            self.comfy = "connected" if connected else "disconnected"
+        client=ComfyClient(self.settings.comfyui,None) if connected else None
+        try:
+            routes=route_status(self.root,self.settings,client)
+            with self.lock: self.routes=routes
+        finally:
+            if client: client.close()
+
+    def edit_shot(self, data):
+        plan = self._plan()
+        if not plan:
+            raise AgentError("请先生成分镜")
+        shot = next((s for s in plan.shots if s.shot_id == data.get("shot_id")), None)
+        if not shot:
+            raise AgentError("镜头不存在")
+        before = plan.model_dump()
+        original_framing = shot.framing
+        meta = self._meta()
+        previous = meta.get(shot.shot_id, {})
+        base = previous.get("base_prompt", shot.positive_prompt)
+        for field in ("framing", "camera", "action", "positive_prompt"):
+            if field in data:
+                value = str(data[field]).strip()
+                if len(value) > 6000:
+                    raise AgentError("镜头描述过长")
+                setattr(shot, field, value)
+                if field == "positive_prompt":
+                    base = value
+        editable={"characters","video_prompt","image_route","image_references","workflow_kind","video_mode","video_references","end_frame","end_frame_prompt","native_audio","allow_native_dialogue","soundscape","music_prompt","prop_ids"}
+        update={k:data[k] for k in editable if k in data}
+        if update:
+            from .models import Shot, ShotCharacter
+            updated=Shot.model_validate({**shot.model_dump(),**update})
+            for key in update: setattr(shot,key,getattr(updated,key))
+            with closing(Store(self.root/"data/state.db")) as store:
+                resolve(self.root,store,shot.image_references,media_type="image")
+                resolve(self.root,store,shot.video_references)
+                if shot.end_frame: resolve(self.root,store,[shot.end_frame],media_type="image")
+        if "duration" in data:
+            shot.estimated_duration_seconds = float(data["duration"])
+        lighting = str(data.get("lighting", previous.get("lighting", ""))).strip()[:100]
+        mood = str(data.get("mood", previous.get("mood", ""))).strip()[:100]
+        if shot.framing != original_framing or lighting != previous.get("lighting", "") or mood != previous.get("mood", "") or "positive_prompt" in data:
+            notes = (["景别：" + shot.framing] if shot.framing else []) + (["光线：" + lighting] if lighting else []) + (["情绪：" + mood] if mood else [])
+            shot.positive_prompt = base + ("\n导演设定：" + "；".join(notes) if notes else "")
+        edited = {line["line_id"]: line for line in data.get("lines", [])}
+        for line in plan.dialogue:
+            if line.line_id in shot.dialogue_ids and line.line_id in edited:
+                line.text = str(edited[line.line_id].get("text", line.text)).strip()
+        plan = Plan.model_validate(plan.model_dump())
+        with closing(Store(self.root/"data/state.db")) as store:
+            plan, _ = bind_cast(self.root, store, plan, strict=False)
+        self.settings.validate_plan(plan)
+        if plan.model_dump() != before:
+            prior=next(s for s in before["shots"] if s["shot_id"]==shot.shot_id)
+            if shot.workflow_kind!="text_to_image" and (prior["workflow_kind"]=="text_to_image" or prior.get("video_mode","first_frame")!=shot.video_mode):
+                self.project.static_only=self.form["static_only"]=False
+            plan.source_revision += 1
+            self._save_plan(plan)
+        meta[shot.shot_id] = {"base_prompt": base, "lighting": lighting, "mood": mood}
+        write_json(self.root / "projects" / plan.project_id / "ui/director.json", meta)
+
+    def human_review_action(self,data):
+        from .human_review import decide
+        from .director import status,settings_fingerprint
+        plan=self._plan()
+        if not plan:raise AgentError("请先打开项目分镜")
+        settings=self.settings.model_copy(deep=True)
+        settings.media.width=self.project.width;settings.media.height=self.project.height
+        with closing(Store(self.root/'data/state.db')) as store:
+            report=status(store,plan.project_id)
+            if not report or report.get('settings_hash')!=settings_fingerprint(settings):raise AgentError("制作配置已改变，请继续制作更新检查依据后再审核")
+            accepted,item=decide(self.root,store,settings,plan,report,data.get('review_id'),data.get('decision'),data.get('note',''))
+        if data['decision']=='reject':
+            shot=next(s for s in plan.shots if s.shot_id==item['shot_id'])
+            shot.generation+=1
+            shot.seed=(shot.seed+1)%(2**63-1)
+            plan.source_revision+=1
+            self._save_plan(plan)
+            self.phase='人工不通过 · 该镜头待重做'
+        else:self.phase='人工通过已保存 · 待继续制作'
+        self.project.stage=self.phase;self.project.last_error=self.error='';self.project.output_path=''
+        self.workspace.save(self.project)
+
+    def quality_action(self, action, data):
+        plan = self._plan()
+        if not plan:
+            raise AgentError("请先生成分镜")
+        revision = digest(plan.model_dump())[:20]
+        with closing(Store(self.root / "data/state.db")) as store:
+            if action in ("set-reference", "clear-reference"):
+                cid = data.get("character_id")
+                if cid not in {c.character_id for c in plan.characters}:
+                    raise AgentError("角色不存在")
+                if action == "clear-reference":
+                    store.set_reference(plan.project_id, cid)
+                else:
+                    shot = next((s for s in self.snapshot()["shots"] if s["shot_id"] == data.get("shot_id") and any(c["character_id"] == cid for c in s["characters"])), None)
+                    if not shot or not shot["image"] or shot["stale"]:
+                        raise AgentError("请选择该角色当前版本的已生成画面")
+                    path = self.media[shot["image"].split("/")[-1]]
+                    if technical_review(path, plan.aspect_ratio):
+                        raise AgentError("该画面未通过图片技术检查，不能作为角色参考")
+                    store.set_reference(plan.project_id, cid, artifact(path))
+                self.phase = "角色参考已更新 · 待重新检查"
+            else:
+                shot = next((s for s in self.snapshot()["shots"] if s["shot_id"] == data.get("shot_id")), None)
+                quality = shot.get("quality") if shot else None
+                if not quality or quality["run_id"] != data.get("run_id") or quality["status"] == "checking":
+                    raise AgentError("质检记录已改变，请刷新后重新确认")
+                report = store.quality_run(quality["run_id"])
+                jid = data.get("job_id")
+                if jid not in {c["job_id"] for c in report["candidates"]} or not store.reusable(jid):
+                    raise AgentError("候选素材不可用，请重新制作")
+                result = store.get(jid)["result"]
+                path = self._owned(result["path"])
+                if not path.is_relative_to(self.root / "projects" / plan.project_id) or technical_review(path, plan.aspect_ratio):
+                    raise AgentError("该候选未通过图片技术检查，不能采用")
+                candidate = next(c for c in report["candidates"] if c["job_id"] == jid)
+                if candidate.get("sha256") != result["files"][0]["sha256"]:
+                    raise AgentError("检查候选内容已改变，请重新检查", code="adoption_stale", category="review_inconclusive")
+                report.update(status="accepted_manual", selected_job=jid, identity_checked=candidate.get("identity_checked", False), selected_sha256=result["files"][0]["sha256"])
+                from .acceptance import record
+                report["assessment"] = record(store,jid,{"run_id":report["run_id"]},self.settings.quality.model_dump(),scope="keyframe_visual",status="accepted_manual",actor="user")
+                report.setdefault("decisions", []).append({"job_id": jid, "actor": "user", "at": time.time()})
+                store.put_quality(plan.project_id, revision, shot["shot_id"], report)
+                write_json(self.root / "projects" / plan.project_id / "quality" / (report["run_id"] + ".json"), report)
+                self.phase = "质检已确认 · 待继续制作"
+        self.project.output_path = ""
+        self.project.stage, self.project.last_error, self.error = self.phase, "", ""
+        self.workspace.save(self.project)
+
+    def command(self, action, data):
+        with self.lock:
+            if action in {"stop","pause"}:
+                if self.worker:
+                    if isinstance(self.worker,DesktopWorker):self.worker.cancel(pause=action=="pause")
+                    else:self.worker.cancel()
+                    self.phase = "正在暂停后续任务" if action=="pause" else "正在停止后续任务"
+                    if action=="pause":(self.root/"projects"/self.project.project_id/"cancel.request").write_text("pause",encoding="utf-8")
+                elif self.busy and self.project:
+                    path = self.root/"projects"/self.project.project_id/"cancel.request"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("pause" if action=="pause" else "stop dispatching", encoding="utf-8")
+                    self.phase = "正在暂停后续任务" if action=="pause" else "正在停止后续任务"
+                return
+            if action == "select-shot":
+                self.selected = max(0, int(data.get("index", 0)))
+                return
+            if self.busy and action=="edit" and isinstance(self.worker,DesktopWorker) and self.project and self.project.production_strategy!="manual":
+                self.edit_shot(data)
+                return
+            if self.busy:
+                raise AgentError("任务正在进行，请等待完成或停止后再修改")
+            if action == "human-review":
+                self.human_review_action(data)
+                return
+            if action == "draft":
+                candidate = {**self.form, **{k: data[k] for k in self.form if k in data}}
+                if len(str(candidate["story"])) > 50000:
+                    raise AgentError("剧本最多 5 万字")
+                self.form = candidate
+                self.save_draft()
+                return
+            if action == "project":
+                project = next((p for p in self.workspace.history() if p.project_id == data.get("id")), None)
+                if not project:
+                    raise AgentError("项目不存在")
+                self._select(project)
+                self.save_draft()
+                return
+            if action == "new":
+                self.project, self.form = None, self.empty_form()
+                self.form["strategy"]=self.settings.autonomy.default_strategy
+                self.error, self.phase, self.logs = "", "等待剧本", []
+                self.save_draft()
+                return
+            if action == "edit":
+                self.edit_shot(data)
+                return
+            if action == "settings":
+                self.save_settings(data)
+                return
+            if action in ("enable-casting", "share-identity", "new-identity", "confirm-identity", "confirm-outfit", "add-outfit", "supplement-identity", "clear-supplement", "approve-keyframe", "approve-episode"):
+                self.casting_action(action, data)
+                return
+            if action == "generate-look":
+                self.generate_look(data)
+                return
+            if action in ("import-asset","asset-from-shot","audio-tracks","approve-video"):
+                self.production_action(action,data)
+                return
+            if action in ("approve-quality", "set-reference", "clear-reference"):
+                self.quality_action(action, data)
+                return
+            if action not in ("make", "plan", "render", "doctor", "regenerate", "regenerate-voice","keyframes","regenerate-video","regenerate-upscale"):
+                raise AgentError("操作不存在")
+            self.settings = Settings.load(self.root)
+            if action != "doctor":
+                if "form" in data:
+                    form = data["form"]
+                    self.project = self.workspace.prepare(form["name"], form["story"], float(form["seconds"]), form["aspect"], bool(form["static_only"]), self.settings, self.project)
+                    strategy=form.get("strategy",self.project.production_strategy)
+                    if strategy not in {"manual","casting_confirm","autonomous"}:raise AgentError("制作策略无效")
+                    self.project.production_strategy=strategy
+                    self.workspace.save(self.project)
+                    self.form = {k: form.get(k,self.form[k]) for k in self.form}
+                elif not self.project:
+                    raise AgentError("请先填写剧本")
+            if action in ("regenerate", "regenerate-voice","regenerate-video","regenerate-upscale"):
+                plan = self._plan()
+                if not plan:
+                    raise AgentError("请先生成分镜")
+                if action in ("regenerate","regenerate-video","regenerate-upscale"):
+                    item = next((s for s in plan.shots if s.shot_id == data.get("shot_id")), None)
+                    if item and action=="regenerate":
+                        item.seed = (item.seed + 1) % (2**63-1)
+                else:
+                    item = next((d for d in plan.dialogue if d.line_id == data.get("line_id")), None)
+                if not item:
+                    raise AgentError("请选择要重做的镜头或配音")
+                if action=="regenerate-video":
+                    if item.workflow_kind=="text_to_image": raise AgentError("请先将当前镜头改为动态首帧、首尾帧或 Ref2VA")
+                    item.video_generation+=1
+                    self.project.static_only=self.form["static_only"]=False
+                elif action == "regenerate-upscale":
+                    if not self.settings.upscale.enabled: raise AgentError("请先在设置中启用视频放大")
+                    if item.workflow_kind == "text_to_image" or self.project.static_only: raise AgentError("视频放大用于已生成的动态镜头，请先启用按镜头制作")
+                    item.upscale_generation += 1
+                else: item.generation += 1
+                plan.source_revision += 1
+                self._save_plan(plan)
+                action = "keyframes" if plan.character_lock_enabled and action == "regenerate" else "make"
+            self.error = ""
+            self.busy = True
+            self.phase = "准备制作" if action != "doctor" else "正在检查环境"
+            self.save_draft()
+            self.worker = self.worker_factory(self.workspace, self.project if action != "doctor" else None, action, self._emit, retry_failed=bool(data.get("retry_failed")), retry_unknown=bool(data.get("retry_unknown")))
+            self.thread = threading.Thread(target=self.worker.run, name="manju-production", daemon=False)
+            self.thread.start()
+
+    def casting_action(self, action, data):
+        plan = self._plan()
+        if not plan:
+            raise AgentError("请先生成分镜")
+        with closing(Store(self.root/"data/state.db")) as store:
+            if action in {"approve-keyframe", "approve-episode"}:
+                snapshots = self.snapshot()["shots"]
+                chosen = [s for s in snapshots if s["shot_id"] == data.get("shot_id")] if action == "approve-keyframe" else snapshots
+                if not chosen or any(s["stale"] or not s.get("editorial") for s in chosen):
+                    raise AgentError("还有未生成或已失效的关键帧，请先生成整集关键帧")
+                if any(self.settings.quality.enabled and (not s["quality"] or s["quality"]["status"] not in ACCEPTED) for s in chosen):
+                    raise AgentError("请先处理画面质检问题，再确认整集关键帧")
+                for s in chosen:
+                    report = s["editorial"]
+                    if action == "approve-keyframe" and report["review_id"] != data.get("review_id"):
+                        raise AgentError("确认要求已改变，请刷新后比较候选")
+                    shot = next(x for x in plan.shots if x.shot_id == s["shot_id"])
+                    jid = data.get("job_id") if action == "approve-keyframe" else report["selected_job"]
+                    adopt(self.root, store, plan, shot, report, jid)
+                self.project.output_path = ""
+                self.project.stage = self.phase = "关键帧已采用 · 待继续制作"
+                self.workspace.save(self.project)
+                return
+            if action == "enable-casting":
+                if plan.character_lock_enabled:
+                    raise AgentError("当前项目已启用角色锁定，无需重复迁移")
+                plan = enable_cast(plan)
+                # The source plan, original assets and delivery remain on disk.
+                write_json(self.root/"projects"/plan.project_id/"ui/casting-migration.json", {"source_plan": self.project.plan_path, "source_output": self.project.output_path, "at": time.time(), "shared_identity_inferred": False})
+            else:
+                if not plan.character_lock_enabled:
+                    raise AgentError("请先启用角色版本锁定")
+                c = next((c for c in plan.characters if c.character_id == data.get("character_id")), None)
+                if not c:
+                    raise AgentError("角色不存在")
+                if action == "new-identity":
+                    from .models import VisualIdentity
+                    identity_id = data.get("visual_identity_id", "")
+                    if any(i.visual_identity_id == identity_id for i in plan.visual_identities):
+                        raise AgentError("视觉身份 ID 已存在，请选择共享或填写新 ID")
+                    identity = VisualIdentity(visual_identity_id=identity_id, name=c.name)
+                    plan.visual_identities.append(identity)
+                    c.visual_identity_id, c.shared_identity_confirmed = identity_id, False
+                elif action == "share-identity":
+                    identity_id = data.get("visual_identity_id")
+                    if not data.get("confirm_shared"):
+                        raise AgentError("请明确确认这些剧情角色共享同一张脸")
+                    if not any(i.visual_identity_id == identity_id for i in plan.visual_identities):
+                        raise AgentError("所选视觉身份不存在")
+                    c.visual_identity_id = identity_id
+                    for member in plan.characters:
+                        if member.visual_identity_id == identity_id:
+                            member.shared_identity_confirmed = True
+                            member.shared_identity_actor="user"
+                            member.shared_identity_evidence={"policy":"manual-v1","confirmed_at":time.time()}
+                else:
+                    identity = next(i for i in plan.visual_identities if i.visual_identity_id == c.visual_identity_id)
+                    if action == "confirm-identity":
+                        candidate = make_lock(self.root, store, data.get("reference"), "character")
+                        if same_lock(identity.reference_lock, candidate):
+                            return
+                        identity.reference_lock = candidate
+                    elif action == "confirm-outfit":
+                        outfit = next((o for o in c.outfits if o.outfit_id == data.get("outfit_id")), None)
+                        if not outfit:
+                            raise AgentError("该角色服装 ID 不存在")
+                        candidate = make_lock(self.root, store, data.get("reference"), "outfit")
+                        state = str(data.get("state", outfit.state)).strip()[:1000]
+                        if same_lock(outfit.reference_lock, candidate) and outfit.state == state:
+                            return
+                        outfit.reference_lock, outfit.state = candidate, state
+                    elif action == "add-outfit":
+                        from .models import Outfit
+                        if any(o.outfit_id == data.get("outfit_id") for o in c.outfits):
+                            raise AgentError("该角色服装 ID 已存在，请选择不同状态的服装 ID")
+                        c.outfits.append(Outfit(outfit_id=data.get("outfit_id"), description=data.get("description"), state=data.get("state", "")))
+                    elif action == "supplement-identity":
+                        if len(identity.supplemental) >= 2:
+                            raise AgentError("补充参考最多2张；会占用镜头的3张输入容量")
+                        identity.supplemental.append(make_lock(self.root, store, data.get("reference"), "character"))
+                    elif action == "clear-supplement":
+                        identity.supplemental = []
+            plan, errors = bind_cast(self.root, store, Plan.model_validate(plan.model_dump()), strict=False)
+            plan.source_revision += 1
+            self._save_plan(plan)
+            self.project.stage = self.phase = "角色定妆待确认" if errors else "角色版本已锁定 · 可生成整集关键帧"
+            self.workspace.save(self.project)
+
+    def generate_look(self, data):
+        plan = self._plan()
+        c = next((c for c in plan.characters if c.character_id == data.get("character_id")), None) if plan else None
+        if not c:
+            raise AgentError("请先选择剧情角色")
+        kind = data.get("kind", "character")
+        if kind not in {"character", "outfit"}:
+            raise AgentError("定妆候选只支持身份或服装")
+        with closing(Store(self.root/"data/state.db")) as store:
+            refs, prompt, origin = look_request(self.root, store, plan, c, data)
+        self.settings = Settings.load(self.root)
+        cancel_path = self.root/"projects"/plan.project_id/"cancel.request"
+        cancel_path.unlink(missing_ok=True)
+        self.busy, self.error, self.phase = True, "", "正在生成单张定妆候选"
+        def run():
+            from .engine import Production
+            from .models import Shot, ShotCharacter
+            from .util import WorkspaceLock
+            import asyncio
+            try:
+                with WorkspaceLock(self.root/"data/worker.lock"):
+                    p = Production(self.root, self.settings)
+                    try:
+                        p.cancel_path = cancel_path
+                        p.retry_failed, p.retry_unknown = bool(data.get("retry_failed")), bool(data.get("retry_unknown"))
+                        shot = Shot(shot_id=c.character_id, scene_id=plan.scenes[0].scene_id, characters=[ShotCharacter(character_id=c.character_id, outfit_id=origin.get("outfit_id"))], positive_prompt=prompt, seed=int(data.get("seed", 1)), image_route="reference" if refs else "text", image_references=refs)
+                        portrait_plan = plan.model_copy(update={"character_lock_enabled": False, "aspect_ratio": "1:1", "story_facts":None, "semantic_review":None})
+                        path = self.settings.comfyui.reference_image_workflow if refs else self.settings.comfyui.image_workflow
+                        w = Workflow(self.settings.local_path(self.root, path))
+                        if refs:
+                            w.require_reference_count(len(refs))
+                        p.comfy.preflight(w)
+                        items = resolve(self.root, p.store, refs, media_type="image")
+                        payload = image_payload(self.settings, portrait_plan, shot, w, items) | {"kind": kind, "appearance": c.appearance, "outfit_id": origin.get("outfit_id", data.get("outfit_id", "")), "identity_origin": origin}
+                        jid = p.ensure(plan.project_id, "casting-candidates", "look_candidate", c.character_id, payload)
+                        result = asyncio.run(p.execute(jid, lambda d: p.render_image(portrait_plan, shot, jid, w, prompt, shot.seed, d, items), p.gpu_slot, external="comfy"))
+                        if not any(i.get("source_job") == jid for i in p.store.library()):
+                            source = Path(result["path"])
+                            import_asset(self.root, p.store, asset_id=("look_" + c.character_id[:35] + "_" + kind), name=c.name + " · " + ("身份候选" if kind == "character" else "服装候选"), kind=kind, description=prompt, content=source.read_bytes(), suffix=source.suffix, source_job=jid, identity_origin=origin)
+                        self.phase = "定妆候选已入库 · 等待明确选择并确认"
+                    finally:
+                        p.close()
+            except Exception as exc:
+                self.error, self.phase = safe_error(exc), "定妆候选需要处理"
+            finally:
+                self.busy = False
+        self.thread = threading.Thread(target=run, name="manju-casting", daemon=False)
+        self.thread.start()
+
+    def production_action(self,action,data):
+        plan=self._plan()
+        with closing(Store(self.root/"data/state.db")) as store:
+            if action in ("import-asset","asset-from-shot"):
+                if action=="asset-from-shot":
+                    shot=next((s for s in self.snapshot()["shots"] if s["shot_id"]==data.get("shot_id")),None)
+                    if not shot or not shot["image"] or shot["stale"]:
+                        raise AgentError("请选择当前有效关键帧")
+                    source=self.media[shot["image"].split("/")[-1]]
+                    content=source.read_bytes();suffix=source.suffix
+                else:
+                    content=base64.b64decode(data.get("content",""),validate=True);suffix=Path(data.get("filename","")).suffix
+                import_asset(self.root,store,asset_id=data.get("asset_id",""),name=data.get("name",""),kind=data.get("kind","character"),description=data.get("description",""),content=content,suffix=suffix)
+                self.phase="参考素材已保存 · 旧绑定继续使用原版本"
+                return
+            if not plan: raise AgentError("请先生成分镜")
+            if action=="audio-tracks":
+                from .models import AssetRef
+                plan.audio_tracks=[AssetRef.model_validate(r) for r in data.get("tracks",[])]
+                if any(r.purpose not in {"ambience","music"} for r in plan.audio_tracks):
+                    raise AgentError("独立音轨只接受环境音/音效和配乐")
+                resolve(self.root,store,plan.audio_tracks,media_type="audio")
+                plan=Plan.model_validate(plan.model_dump());plan.source_revision+=1;self._save_plan(plan);return
+            revision=digest(plan.model_dump())[:20]
+            reports=store.video_quality(plan.project_id,revision)
+            report=reports.get(data.get("shot_id"))
+            if not report or report["run_id"]!=data.get("run_id") or report["status"]=="checking":
+                raise AgentError("视频检查记录已改变，请刷新后采用")
+            shot=next(s for s in plan.shots if s.shot_id==data["shot_id"])
+            original=store.get(report["source_job"])
+            expected=video_run_id(original["job_id"],video_context(plan,shot,original["payload"]),self.settings.quality,self.settings.aliyun.base_url,original["result"]["files"][0]["sha256"])
+            if expected!=report["run_id"] or not store.reusable(original["job_id"]):
+                raise AgentError("视频、检查模型或检查策略已改变，请重新检查后采用")
+            resolve(self.root,store,shot.image_references+shot.video_references)
+            if shot.end_frame: resolve(self.root,store,[shot.end_frame],media_type="image")
+            jid=data.get("job_id")
+            if jid not in {c["job_id"] for c in report["candidates"]} or not store.reusable(jid):
+                raise AgentError("视频候选不存在或已损坏")
+            from .media import Media
+            result=store.get(jid)["result"]
+            path=self._owned(result["path"])
+            if not path.is_relative_to(self.root/"projects"/plan.project_id):
+                raise AgentError("视频候选不属于该项目")
+            Media(self.settings.media).probe_video(path)
+            candidate=next(c for c in report["candidates"] if c["job_id"]==jid)
+            if candidate.get("sha256")!=result["files"][0]["sha256"]:
+                raise AgentError("视频候选内容已改变，请重新检查",code="adoption_stale",category="review_inconclusive")
+            from .acceptance import record
+            report.update(status="accepted_manual",selected_job=jid,selected_sha256=result["files"][0]["sha256"])
+            report["assessment"]=record(store,jid,video_context(plan,shot,original["payload"]),self.settings.quality.model_dump(),scope="video_visual",status="accepted_manual",actor="user")
+            report.setdefault("decisions",[]).append({"job_id":jid,"actor":"user","at":time.time()})
+            store.put_video_quality(plan.project_id,revision,data["shot_id"],report)
+            self.project.output_path="";self.project.stage=self.phase="视频已确认 · 待继续制作";self.workspace.save(self.project)
+
+    def import_file(self, data):
+        suffix = Path(str(data.get("name", ""))).suffix.lower()
+        if suffix not in (".txt", ".md", ".docx"):
+            raise AgentError("支持 TXT、Markdown、Word（.docx）")
+        content = base64.b64decode(data["content"], validate=True)
+        if len(content) > 10 * 1024**2:
+            raise AgentError("剧本文件不能超过 10MB")
+        path = self.workspace.directory / "imports" / (secrets.token_hex(12) + suffix)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.write_bytes(content)
+            return read_script(path)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+    def __init__(self, app):
+        self.app = app
+        self.token, self.cookie = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:" + str(self.server_port)
+        self.bridge = None
+
+    def start(self):
+        threading.Thread(target=self.serve_forever, name="manju-ui-http", daemon=True).start()
+        threading.Thread(target=self.app.check_connection, name="comfy-status", daemon=True).start()
+        return self.url
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _headers(self, status, content_type, length, extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+
+    def _json(self, status, value):
+        body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self._headers(status, "application/json; charset=utf-8", len(body))
+        self.wfile.write(body)
+
+    def _host_ok(self):
+        return self.headers.get("Host") == "127.0.0.1:" + str(self.server.server_port)
+
+    def _auth(self):
+        return secrets.compare_digest(self.headers.get("X-Workbench-Token", ""), self.server.token)
+
+    def do_HEAD(self):
+        self.do_GET(head=True)
+
+    def do_GET(self, head=False):
+        if not self._host_ok():
+            return self._json(403, {"error": "无效的本地请求"})
+        path = urlsplit(self.path).path
+        if path == "/api/state":
+            if not self._auth():
+                return self._json(403, {"error": "请从制作窗口打开"})
+            return self._json(200, self.server.app.snapshot())
+        if path.startswith("/media/"):
+            if "manju_session=" + self.server.cookie not in self.headers.get("Cookie", "").split("; "):
+                return self._json(403, {"error": "素材访问已失效"})
+            file = self.server.app.media.get(path.removeprefix("/media/"))
+            if not file or not file.is_file():
+                return self._json(404, {"error": "素材已移动或删除"})
+            return self._file(file, head, ranges=True)
+        web = Path(__file__).parent / "web"
+        if path == "/":
+            body = (web / "index.html").read_text(encoding="utf-8").replace("__WORKBENCH_TOKEN__", self.server.token).encode("utf-8")
+            self._headers(200, "text/html; charset=utf-8", len(body), {"Set-Cookie": f"manju_session={self.server.cookie}; HttpOnly; SameSite=Strict; Path=/", "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"})
+            if not head:
+                self.wfile.write(body)
+        elif path in ("/app.js", "/sections.js", "/timeline.js", "/quality.js", "/production.js", "/casting.js", "/review.js", "/styles.css"):
+            self._file(web / path[1:], head)
+        else:
+            self._json(404, {"error": "页面不存在"})
+
+    def _file(self, file, head, ranges=False):
+        size = file.stat().st_size
+        start, end, status = 0, size-1, 200
+        header = self.headers.get("Range", "")
+        if ranges and header:
+            try:
+                unit, value = header.split("=", 1)
+                first, last = value.split("-", 1)
+                if unit != "bytes" or "," in value:
+                    raise ValueError()
+                if first:
+                    start, end = int(first), min(int(last) if last else size-1, size-1)
+                else:
+                    start = max(0, size-int(last))
+                if start < 0 or end < start or start >= size:
+                    raise ValueError()
+                status = 206
+            except ValueError:
+                self._headers(416, "text/plain", 0, {"Content-Range": f"bytes */{size}"})
+                return
+        extra = {"Accept-Ranges": "bytes"} if ranges else {}
+        if status == 206:
+            extra["Content-Range"] = f"bytes {start}-{end}/{size}"
+        self._headers(status, mimetypes.guess_type(str(file))[0] or "application/octet-stream", end-start+1, extra)
+        if not head:
+            try:
+                with file.open("rb") as stream:
+                    stream.seek(start)
+                    remaining = end-start+1
+                    while remaining > 0:
+                        block = stream.read(min(65536, remaining))
+                        if not block:
+                            break
+                        self.wfile.write(block)
+                        remaining -= len(block)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+    def do_POST(self):
+        if not self._host_ok() or not self._auth() or self.headers.get("Origin", self.server.url) != self.server.url:
+            # Consume small rejected bodies before closing: Windows may otherwise
+            # reset the socket and hide the explicit 403 from the client.
+            try:
+                size=int(self.headers.get("Content-Length","0"))
+                if 0<size<=65536:
+                    self.connection.settimeout(1)
+                    self.rfile.read(size)
+            except (ValueError,OSError):
+                pass
+            self.close_connection=True
+            return self._json(403, {"error": "无效的本地请求"})
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if size <= 0 or size > (175 if urlsplit(self.path).path=="/api/import-asset" else 15) * 1024**2:
+                raise AgentError("请求内容过大或为空")
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise AgentError("请求内容不合法")
+            action = urlsplit(self.path).path.removeprefix("/api/")
+            if action == "import":
+                return self._json(200, {"story": self.server.app.import_file(data)})
+            if action == "open":
+                if not self.server.bridge:
+                    raise AgentError("请在桌面窗口中使用打开文件功能")
+                self.server.bridge.open(data.get("target"))
+            else:
+                self.server.app.command(action, data)
+            self._json(200, {"ok": True})
+        except Exception as exc:
+            self._json(400, {"error": safe_error(exc)})

@@ -1,0 +1,406 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib.metadata
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+from .aliyun import AliyunClient
+from .comfy import ComfyClient
+from .demo import demo_plan, image_provider, tts_provider
+from .engine import Production
+from .media import Media, artifact
+from .models import DEFAULT_PLANNING_MAX_TOKENS, Plan, Settings
+from .store import Store
+from .util import AgentError, UnknownSubmission, WorkspaceLock, digest, read_json, safe_error, write_json
+from .workflows import Workflow, extract_local_workflows
+
+DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PNG = Path("workflow.png")
+
+
+def identifier(value):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        raise argparse.ArgumentTypeError("项目/镜头/台词 ID 只能包含英文字母、数字、下划线和短横线")
+    return value
+
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2), flush=True)
+
+
+def director_status(store,project):
+    from .director import status
+    return status(store,project)
+
+
+def init(root: Path, import_local: bool):
+    root.mkdir(parents=True, exist_ok=True)
+    for filename, source in (("config.json", "config.example.json"), (".env", ".env.example")):
+        target = root / filename
+        if not target.exists():
+            shutil.copyfile(DEFAULT_ROOT / source, target)
+    example = root / "examples/story.txt"
+    source = DEFAULT_ROOT / "examples/story.txt"
+    if source.exists() and not example.exists():
+        example.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, example)
+    if import_local and not (root / "workflows/local-image.json").exists():
+        emit(extract_local_workflows(root / DEFAULT_PNG, root / "workflows"))
+    emit({"root": str(root), "config": str(root / "config.json"), "credentials": "API 地址、模型、密钥和音色留空，由用户填写"})
+
+
+def doctor(root, settings):
+    report = {"workspace": str(root), "aliyun": {"api_key_present": bool(os.environ.get(settings.aliyun.api_key_env)), "base_url_configured": bool(settings.aliyun.base_url), "llm_model_configured": bool(settings.aliyun.llm_model), "tts_model_configured": bool(settings.aliyun.tts_model), "voices_configured": bool(settings.aliyun.voices)}, "workflows": {}, "comfyui": {}}
+    errors = []
+    client = AliyunClient(settings.aliyun)
+    for task in ("story", "tts"):
+        try:
+            client.ready(task)
+        except Exception as exc:
+            errors.append(safe_error(exc))
+    report["aliyun"]["configuration_valid"] = not errors
+    report["aliyun"]["errors"] = list(dict.fromkeys(errors))
+    report["aliyun"]["api_access_check"] = "not_performed_by_doctor"
+    comfy = ComfyClient(settings.comfyui, None)
+    from .routes import status as route_status
+    report["routes"]=route_status(root,settings,comfy)
+    report["upscale"]={"enabled":settings.upscale.enabled, **report["routes"]["upscale"], "multiplier":settings.upscale.multiplier}
+    for name, filename in (("image", settings.comfyui.image_workflow), ("video", settings.comfyui.video_workflow)):
+        try:
+            workflow = Workflow(settings.local_path(root, filename))
+            report["workflows"][name] = {"registered": True, "nodes": len(workflow.graph), "hash": workflow.hash}
+            comfy.preflight(workflow)
+            workflow.build({"aspect_ratio": settings.comfyui.aspect_ratio})
+            report["workflows"][name]["compatible"] = True
+        except Exception as exc:
+            report["workflows"].setdefault(name, {"registered": False})
+            report["workflows"][name].update(compatible=False, error=safe_error(exc))
+    comfy.close()
+    try:
+        response = httpx.get(settings.comfyui.base_url.rstrip("/") + "/system_stats", timeout=3)
+        response.raise_for_status()
+        report["comfyui"] = {"reachable": True}
+    except Exception as exc:
+        report["comfyui"] = {"reachable": False, "error": safe_error(exc)}
+    report["media"] = Media(settings.media).doctor()
+    report["dashscope_version"] = importlib.metadata.version("dashscope")
+    emit(report)
+    aliyun_ok = all(report["aliyun"].get(k) for k in ("api_key_present", "base_url_configured", "llm_model_configured", "tts_model_configured", "voices_configured", "configuration_valid"))
+    return 0 if report["comfyui"].get("reachable") and aliyun_ok and all(w.get("compatible") for w in report["workflows"].values()) and all(report["media"].get(k) for k in ("subtitle_filter", "h264_encoder", "font_file_exists")) else 2
+
+
+def story_plan(root, settings, args):
+    if not math.isfinite(args.seconds) or args.seconds <= 0 or args.seconds > settings.limits.max_project_seconds:
+        raise AgentError("目标时长必须在项目预算范围内")
+    story = Path(args.story).read_text(encoding="utf-8-sig")
+    if not story.strip() or len(story) > 50000:
+        raise AgentError("故事不能为空，首版最多接受 5 万字符")
+    client = AliyunClient(settings.aliyun)
+    client.ready("story")
+    strategy=getattr(args,"strategy",None) or settings.autonomy.default_strategy
+    if strategy!="manual":
+        if not settings.quality.vision_model:
+            from .diagnostics import fail
+            fail("autonomy_vision_missing","自主制作缺少视觉模型；请先在设置中配置",actions=["configure_vision"])
+        client.ready("quality",settings.quality.vision_model)
+    payload = {"story_hash": digest(story), "project_id": args.project, "seconds": args.seconds, "aspect": args.aspect, "model": settings.aliyun.llm_model, "host": settings.aliyun.base_url, "max_shots": settings.limits.max_shots, "schema_hash": digest([Plan.model_json_schema(), client.plan_response_format()]), "prompt_version": 5,"strategy":strategy}
+    if settings.aliyun.shot_plan_max_tokens != DEFAULT_PLANNING_MAX_TOKENS:
+        payload["shot_plan_max_tokens"] = settings.aliyun.shot_plan_max_tokens
+    revision = "draft-" + digest(payload)[:20]
+    directory = root / "projects" / args.project / "drafts" / revision
+    target = directory / "plan.json"
+    store = Store(root / "data/state.db")
+    try:
+        store.revision(args.project, revision, target)
+        jid = store.ensure(args.project, revision, "story", "plan", payload)
+        with store.lock:
+            previous=store.db.execute("SELECT r.revision,j.payload FROM revision_jobs r JOIN jobs j ON j.job_id=r.job_id WHERE r.project_id=? AND j.kind='story' AND r.revision!=? ORDER BY j.updated DESC",(args.project,revision)).fetchall()
+        match_keys=("story_hash","project_id","seconds","aspect","model","host","max_shots","schema_hash")
+        client.planning_receipt_sources=[root/"projects"/args.project/"drafts"/r["revision"] for r in previous
+            if all(json.loads(r["payload"]).get(k)==payload.get(k) for k in match_keys)
+            and r["revision"].startswith("draft-") and "/" not in r["revision"] and "\\" not in r["revision"]]
+        if store.reusable(jid):
+            emit({"reused": True, "plan": store.get(jid)["result"]["path"]})
+            return
+        job = store.get(jid)
+        if job["attempts"] >= 1 + settings.limits.max_retries:
+            raise AgentError("规划重试达到上限；失败记录与次数已保留，请核查具体原因")
+        if job["state"] != "planned":
+            if job["state"] == "failed" and args.retry_failed:
+                store.reset(jid)
+            elif job["state"] in ("unknown", "submitting") and args.retry_unknown:
+                store.reset(jid)
+            else:
+                raise AgentError("规划任务已失败或结果未知；检查保存的输出，修复后使用相应重试参数")
+        if strategy!="manual":
+            from .director_budget import Budget
+            budget=Budget(store,args.project,settings.autonomy)
+            attempt=job["attempts"]+1
+            parent="planning:"+digest(payload)+":"+str(attempt)
+            budget.reserve(parent,{"model":3})
+            original_call=client.call
+            def planning_call(**kw):
+                from .planning_repair import REPAIR_CALL
+                from .planning_semantics import SEMANTIC_CALL
+                owner=parent
+                semantic=SEMANTIC_CALL.get()
+                if semantic:
+                    owner="planning-semantic-repair:"+digest([parent,semantic["key"]])
+                    budget.reserve(owner,{"model":2,"repair":1},shot="planning",problem="planning_semantics")
+                elif REPAIR_CALL.get():
+                    owner="planning-repair:"+digest([parent,kw])
+                    budget.reserve(owner,{"model":1,"repair":1},shot="planning",problem="planning_constraints")
+                # Identical calls in different drafts can have the same local
+                # attempt number. Bind the reservation to its actual bundle.
+                key="planning-call-v2:"+digest([owner,kw])
+                budget.reserve(key,{"model":1},parent=owner)
+                response=original_call(**kw)
+                budget.submitted(key,{"request_id":response.get("request_id"),"usage":response.get("usage",{})})
+                return response
+            client.call=planning_call
+        store.begin(jid)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "story.txt").write_text(story, encoding="utf-8")
+        print("正在生成剧本和分镜……", flush=True)
+        try:
+            plan = client.plan(story, args.project, args.seconds, args.aspect, settings.limits.max_shots, directory, retry_unknown=args.retry_unknown,allow_repair=strategy!="manual",allow_semantic_repair=strategy!="manual")
+            from .character_lock import enable
+            plan = enable(plan)
+            plan.production_strategy=strategy
+            write_json(target, plan.model_dump())
+            settings.validate_plan(plan)
+            store.update(jid, "succeeded", result={"path": str(target), "files": [artifact(target), artifact(directory / "usage.json")]})
+            emit({"plan": str(target), "shots": len(plan.shots), "dialogue": len(plan.dialogue)})
+        except Exception as exc:
+            store.update(jid, "unknown" if isinstance(exc, UnknownSubmission) else "failed", error=safe_error(exc))
+            from .diagnostics import from_exception
+            problem = from_exception(exc, stage="story_planning", jid=jid)
+            store.put_problem(problem,jid)
+            write_json(directory/"problem.json",problem)
+            raise
+    finally:
+        store.close()
+
+
+def render(root, settings, args, plan=None):
+    if plan is None:
+        if args.command == "render":
+            plan = Plan.model_validate(read_json(Path(args.plan)))
+        else:
+            store = Store(root / "data/state.db")
+            try:
+                plan = Plan.model_validate(read_json(Path(store.current(args.project)["path"])))
+            finally:
+                store.close()
+    if args.command == "regenerate-shot":
+        shot = next((s for s in plan.shots if s.shot_id == args.shot), None)
+        if not shot:
+            raise AgentError("镜头 ID 不存在")
+        shot.generation += 1
+        shot.seed = (shot.seed + 1) % (2**63 - 1)
+        plan.source_revision += 1
+    elif args.command == "regenerate-line":
+        line = next((line for line in plan.dialogue if line.line_id == args.line), None)
+        if not line:
+            raise AgentError("台词 ID 不存在")
+        line.generation += 1
+        plan.source_revision += 1
+    validation_budget=None
+    if getattr(args,"validation_budget",None):
+        from .validation_budget import ValidationBudget,ValidationLimits
+        isolated=(DEFAULT_ROOT/"data/production-validation").resolve()
+        if not root.is_relative_to(isolated) or not plan.project_id.startswith("validation-"):
+            raise AgentError("真实隔离验证只允许 data/production-validation 下的独立工作区和 validation- 项目；不覆盖正式项目")
+        if not args.validation_campaign:raise AgentError("隔离验证需指定固定的 --validation-campaign；重启沿用同一标识")
+        validation_budget=ValidationBudget(isolated/"campaign-budget.db",args.validation_campaign,ValidationLimits.model_validate(read_json(args.validation_budget)))
+    elif getattr(args,"validation_campaign",None):raise AgentError("验收轮次需同时指定预算文件")
+    production = Production(root, settings,validation_budget=validation_budget)
+    try:
+        if getattr(args,"strategy",None):plan.production_strategy=args.strategy
+        if plan.production_strategy!="manual":
+            from .director import Director
+            if os.environ.get("MANJU_DESKTOP_KEEP_CANCEL")!="1":(root/"projects"/plan.project_id/"cancel.request").unlink(missing_ok=True)
+            result=asyncio.run(Director(production).run(plan,no_voice=args.no_voice,static_only=args.static_only,keyframes_only=getattr(args,"keyframes_only",False),retry_failed=args.retry_failed,retry_unknown=args.retry_unknown))
+        else:
+            result = asyncio.run(production.render(plan, no_voice=args.no_voice, static_only=args.static_only, retry_failed=args.retry_failed, retry_unknown=args.retry_unknown,keyframes_only=getattr(args,"keyframes_only",False)))
+        emit(result)
+    finally:
+        production.close()
+        if validation_budget:validation_budget.close()
+
+
+def export_existing(root, settings, args):
+    store = Store(root / "data/state.db")
+    try:
+        revision = store.current(args.project)
+    finally:
+        store.close()
+    delivery = read_json(Path(revision["path"]).parent / "delivery.json")
+    result = delivery["result"]
+    timeline_file = next((f["path"] for f in result["files"] if Path(f["path"]).name == "timeline.json"), None)
+    if not timeline_file:
+        raise AgentError("尚未完成可导出的时间线；先 render 或 resume")
+    timeline = read_json(Path(timeline_file))
+    s = settings.media
+    if (timeline["width"], timeline["height"], timeline["fps"]) != (s.width, s.height, s.fps):
+        raise AgentError("尺寸或帧率改变，需要 render 重建规范化镜头")
+    destination = root / "projects" / args.project / "exports" / str(time.time_ns())
+    emit(Media(s).export(timeline["clips"], timeline["dialogue"], destination, timeline["title"], preview=timeline["preview"], simulated=timeline["simulated"]))
+
+
+def parser():
+    p = argparse.ArgumentParser(description="漫剧 Agent：阿里百炼 + 本地 ComfyUI")
+    p.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="项目工作区，默认代码目录")
+    sub = p.add_subparsers(dest="command", required=True)
+    cmd = sub.add_parser("init", help="创建空 API 配置，不覆盖已有配置")
+    cmd.add_argument("--import-local", action="store_true", help="从已核对的本机 PNG 导入工作流")
+    sub.add_parser("doctor", help="只读诊断；不调用付费模型")
+    sub.add_parser("gui", help="打开中文桌面制作窗口")
+    cmd = sub.add_parser("import-workflow", help="从已展开的 PNG 元数据登记工作流")
+    cmd.add_argument("--png", type=Path, default=DEFAULT_PNG)
+    cmd = sub.add_parser("plan", help="故事文本生成结构化分镜，会调用填写的 API")
+    cmd.add_argument("--story", required=True)
+    cmd.add_argument("--project", required=True, type=identifier)
+    cmd.add_argument("--seconds", type=float, default=30)
+    cmd.add_argument("--aspect", choices=("9:16", "16:9", "1:1"), default="9:16")
+    cmd.add_argument("--retry-failed", action="store_true")
+    cmd.add_argument("--retry-unknown", action="store_true", help="结果未知时显式重试，可能额外计费")
+    cmd.add_argument("--strategy",choices=("manual","casting_confirm","autonomous"),help="新项目默认自主，旧计划默认手动")
+    for name in ("render", "resume", "regenerate-shot", "regenerate-line"):
+        cmd = sub.add_parser(name)
+        if name == "render":
+            cmd.add_argument("--plan", required=True)
+        else:
+            cmd.add_argument("--project", required=True, type=identifier)
+        if name == "regenerate-shot":
+            cmd.add_argument("--shot", required=True, type=identifier)
+        if name == "regenerate-line":
+            cmd.add_argument("--line", required=True, type=identifier)
+        cmd.add_argument("--no-voice", action="store_true", help="只导出带标识的无配音预览")
+        cmd.add_argument("--static-only", action="store_true", help="使用漫画图运镜，跳过动态生成")
+        cmd.add_argument("--strategy",choices=("manual","casting_confirm","autonomous"),help="显式切换本次制作策略")
+        cmd.add_argument("--keyframes-only",action="store_true",help="只生成整集关键帧，供集中检查后继续制作")
+        cmd.add_argument("--retry-failed", action="store_true")
+        cmd.add_argument("--retry-unknown", action="store_true", help="无法对账的外部任务显式重试，可能重复生成/计费")
+        cmd.add_argument("--width", type=int, help="本次导出宽度，与 --height 一起使用")
+        cmd.add_argument("--height", type=int, help="本次导出高度，不修改 config.json")
+        cmd.add_argument("--validation-budget",type=Path,help="独立验收冻结预算JSON；仅用于隔离 validation- 项目")
+        cmd.add_argument("--validation-campaign",type=identifier,help="固定验收轮次；包含失败、未知和返工，重启不清零")
+    for name in ("status", "cancel", "export"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("--project", required=True, type=identifier)
+    sub.add_parser("demo", help="完整离线链路，模拟画面与音频，不调用 API 或 ComfyUI")
+    cmd=sub.add_parser("check-plan",help="离线检查故事事实和连续性，不调用模型")
+    cmd.add_argument("--plan",required=True,type=Path)
+    cmd=sub.add_parser("migrate-facts",help="将已审核的故事事实附加到旧计划的新副本，不覆盖旧文件")
+    cmd.add_argument("--plan",required=True,type=Path)
+    cmd.add_argument("--facts",required=True,type=Path)
+    cmd.add_argument("--output",required=True,type=Path)
+    cmd=sub.add_parser("accept-plan",help="显式记录人工语义检查；确定性错误不能绕过")
+    cmd.add_argument("--plan",required=True,type=Path)
+    cmd.add_argument("--output",required=True,type=Path)
+    cmd.add_argument("--note",required=True)
+    cmd=sub.add_parser("accept-artifact",help="查看素材后显式采用当前检查 token，不执行生成")
+    cmd.add_argument("--token",required=True)
+    sub.add_parser("capabilities",help="查看登记的分层能力证据；不生成或调用模型")
+    cmd=sub.add_parser("confirm-capability",help="将独立人工内容标注绑定到完整真实执行记录")
+    cmd.add_argument("--id",required=True)
+    cmd.add_argument("--annotation",required=True,type=Path)
+    cmd.add_argument("--note",required=True)
+    return p
+
+
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    args = parser().parse_args(argv)
+    root = args.root.resolve()
+    try:
+        if args.command == "gui":
+            from .gui import launch
+            return launch(root)
+        if args.command == "init":
+            with WorkspaceLock(root / "data/worker.lock"):
+                init(root, args.import_local)
+            return 0
+        if args.command == "import-workflow":
+            with WorkspaceLock(root / "data/worker.lock"):
+                emit(extract_local_workflows(args.png, root / "workflows"))
+            return 0
+        settings = Settings.load(root)
+        if args.command=="capabilities":
+            from .capabilities import Catalog
+            emit(Catalog(root).records());return 0
+        if args.command == "check-plan":
+            from .story import issues_for
+            plan=Plan.model_validate(read_json(args.plan))
+            issues=issues_for(plan)
+            emit({"project":plan.project_id,"mode":"facts" if plan.story_facts else "legacy_not_analyzed","issues":issues,"ready":not issues})
+            return 2 if issues else 0
+        if args.command in ("render", "resume", "regenerate-shot", "regenerate-line"):
+            if (args.width is None) != (args.height is None):
+                raise AgentError("导出宽高需一起指定")
+            if args.width is not None:
+                settings.media = type(settings.media).model_validate(settings.media.model_dump() | {"width": args.width, "height": args.height})
+        if args.command == "doctor":
+            return doctor(root, settings)
+        if args.command in ("status", "cancel"):
+            store = Store(root / "data/state.db")
+            try:
+                revision = store.current(args.project)
+                if args.command == "status":
+                    emit({"project": args.project, "revision": revision["revision"], "jobs": store.listing(args.project),
+                          "problems":store.problem_records(args.project), "pending_assessments":store.pending_assessments(args.project),"director":director_status(store,args.project)})
+                else:
+                    cancel_file = root / "projects" / args.project / "cancel.request"
+                    cancel_file.parent.mkdir(parents=True, exist_ok=True)
+                    cancel_file.write_text("stop dispatching", encoding="utf-8")
+                    emit({"cancel_requested": True, "active_task": "已发出的任务等待完成，不中断共享 ComfyUI 的其他任务"})
+            finally:
+                store.close()
+            return 0
+        with WorkspaceLock(root / "data/worker.lock"):
+            if args.command=="confirm-capability":
+                from .capabilities import Catalog
+                emit(Catalog(root).confirm(args.id,annotation_path=args.annotation,note=args.note))
+            elif args.command in ("migrate-facts","accept-plan"):
+                from .correctness import migrate, review_manually
+                emit(migrate(args.plan,args.facts,args.output) if args.command=="migrate-facts" else review_manually(args.plan,args.output,args.note))
+            elif args.command=="accept-artifact":
+                from .acceptance import adopt_token
+                store=Store(root/"data/state.db")
+                try: emit(adopt_token(store,args.token))
+                finally: store.close()
+            elif args.command == "plan":
+                story_plan(root, settings, args)
+            elif args.command == "export":
+                export_existing(root, settings, args)
+            elif args.command == "demo":
+                demo_settings = settings.model_copy(deep=True)
+                demo_settings.media.width, demo_settings.media.height, demo_settings.media.fps = 360, 640, 12
+                production = Production(root, demo_settings, simulated=True, image_provider=image_provider, tts_provider=tts_provider)
+                try:
+                    emit(asyncio.run(production.render(demo_plan(), static_only=True, retry_failed=True)))
+                finally:
+                    production.close()
+            else:
+                render(root, settings, args)
+        return 0
+    except KeyboardInterrupt:
+        print("制作已中断；已保存任务状态，可用 resume 恢复。", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print("错误：" + safe_error(exc), file=sys.stderr)
+        from .diagnostics import from_exception
+        print(json.dumps({"problem":from_exception(exc,stage=args.command)}, ensure_ascii=False), file=sys.stderr)
+        return 1

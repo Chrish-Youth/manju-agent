@@ -1,0 +1,81 @@
+"""CPU-only final-file audit. Timelines and durations do not prove speech content."""
+import io
+import re
+from collections import Counter
+from pathlib import Path
+from PIL import Image,ImageChops,ImageStat
+from .util import AgentError,read_json,write_json,digest
+from .media import artifact
+
+VERSION="delivery-audit-v1"
+
+
+def timelines(plan,timeline,*,no_voice=False):
+    errors=[];warnings=[];clips=timeline["clips"];lines=timeline["dialogue"]
+    expected=[s.shot_id for s in plan.shots];actual=[c["shot_id"] for c in clips]
+    if actual!=expected:errors.append({"code":"shot_order_or_coverage","expected":expected,"actual":actual})
+    offset=0;tol=2/timeline["fps"]
+    for clip in clips:
+        if abs(clip["start"]-offset)>tol or clip["duration"]<=0:errors.append({"code":"shot_gap_overlap","shot_id":clip["shot_id"]})
+        offset+=clip["duration"]
+    byid={line.line_id:line for line in plan.dialogue};counts=Counter(l["line_id"] for l in lines)
+    if not no_voice and set(counts)!=set(byid):errors.append({"code":"dialogue_missing_or_extra","expected":list(byid),"actual":list(counts)})
+    if any(n!=1 for n in counts.values()):errors.append({"code":"dialogue_duplicate","counts":dict(counts)})
+    sequence=[lid for shot in plan.shots for lid in shot.dialogue_ids]
+    if [l["line_id"] for l in lines]!=[lid for lid in sequence if lid in counts]:errors.append({"code":"dialogue_order"})
+    for line in lines:
+        original=byid.get(line["line_id"])
+        if not original or line["text"]!=original.text:errors.append({"code":"dialogue_text","line_id":line["line_id"]})
+        if not 0<=line["start"]<line["end"]<=offset+tol:errors.append({"code":"dialogue_time","line_id":line["line_id"]})
+        if not Path(line["audio_path"]).is_file():errors.append({"code":"dialogue_audio_missing","line_id":line["line_id"]})
+    signatures=[(l.get("audio_path"),round(l["start"],3)) for l in lines]
+    if len(signatures)!=len(set(signatures)):errors.append({"code":"duplicate_audio_placement"})
+    if lines and any(c.get("native_audio") for c in clips):warnings.append({"code":"native_joint_audio_and_tts","status":"not_checked","message":"H3音轨为联合混音；可能含人声，内容重复需识别或独立听审"})
+    return {"status":"passed" if not errors else "failed","errors":errors,"warnings":warnings,"shot_order":actual,"dialogue_counts":dict(counts),"audio_content":"not_checked","lip_sync":"not_checked"}
+
+
+def frame(media,path,at):
+    # PNG stdout keeps this read-only for existing real files.
+    import subprocess
+    result=subprocess.run([str(media.ffmpeg),"-v","error","-ss",str(at),"-i",str(path),"-frames:v","1","-vf","scale=160:-2","-f","image2pipe","-vcodec","png","-"],capture_output=True,timeout=60)
+    if result.returncode or not result.stdout:raise AgentError("成片顺序核对抽帧失败")
+    return Image.open(io.BytesIO(result.stdout)).convert("RGB")
+
+
+def audit(media,plan,output,directory,*,no_voice=False,black_min_seconds=.5):
+    timeline_file=directory/"timeline.json";timeline=read_json(timeline_file)
+    report={"version":VERSION,"timeline":timelines(plan,timeline,no_voice=no_voice),"scope":"file_technical_and_timeline_plus_sampled_order; not_visual_or_speech_acceptance"}
+    metrics=media.video_metrics(output);errors=list(report["timeline"]["errors"])
+    if abs(metrics["duration"]-timeline["duration"])>2/timeline["fps"]:errors.append({"code":"export_duration"})
+    if [metrics["width"],metrics["height"]]!=[timeline["width"],timeline["height"]] or abs(metrics["fps"]-timeline["fps"])>.01:errors.append({"code":"export_geometry_or_fps"})
+    if not metrics["audio_present"]:errors.append({"code":"export_audio_missing"})
+    import subprocess
+    streams=subprocess.run([str(media.ffmpeg),"-hide_banner","-i",str(output)],capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=30)
+    audio_count=len(re.findall(r"Stream #\d+:\d+[^\n]*Audio:",streams.stderr))
+    if audio_count!=1:errors.append({"code":"export_audio_stream_count","actual":audio_count,"expected":1})
+    media.run(["-v","error","-i",str(output),"-map","0:a:0","-vn","-f","null","-"])
+    black=media.run(["-v","info","-i",str(output),"-an","-vf",f"blackdetect=d={black_min_seconds}:pix_th=0.10:pic_th=0.85","-f","null","-"])
+    intervals=[{"start":float(a),"end":float(b),"duration":float(c)} for a,b,c in re.findall(r"black_start:([\d.]+) black_end:([\d.]+) black_duration:([\d.]+)",black.stderr)]
+    # Intentional fades/dark narrative scenes require a content decision.
+    report["black_intervals"]={"status":"needs_review" if intervals else "passed","intervals":intervals,"threshold_seconds":black_min_seconds,"pixel_threshold":.1,"black_pixel_ratio":.85,"scope":"luminance_detector_with_subtitle_tolerance_not_narrative_judgment"}
+    order=[]
+    for clip in timeline["clips"]:
+        for relative in (0, max(0,clip["duration"]/2-1/timeline["fps"])):
+            source=frame(media,clip["path"],relative);final=frame(media,output,clip["start"]+relative)
+            if source.size!=final.size:errors.append({"code":"order_sample_geometry","shot_id":clip["shot_id"]});continue
+            # Ignore subtitle strip, tolerate final lossy encoding. This is a
+            # technical order heuristic, never a person's identity judgment.
+            box=(0,0,source.width,round(source.height*.65))
+            difference=sum(ImageStat.Stat(ImageChops.difference(source.crop(box),final.crop(box))).mean)/3
+            status="matched" if difference<=12 else "mismatch"
+            order.append({"shot_id":clip["shot_id"],"relative_at":relative,"at":clip["start"]+relative,"mean_abs_pixel_difference":difference,"status":status})
+            if status=="mismatch":errors.append({"code":"encoded_order_sample_mismatch","shot_id":clip["shot_id"],"at":clip["start"]+relative})
+    ass=(directory/"subtitles.ass").read_text(encoding="utf-8-sig");expected=directory/"audit-expected.ass"
+    media.write_ass(expected,timeline["dialogue"],timeline["duration"],timeline["preview"],timeline["simulated"])
+    if ass!=expected.read_text(encoding="utf-8-sig"):errors.append({"code":"subtitle_source_mismatch"})
+    expected.unlink()
+    report.update(status="failed" if errors else "needs_review" if intervals else "technical_passed",errors=errors,metrics=metrics,
+                  encoded_order={"scope":"first_and_midpoint_top_65_percent_pixel_comparison","threshold":12,"samples":order,"all_frames_checked":False},
+                  audio_content={"status":"not_checked","reason":"no_recognition_run"},audio_stream_count=audio_count,lip_sync="not_checked",inputs=[artifact(output),artifact(timeline_file)],policy={"black_min_seconds":black_min_seconds})
+    path=directory/"delivery-audit.json";write_json(path,report)
+    return {"path":str(path),"report":report,"files":[artifact(path)]}

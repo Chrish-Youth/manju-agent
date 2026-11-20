@@ -1,0 +1,75 @@
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
+const path=require('node:path');
+
+class Element{
+  constructor(tag){this.tag=tag;this.children=[];this.textContent='';}
+  append(...items){this.children.push(...items);}
+  text(){return [this.textContent,...this.children.map(c=>c.text())].join('\n');}
+}
+function desk(){
+  const nodes={'error-banner':new Element('div'),'error-details':new Element('button')};
+  nodes['error-banner'].querySelector=()=>nodes.message||(nodes.message=new Element('span'));
+  const ctx=vm.createContext({document:{createElement:tag=>new Element(tag),getElementById:id=>nodes[id],querySelector:()=>({content:'isolated-test-token'})},TimelineMath:{layout:()=>({})}});
+  const source=fs.readFileSync(path.join(__dirname,'../manju_agent/web/app.js'),'utf8');
+  const stop=source.indexOf('\nfor(const b of document.querySelectorAll("[data-view]"))');
+  assert.ok(stop>0,'Load real app functions before DOM event registration');
+  vm.runInContext(source.slice(0,stop),ctx);
+  return {nodes,ctx,render(d,routes={}){const body=new Element('div');ctx.fixture={d,routes,body};vm.runInContext('state={director:fixture.d,routes:fixture.routes};renderDirectorProblem(fixture.body,fixture.d)',ctx);return body;}};
+}
+
+test('legacy capability failure offers ordinary production without isolation',()=>{
+  const app=desk(),p={code:'capability_route_unverified',message:'old preserved message',objects:['reference'],evidence:{}};
+  const body=app.render({result_state:'blocked',last_problem:p},{reference:{evidence:{records:4,independent_content_passed:0}}});
+  assert.match(body.text(),/Qwen 参考生成/);assert.match(body.text(),/已登记 4 条历史记录，独立内容通过 0 条/);
+  assert.match(body.text(),/无需先建隔离副本/);assert.match(body.text(),/继续计入原项目预算/);
+  assert.ok(!body.text().includes('恢复制作前需要'));
+  assert.match(body.text(),/old preserved message/);assert.ok(!body.text().includes('已经通过生产验收'));
+});
+test('new diagnosis shows real gaps; generic error is text and stale errors disappear',()=>{
+  const app=desk(),p={code:'capability_route_unverified',objects:['reference'],evidence:{route_readiness:{records:2,eligible_records:0,record_gaps:[{missing:['environment_not_recorded','independent_content_not_passed']}]}}};
+  assert.match(app.render({result_state:'blocked',last_problem:p}).text(),/未记录执行时环境；缺少独立内容验收/);
+  const message='<img src=x onerror=fetch("secret")>';
+  const generic=app.render({result_state:'blocked',last_problem:{code:'external_service_failed',message}});
+  assert.match(generic.text(),/当前阻塞原因/);assert.ok(generic.text().includes(message));
+  assert.ok(!generic.children.some(c=>c.tag==='img'));
+  assert.equal(app.render({result_state:'delivered',last_problem:p}).children.length,0);
+});
+test('banner exposes details only for a current blocked director',()=>{
+  const app=desk();app.render({result_state:'blocked',last_problem:{code:'capability_route_unverified'}});
+  vm.runInContext('error("制作暂停")',app.ctx);assert.equal(app.nodes['error-details'].hidden,false);
+  app.render({result_state:'running',last_problem:{code:'old'}});
+  vm.runInContext('error("其他操作错误")',app.ctx);assert.equal(app.nodes['error-details'].hidden,true);
+});
+test('old certificate error is explained without hiding unrelated failures',()=>{
+  const app=desk();app.render({result_state:'blocked',last_problem:{code:'capability_route_unverified',message:'old gate'}});
+  vm.runInContext('state.error="old gate";error(state.error)',app.ctx);
+  assert.match(app.nodes.message.textContent,/旧版生产前置限制已取消/);
+  vm.runInContext('error("缺少参考图")',app.ctx);assert.equal(app.nodes.message.textContent,'缺少参考图');
+  vm.runInContext('state.error="预算不足";error(state.error)',app.ctx);assert.equal(app.nodes.message.textContent,'预算不足');
+  vm.runInContext('state.error="错误：old gate";error(state.error)',app.ctx);assert.match(app.nodes.message.textContent,/旧版生产前置限制已取消/);
+});
+test('pending queue names only affected shots and offers separate review playback',()=>{
+  const app=desk(),body=new Element('section');
+  app.ctx.fixture={body};
+  vm.runInContext(`state={shots:[{shot_id:'s1',index:1},{shot_id:'s2',index:2}],review_preview:{url:'/media/review'},output:''};
+    renderPendingQueue(fixture.body,{remaining_problems:[{objects:['s2'],message:'<script>identity dispute</script>'}]});`,app.ctx);
+  assert.match(body.text(),/镜头 02 · 待处理/);assert.ok(!body.text().includes('镜头 01'));
+  assert.ok(body.text().includes('<script>identity dispute</script>'));assert.ok(!body.children.some(c=>c.tag==='script'));
+  assert.match(body.text(),/查看整集审片预览/);assert.match(body.text(),/独立镜头继续执行/);
+  assert.equal(vm.runInContext('filmSource()',app.ctx),'/media/review');
+  assert.equal(vm.runInContext('isReviewFilm()',app.ctx),true);
+  vm.runInContext(`state.output='/media/final'`,app.ctx);
+  assert.equal(vm.runInContext('filmSource()',app.ctx),'/media/final');
+  assert.equal(vm.runInContext('isReviewFilm()',app.ctx),false);
+});
+test('missing preview keeps queue usable and explains encoder failure',()=>{
+  const app=desk(),body=new Element('section');app.ctx.fixture={body};
+  vm.runInContext(`state={shots:[{shot_id:'s1',index:1}],output:''};
+    renderPendingQueue(fixture.body,{remaining_problems:[{objects:['s1'],message:'needs review'}],review_preview_problem:{message:'encoder unavailable'}});`,app.ctx);
+  assert.match(body.text(),/审核此镜头/);assert.match(body.text(),/encoder unavailable/);
+  assert.ok(!body.text().includes('查看整集审片预览'));
+  assert.equal(vm.runInContext('filmSource()',app.ctx),'');
+});

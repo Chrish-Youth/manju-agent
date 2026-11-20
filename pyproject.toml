@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manju-agent"
+version = "0.1.0"
+description = "Local comic-drama production with ComfyUI and Alibaba DashScope"
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.11,<3", "Pillow>=11,<13", "httpx>=0.28,<1", "dashscope>=1.27.7,<2", "websocket-client>=1.8,<2", "imageio-ffmpeg>=0.6,<1", "pywebview>=6.2.1,<7"]
+
+[project.scripts]
+manju = "manju_agent.cli:main"
+
+[project.gui-scripts]
+manju-gui = "manju_agent.gui:main"
+
+[tool.setuptools.packages.find]
+include = ["manju_agent*"]
+
+[tool.setuptools.package-data]
+manju_agent = ["web/*.html", "web/*.css", "web/*.js", "prompt_rules/*.txt", "prompt_rules/*.md"]
