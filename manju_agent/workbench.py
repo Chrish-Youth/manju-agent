@@ -177,15 +177,15 @@ class Workbench:
             try: plan=self._plan()
             except (AgentError,ValueError,OSError): plan=None
             with closing(Store(self.root/"data/state.db")) as store:
-                from .director import status as director_status, settings_fingerprint
+                from .director import status as director_status, matches_snapshot
                 director=director_status(store,self.project.project_id) if self.project else None
                 data["director"]=director
                 data["review_preview"]=None
                 data["director_current"]=False
                 data["human_reviews"]=[]
-                if director and plan and director.get("snapshot_hash")==digest(plan.model_dump()):
+                if director and plan:
                     frozen=self.settings.model_copy(deep=True);frozen.media.width=self.project.width;frozen.media.height=self.project.height
-                    if director.get("settings_hash")==settings_fingerprint(frozen):
+                    if matches_snapshot(store,frozen,plan,director):
                         data["director_current"]=True
                         from .human_review import entries
                         for item in entries(self.root,store,frozen,plan,director):
@@ -226,9 +226,8 @@ class Workbench:
                                 selected=store.get(clip["clip_job"])
                                 view.update(clip=self._asset(selected["result"]["path"]),clip_duration=selected["result"]["duration"])
                         data["image_count"]=sum(bool(v["image"] and not v["stale"]) for v in data["shots"])
-                if director and plan and director.get("snapshot_hash")==digest(plan.model_dump()) and director.get("result_state") in {"delivered","delivered_with_defects"}:
-                    frozen=self.settings.model_copy(deep=True);frozen.media.width=self.project.width;frozen.media.height=self.project.height
-                    if director.get("settings_hash")==settings_fingerprint(frozen) and store.reusable(director["delivery_job"]):
+                if data["director_current"] and director.get("result_state") in {"delivered","delivered_with_defects"}:
+                    if store.reusable(director["delivery_job"]):
                         try:
                             bind_cast(self.root,store,plan,strict=True)
                             data["output"]=self._asset(director["delivery"]["path"])
@@ -649,14 +648,15 @@ class Workbench:
 
     def human_review_action(self,data):
         from .human_review import decide
-        from .director import status,settings_fingerprint
+        from .director import status,matches_snapshot
         plan=self._plan()
         if not plan:raise AgentError("请先打开项目分镜")
         settings=self.settings.model_copy(deep=True)
         settings.media.width=self.project.width;settings.media.height=self.project.height
         with closing(Store(self.root/'data/state.db')) as store:
             report=status(store,plan.project_id)
-            if not report or report.get('settings_hash')!=settings_fingerprint(settings):raise AgentError("制作配置已改变，请继续制作更新检查依据后再审核")
+            settings.validate_plan(plan,check_dimensions=True)
+            if not matches_snapshot(store,settings,plan,report):raise AgentError("分镜或制作配置已改变，请继续制作更新检查依据后再审核")
             accepted,item=decide(self.root,store,settings,plan,report,data.get('review_id'),data.get('decision'),data.get('note',''))
         if data['decision']=='reject':
             shot=next(s for s in plan.shots if s.shot_id==item['shot_id'])

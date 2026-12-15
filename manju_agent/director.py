@@ -15,7 +15,7 @@ from PIL import Image
 from .util import AgentError, UnknownSubmission, digest, read_json, write_json, file_hash, canonical
 from .diagnostics import fail, from_exception
 from .director_budget import Budget
-from .models import Plan, Settings, AssetRef, ReferenceLock, Shot, ShotCharacter
+from .models import DEFAULT_PLANNING_MAX_TOKENS, Plan, Settings, AssetRef, ReferenceLock, Shot, ShotCharacter
 from .character_lock import enable, bind, locked_item, image_payload, reference_prompt, endpoint_shot
 from .contracts import requirements
 from .references import import_asset, resolve, review_references, fingerprint
@@ -48,14 +48,50 @@ def casting_prompt(plan,character,outfit=None):
     return "One person only, clear visible face, neutral expression, portrait, consistent requested style. "+character.appearance+" "+style+clean
 
 
-def settings_fingerprint(settings):
+def _settings_values(settings):
     # Normalize typed defaults (e.g. 8 vs 8.0) across JSON save/load.
     normalized=Settings.model_validate(settings.model_dump())
     value=normalized.model_dump()
     if normalized.quality.asr_model and normalized.quality.asr_max_calls:
         from .speech_audit import VERSION as speech_policy
         value["speech_alignment_policy"]=speech_policy
+    return value
+
+
+def settings_fingerprint(settings):
+    # The writer's token budget cannot change an already frozen shot. The
+    # shot count limit applies to the whole plan and is checked separately.
+    value=_settings_values(settings)
+    del value["aliyun"]["shot_plan_max_tokens"],value["limits"]["max_shots"]
     return digest(value)
+
+
+def legacy_settings_fingerprints(settings,store,project):
+    """Reconstruct older full hashes using only recorded planning options."""
+    value=_settings_values(settings)
+    yield digest(value)
+    del value["aliyun"]["shot_plan_max_tokens"]
+    yield digest(value)
+    with store.lock:
+        rows=store.db.execute("SELECT DISTINCT json_extract(payload,'$.max_shots'), "
+                              "json_extract(payload,'$.shot_plan_max_tokens') FROM jobs "
+                              "WHERE project_id=? AND kind='story'",(project,)).fetchall()
+    for count,tokens in rows:
+        if not isinstance(count,int):continue
+        value["limits"]["max_shots"]=count
+        if tokens is None:
+            value["aliyun"].pop("shot_plan_max_tokens",None)
+            yield digest(value)
+        value["aliyun"]["shot_plan_max_tokens"]=DEFAULT_PLANNING_MAX_TOKENS if tokens is None else tokens
+        yield digest(value)
+
+
+def matches_snapshot(store,settings,plan,report):
+    if not report or report.get("snapshot_hash")!=digest(plan.model_dump()):return False
+    try:settings.validate_plan(plan,check_dimensions=True)
+    except AgentError:return False
+    saved=report.get("settings_hash")
+    return saved==settings_fingerprint(settings) or saved in legacy_settings_fingerprints(settings,store,plan.project_id)
 
 
 def status(store,project):
@@ -704,6 +740,12 @@ class Director:
                 current_job=await generate(choice,verdict,bundle,did)
                 failed.append(choice.recipe);supplement=0;protocol_retries=0;protocol_feedback={}
                 self.done(did,{"candidate_id":current_job,"original_basis_preserved":True})
+                # A restart replays the original decision before reaching the
+                # repaired job. A human may have reviewed only that candidate.
+                human=approved(self,p,plan,shot,current_job,stage,context_extra)
+                if human:
+                    self.remember_stage(shot,stage,current_job,human)
+                    return current_job,human
                 continue
             self.done(did,{"state":"blocked","verdict":verdict})
             fail("director_visual_blocked","视觉证据未达到当前要求，保留素材并停止相关下游",category="generation_content" if verdict["decision"]=="rework" else "review_inconclusive",objects=[shot.shot_id],constraints=["locked_identity","story_facts"],evidence={"verdict":verdict,"assessment":checked,"local_model_limitation_confirmed":False})
@@ -913,6 +955,7 @@ class Director:
         self.install(self.p);self.save_snapshot();self.stop_check()
         try:
             from .capabilities import precheck
+            self.production_settings.validate_plan(self.plan,check_dimensions=True)
             precheck(self,static_only=static_only,keyframes_only=keyframes_only)
             await self.casting()
             self.report.pop("review_preview",None)

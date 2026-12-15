@@ -4,13 +4,14 @@ import copy
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from test_pipeline import temporary_workspace
-from test_director import Harness
+from test_director import Harness, fake_visual, PASS
 import test_review_preview as preview_fixture
 from manju_agent.human_review import entries,decide,approved,valid_report
 from manju_agent.acceptance import current,adopt_checked
-from manju_agent.models import Plan
-from manju_agent.util import AgentError,file_hash,read_json,write_json
+from manju_agent.models import Plan, Settings
+from manju_agent.util import AgentError,UnknownSubmission,digest,file_hash,read_json,write_json
 from manju_agent.workbench import Workbench
 from manju_agent.director import Director
 
@@ -21,6 +22,93 @@ class HumanReviewTests(unittest.TestCase):
         return h
 
     def items(self,h):return entries(h.root,h.p.store,h.d.production_settings,h.d.plan,h.d.report)
+
+    def test_old_review_after_planning_change_checks_live_limits_and_visual_settings(self):
+        with temporary_workspace() as f:
+            h=self.fixture(Path(f))
+            try:
+                app=Workbench(h.root)
+                legacy=Settings.model_validate(h.d.production_settings.model_dump()).model_dump()
+                del legacy['aliyun']['shot_plan_max_tokens']
+                legacy['limits']['max_shots']=len(h.d.plan.shots)+3
+                store=h.p.store
+                store.ensure(h.plan.project_id,'draft-old','story','plan',{'max_shots':legacy['limits']['max_shots']})
+                h.d.persist(settings_hash=digest(legacy))
+                app.settings.aliyun.shot_plan_max_tokens*=2
+                app.settings.limits.max_shots+=1
+                view=app.snapshot()
+                self.assertTrue(view['director_current'])
+                self.assertTrue(view['review_preview']['url'])
+                item,=view['human_reviews']
+                self.assertTrue(item['can_decide'])
+                command={'review_id':item['review_id'],'decision':'pass','note':'fixture'}
+                app.settings.quality.vision_model+='-changed'
+                self.assertFalse(app.snapshot()['director_current'])
+                with self.assertRaises(AgentError):app.command('human-review',command)
+                app.settings.quality.vision_model=h.settings.quality.vision_model
+                app.settings.limits.max_shots=len(h.d.plan.shots)-1
+                self.assertFalse(app.snapshot()['director_current'])
+                with self.assertRaises(AgentError):app.command('human-review',command)
+                app.settings.limits.max_shots=len(h.d.plan.shots)
+                app.command('human-review',command)
+                app.settings.aliyun.shot_plan_max_tokens+=1
+                self.assertEqual(app.snapshot()['human_reviews'][0]['status'],'passed')
+                self.assertEqual(h.p.store.assessment(item['source_assessment'])['status'],'review_conflict')
+            finally:h.close()
+
+    @staticmethod
+    def unclear(context):
+        return fake_visual(context,{**PASS,'decision':'uncertain','identity_passed':None,
+            'summary':'unclear','issues':[{'code':'unclear','expected':'visible face','evidence':'synthetic occlusion'}]})
+
+    def test_export_with_previous_shot_references_preserves_review_and_note(self):
+        with temporary_workspace() as f:
+            h=Harness(Path(f))
+            def review(context,frames,refs):
+                if context['stage']=='export' and context['requirements']['shot_id']=='s2':
+                    return self.unclear(context)
+                return h.review(context,frames,refs)
+            h.d.review_provider=review
+            try:
+                self.assertEqual(h.run()['result_state'],'needs_review')
+                app=Workbench(h.root)
+                item,=app.snapshot()['human_reviews']
+                self.assertEqual(item['stage'],'export')
+                self.assertTrue(any(r['target'].startswith('previous_basis:') for r in item['references']))
+                app.command('human-review',{'review_id':item['review_id'],'decision':'pass','note':'checked segment'})
+                saved,=app.snapshot()['human_reviews']
+                self.assertEqual((saved['status'],saved['note']),('passed','checked segment'))
+                h.plan=app._plan()
+                h.d=Director(h.p,decide_provider=h.decide,review_provider=review)
+                self.assertEqual(h.run()['result_state'],'delivered')
+            finally:h.close()
+
+    def test_repaired_candidate_manual_pass_applies_when_replaying_repair(self):
+        with temporary_workspace() as f:
+            h=Harness(Path(f),fail_image=True)
+            checks=[]
+            def review(context,frames,refs):
+                if context['stage']=='image' and context['requirements']['shot_id']=='s1':
+                    checks.append(context)
+                    if len(checks)>1:return self.unclear(context)
+                return h.review(context,frames,refs)
+            h.d.review_provider=review
+            try:
+                self.assertEqual(h.run()['result_state'],'needs_review')
+                app=Workbench(h.root)
+                item,=app.snapshot()['human_reviews']
+                self.assertEqual(h.p.store.get(item['job_id'])['kind'],'image_candidate')
+                before=(len(checks),len(h.generations))
+                app.command('human-review',{'review_id':item['review_id'],'decision':'pass','note':'checked candidate'})
+                h.plan=app._plan()
+                h.d=Director(h.p,decide_provider=h.decide,review_provider=review)
+                self.assertEqual(h.run()['result_state'],'delivered')
+                self.assertEqual(before,(len(checks),len(h.generations)))
+                saved=h.d.report['human_resolutions']['s1']['image']
+                self.assertEqual(saved['job_id'],item['job_id'])
+                self.assertEqual(saved['status'],'accepted_manual')
+                self.assertIn('clip',h.d.report['stage_results']['s1'])
+            finally:h.close()
 
     def test_queue_explains_problem_and_displays_exact_locked_reference_and_candidate(self):
         with temporary_workspace() as f:
@@ -66,6 +154,32 @@ class HumanReviewTests(unittest.TestCase):
                 first,_=decide(*args);second,_=decide(*args)
                 self.assertEqual(first,second);self.assertEqual(self.items(h)[0]['status'],'passed')
                 self.assertEqual(h.p.store.assessment(item['source_assessment'])['status'],'review_conflict')
+            finally:h.close()
+
+    def test_pre_upgrade_manual_record_is_bound_to_the_same_review_scope(self):
+        with temporary_workspace() as f:
+            h=self.fixture(Path(f))
+            try:
+                old=Settings.model_validate(h.d.production_settings.model_dump()).model_dump()
+                del old['aliyun']['shot_plan_max_tokens']
+                with patch('manju_agent.director.settings_fingerprint',return_value=digest(old)):
+                    item,=self.items(h)
+                    original,_=decide(h.root,h.p.store,h.d.production_settings,h.d.plan,h.d.report,item['review_id'],'pass','old note')
+                h.d.production_settings.aliyun.shot_plan_max_tokens*=2
+                saved,=self.items(h)
+                self.assertEqual((saved['status'],saved['note']),('passed','old note'))
+                self.assertEqual(saved['scope_key'],original['evidence']['human_review']['scope_key'])
+                h.d.production_settings.media.fps+=1
+                self.assertEqual(self.items(h)[0]['status'],'pending')
+            finally:h.close()
+
+    def test_shot_budget_is_enforced_before_dispatching_single_shot_workers(self):
+        with temporary_workspace() as f:
+            h=Harness(Path(f))
+            try:
+                h.d.production_settings.limits.max_shots=len(h.plan.shots)-1
+                with self.assertRaisesRegex(AgentError,'镜头数'):h.run()
+                self.assertFalse(h.generations or h.reviews or h.decisions)
             finally:h.close()
 
     def test_stale_candidate_frame_or_reference_cannot_keep_human_acceptance(self):
@@ -130,6 +244,7 @@ class HumanReviewTests(unittest.TestCase):
             h=self.fixture(Path(f))
             try:
                 item=self.items(h)[0]
+                decide(h.root,h.p.store,h.d.production_settings,h.d.plan,h.d.report,item['review_id'],'pass')
                 payload=copy.deepcopy(h.p.store.get(item['review_job'])['payload'])
                 payload['policy']['model']='other-review-version'
                 jid=h.p.ensure(h.plan.project_id,'parallel','director_review','s1_clip',payload,[item['job_id']])
@@ -139,6 +254,9 @@ class HumanReviewTests(unittest.TestCase):
                 blocked=self.items(h)[0];self.assertFalse(blocked['can_decide'])
                 self.assertIn('未知审片请求',blocked['disabled_reason'])
                 with self.assertRaises(AgentError):decide(h.root,h.p.store,h.d.production_settings,h.d.plan,h.d.report,item['review_id'],'pass')
+                with self.assertRaises(UnknownSubmission):
+                    asyncio.run(h.d.check_stage(h.p,h.d.plan,h.d.plan.shots[0],item['job_id'],'clip',
+                        context_extra={k:item['payload']['context'][k] for k in ('rendered_media','crop')}))
             finally:h.close()
 
 

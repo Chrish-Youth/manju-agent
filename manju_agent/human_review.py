@@ -38,11 +38,23 @@ def workflow_files(root, settings):
 
 def context(d,p,plan,shot,jid,stage,extra=None):
     from .director_review import review_inputs
-    from .director import settings_fingerprint
+    from .director import settings_fingerprint,legacy_settings_fingerprints
     payload=review_inputs(d,p,plan,shot,jid,stage,context_extra=extra)[-1]
-    key=digest({"version":VERSION,"review":scope_hash(payload),"shot":shot.model_dump(),
-                "settings":settings_fingerprint(d.production_settings),
-                "workflows":workflow_files(d.root,d.production_settings)})
+    scope={"version":VERSION,"review":scope_hash(payload),"shot":shot.model_dump(),
+           "workflows":workflow_files(d.root,d.production_settings)}
+    key=digest({**scope,"settings":settings_fingerprint(d.production_settings)})
+    # Existing manual records are immutable. Keep their exact scope when
+    # reading a decision made before the planning settings were separated.
+    with p.store.lock:
+        rows=p.store.db.execute(
+            "SELECT json_extract(report,'$.evidence.human_review.scope_key') FROM assessments "
+            "WHERE json_extract(report,'$.binding.job_id')=? AND json_extract(report,'$.evidence.human_review.version')=? "
+            "ORDER BY json_extract(report,'$.at') DESC",(jid,VERSION)).fetchall()
+    if rows and rows[0][0]!=key:
+        compatible={digest({**scope,"settings":fp})
+                    for fp in legacy_settings_fingerprints(d.production_settings,p.store,plan.project_id)}
+        compatible.add(key)
+        key=next((row[0] for row in rows if row[0] in compatible),key)
     return key,payload
 
 
@@ -71,9 +83,12 @@ def approved(d,p,plan,shot,jid,stage,extra=None):
     if stage not in STAGES:return None
     with p.store.lock:
         if not p.store.db.execute("SELECT 1 FROM assessments WHERE json_extract(report,'$.binding.job_id')=? AND json_extract(report,'$.evidence.human_review.version')=? LIMIT 1",(jid,VERSION)).fetchone():return None
-    key,_=context(d,p,plan,shot,jid,stage,extra)
+    key,payload=context(d,p,plan,shot,jid,stage,extra)
     report=latest(p.store,key)
-    if report and report["binding"]["job_id"]==jid and valid_report(report):return report
+    if report and report["binding"]["job_id"]==jid and valid_report(report):
+        from .director_review import unresolved_review
+        unresolved_review(p,plan,payload,None)
+        return report
     return None
 
 
@@ -126,11 +141,11 @@ def entries(root,store,settings,plan,report):
                 for ref in references:
                     name=ref['target']
                     if name=='accepted_keyframe':continue
-                    previous=name.startswith('previous_basis:');key_name=name.removeprefix('previous_basis:')
+                    is_previous=name.startswith('previous_basis:');key_name=name.removeprefix('previous_basis:')
                     cid=key_name.removeprefix('outfit:').split('/')[0]
                     character=next((c.name for c in plan.characters if c.character_id==cid),cid)
                     version=payload['context']['references'].get(name,{}).get('version')
-                    ref['label']=('前镜' if previous else '')+('服装 / 状态基准' if key_name.startswith('outfit:') else '人物定妆基准')+' · '+character+(f' · v{version}' if version else '')
+                    ref['label']=('前镜' if is_previous else '')+('服装 / 状态基准' if key_name.startswith('outfit:') else '人物定妆基准')+' · '+character+(f' · v{version}' if version else '')
                 item.update(review_id=digest([key,report["snapshot_hash"],guards]),scope_key=key,stage=stage,job_id=jid,
                             source_assessment=(checked or {}).get("token"),review_job=rid,files=guards,
                             path=source["result"]["path"],frames=frames,references=references,
