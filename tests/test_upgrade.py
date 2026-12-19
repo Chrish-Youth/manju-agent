@@ -1,7 +1,7 @@
 from __future__ import annotations
 import asyncio,contextlib,io,json,shutil,unittest,wave
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import httpx
 from PIL import Image
 from manju_agent.models import Settings,Plan,AssetRef
@@ -67,6 +67,31 @@ class PromptTests(unittest.TestCase):
             b=rewrite(c,"test",context,[{"label":"<Picture 1>"}],directory)
             self.assertEqual(a["prompt"],b["prompt"]);self.assertEqual(len(c.calls),1)
             self.assertIn("first-frame anchor",c.calls[0]["messages"][0]["content"][0]["text"])
+
+    def test_complete_mode_rules_match_request_and_saved_evidence(self):
+        cases = (
+            ("first_frame", "base-en.txt", ["<Picture 1>"]),
+            ("first_last", "base-en.txt", ["<Picture 1>", "<Picture 2>"]),
+            ("ref2va", "ref-en.txt", ["<Picture 1>", "<Video 1>"]),
+        )
+        for mode, filename, labels in cases:
+            with self.subTest(mode=mode), temporary_workspace() as folder:
+                directory = Path(folder)
+                guide = (ROOT / "manju_agent" / "prompt_rules" / filename).read_text(encoding="utf-8")
+                self.assertTrue(guide.strip())
+                client = Mock()
+                client.call.return_value = {"output": {"choices": [{"message": {"content": json.dumps(fields(mode))}}]}}
+                result = rewrite(client, "test", {"mode": mode, "duration": 5},
+                                 [{"label": label} for label in labels], directory)
+                client.call.assert_called_once()
+                message = client.call.call_args.kwargs["messages"][0]
+                self.assertEqual(message["role"], "system")
+                system = message["content"][0]["text"]
+                self.assertEqual(system.count(guide), 1)
+                contract = read_json(directory / "h3-contract.json")
+                self.assertEqual(contract["system_prompt"], system)
+                self.assertEqual(contract["prompt_version"], "sha256:" + digest(system))
+                self.assertEqual(read_json(Path(result["path"]))["guide_hash"], digest(guide))
 
     def test_planning_schema_does_not_invent_library_or_end_refs(self):
         schema=generation_schema();shot=schema["properties"]["shots"]["items"]["properties"]
@@ -196,6 +221,28 @@ class DynamicHarness:
     def close(self):self.p.close()
 
 class CacheTests(unittest.TestCase):
+    def test_rule_change_refreshes_video_prompt_without_regenerating_keyframe(self):
+        with temporary_workspace() as folder:
+            root = Path(folder)
+            rules = root / "prompt_rules"
+            shutil.copytree(ROOT / "manju_agent" / "prompt_rules", rules)
+            h = DynamicHarness(root)
+            try:
+                with patch("manju_agent.h3.RULE_DIR", rules):
+                    h.run()
+                    base = rules / "base-en.txt"
+                    updated = base.read_text(encoding="utf-8") + "\nKeep the horizon level.\n"
+                    base.write_text(updated, encoding="utf-8")
+                    h.run()
+                    h.run()
+                self.assertEqual(len(h.prompts), 2)
+                self.assertNotIn(updated, h.prompts[0]["messages"][0]["content"][0]["text"])
+                self.assertIn(updated, h.prompts[1]["messages"][0]["content"][0]["text"])
+                self.assertEqual([call[0] for call in h.calls],
+                                 ["local-image.json", "h3-first-last.json", "h3-first-last.json"])
+            finally:
+                h.close()
+
     def test_tail_edit_uses_actual_first_frame_and_bound_reference_even_with_z_image(self):
         with temporary_workspace() as folder:
             h=DynamicHarness(Path(folder))
