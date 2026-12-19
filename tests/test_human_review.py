@@ -163,6 +163,9 @@ class HumanReviewTests(unittest.TestCase):
                 old=Settings.model_validate(h.d.production_settings.model_dump()).model_dump()
                 del old['aliyun']['shot_plan_max_tokens']
                 with patch('manju_agent.director.settings_fingerprint',return_value=digest(old)):
+                    # The archived director report and the decision were made
+                    # on the same version of the application.
+                    h.d.persist(settings_hash=digest(old))
                     item,=self.items(h)
                     original,_=decide(h.root,h.p.store,h.d.production_settings,h.d.plan,h.d.report,item['review_id'],'pass','old note')
                 h.d.production_settings.aliyun.shot_plan_max_tokens*=2

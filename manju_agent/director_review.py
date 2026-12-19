@@ -78,6 +78,24 @@ def protocol_feedback(code,objects,message,motion_mode,evidence=None):
                             "static_frame_rule":"静态漫画核对代表性姿态/状态，不要求画内人物、屏幕播放或UI状态实际运动；此盲区须报告。动态模式仍核对所要求的运动。"}}
 
 
+def review_motion_mode(d,p,shot,stage,job,segment):
+    """Review the actual clip source, including when the episode mixes routes."""
+    if stage not in {"clip","export"}:
+        return d.report.get("motion_mode","per_shot_generation")
+    clip=job
+    if stage=="export":
+        saved=d.report.get("shot_results",{}).get(shot.shot_id,{})
+        clip=p.store.get(saved["clip_job"]) if saved.get("clip_job") else None
+        if (not clip or not segment or segment.get("shot_id")!=shot.shot_id
+                or segment.get("path")!=(clip.get("result") or {}).get("path")
+                or saved.get("clip_sha256")!=output_sha(p.store,clip["job_id"])):
+            fail("review_clip_stale","成片分段与当前镜头片段不符",objects=[shot.shot_id])
+    if (clip["kind"]!="clip" or clip["project_id"]!=job["project_id"] or clip["logical_id"]!=shot.shot_id
+            or not isinstance(clip["payload"].get("is_video"),bool)):
+        fail("review_clip_source","缺少当前镜头的生成方式和片段绑定",objects=[shot.shot_id])
+    return "per_shot_generation" if clip["payload"]["is_video"] else "static_comic_camera"
+
+
 def review_inputs(d,p,plan,shot,jid,stage,*,supplement=0,refs_override=None,context_extra=None,prior_issues=()):
     sha=output_sha(p.store,jid);job=p.store.get(jid)
     refs=refs_override if refs_override is not None else review_references(d.root,p.store,plan,shot)
@@ -86,7 +104,8 @@ def review_inputs(d,p,plan,shot,jid,stage,*,supplement=0,refs_override=None,cont
     if stage in {"video","upscale","clip","export","continuity"} and shot.continuity:
         end_refs=review_references(d.root,p.store,plan,endpoint_shot(plan,shot,end=True))
         refs.update({k:v for k,v in end_refs.items() if k.startswith("outfit:") and any(k.startswith("outfit:"+cid+"/") for cid in ids)})
-    basis=contract(plan,shot,stage,refs,motion_mode=d.report.get("motion_mode","per_shot_generation"))
+    motion_mode=review_motion_mode(d,p,shot,stage,job,(context_extra or {}).get("segment"))
+    basis=contract(plan,shot,stage,refs,motion_mode=motion_mode)
     if stage=='identity' and (context_extra or {}).get('casting_audition')==PRIMARY_AUDITION:
         locked_ids={i.visual_identity_id for i in plan.visual_identities if i.reference_lock}
         if refs or any(s['identity_required'] or s['identity_sha256'] or s['visual_identity_id'] in locked_ids for s in basis['subjects']):
@@ -115,7 +134,7 @@ def review_inputs(d,p,plan,shot,jid,stage,*,supplement=0,refs_override=None,cont
              "anchors":{k:{x:v.get(x) for x in ("sha256","assessment")} for k,v in anchors.items()},
              "visual_contract":basis,"identity_required":any(s["identity_required"] for s in basis["subjects"]),"state_required":any(s["state_required"] for s in basis["subjects"]),
              "supplement":supplement,"prior_issues":list(prior_issues),"original_basis_only":True,
-             "motion_mode":d.report.get("motion_mode","per_shot_generation"),**(context_extra or {})}
+             **(context_extra or {}),"motion_mode":motion_mode}
     policy={"version":VERSION,"model":d.production_settings.quality.vision_model,"host":p.settings.aliyun.base_url,
             "supplement":supplement,"sampling":d.production_settings.quality.video_sampling.model_dump()}
     payload={"source_job":jid,"source_sha256":sha,"context":context,"policy":policy}
@@ -142,15 +161,26 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
     rid=p.ensure(plan.project_id,d.report["snapshot_hash"][:20],"director_review",shot.shot_id+"_"+stage,payload,[jid])
     unresolved_review(p,plan,payload,rid)
     attach(p.store,rid,jid)
+    known=False
     if supplement:
-        from .judgment import additional_review_count
-        used=additional_review_count(p.store,plan.project_id,jid,sha,stage)
+        from .judgment import additional_review_count,export_window
+        segment=context.get("segment")
+        used=additional_review_count(p.store,plan.project_id,jid,sha,stage,segment=segment)
         existing=p.store.get(rid)
         folder=p.root/"projects"/plan.project_id/"assets"/rid
         known=any(folder.glob("attempt-*/provider-result.json"))
         if used>=d.budget.policy["max_evidence_reviews"] and not p.store.reusable(rid) and not known and existing["state"]!="unknown":
             fail("evidence_review_limit","同素材的补证次数已用完；重启或改协议名不刷新次数",category="review_inconclusive",evidence={"used":used,"limit":d.budget.policy["max_evidence_reviews"]})
-    if parent and not p.store.reusable(rid):
+        parent="evidence:"+stage+":"+jid+":"+str(supplement)
+        if stage=="export":parent+=":"+digest(export_window(segment))
+        if known or p.store.reusable(rid):
+            # Recover the actual owner for receipts written before export
+            # reservations were separated. A local replay reserves nothing.
+            parent=next((row["parent"] for row in d.budget.rows()
+                         if row["key"].startswith("job:"+rid+":") and row["parent"]),None)
+        else:
+            d.budget.reserve(parent,{"model":2},shot=shot.shot_id)
+    if parent and not known and not p.store.reusable(rid):
         rows=d.budget.rows();owner=next((r for r in rows if r['key']==parent),None)
         remaining=json.loads(owner['costs']).get('model',0)-sum(json.loads(r['costs']).get('model',0) for r in rows if r['parent']==parent) if owner else 0
         if remaining<2:

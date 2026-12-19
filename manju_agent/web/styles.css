@@ -191,6 +191,10 @@ dialog{background:#20262f;border:1px solid #505b6b;border-radius:10px;color:var(
 .advanced .check{font-size:13px;line-height:1.7;display:flex;gap:8px;align-items:flex-start}
 .advanced .check input{width:auto;flex:0 0 auto;margin-top:5px}
 .advanced>button{width:100%;margin-top:12px}
+.human-review-list{position:relative;max-height:max(240px,calc(100dvh - 300px));overflow-y:auto;scrollbar-width:thin}
+.human-review-list>*{flex-shrink:0}
+.human-review-list .check{cursor:pointer;font-size:13px;padding:5px 8px;margin-bottom:6px}
+.human-review-list .check input{width:auto;accent-color:var(--accent)}
 @media(max-width:1100px){.keyframe-gallery{padding:18px}.keyframe-grid{grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:18px}.gallery-image{height:220px}}
 .strategy-field{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0}.strategy-field select{min-width:260px;flex:1}.strategy-field .muted{flex-basis:100%}.director-status{padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.director-status p{line-height:1.6}
 .review-notice{position:fixed;z-index:15;top:var(--header);left:var(--rail);right:0;height:64px;display:flex;align-items:center;gap:10px;padding:10px 20px;background:var(--surface);border-bottom:1px solid var(--line);color:var(--ink);font-size:14px}.review-notice span{flex:1;min-width:0;overflow-wrap:anywhere}.review-notice button{flex:none}.review-pending .workspace{margin-top:64px;height:calc(100dvh - var(--header) - var(--footer) - 64px)}.pending-shot{padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.pending-shot p{margin:6px 0 10px;line-height:1.6}.review-notice[hidden]{display:none}#film-inspector{overflow-y:auto;min-height:0}

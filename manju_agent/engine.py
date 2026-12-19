@@ -75,6 +75,8 @@ class Production:
         return voices.get(char.character_id) or voices.get(char.name) or voices.get(char.voice_id) or char.voice_id or voices.get("default", "")
 
     def ensure(self,project,revision,kind,logical,payload,deps=()):
+        if self.director:
+            return self.store.ensure(project,revision,kind,logical,payload,deps,max_jobs=self.director.production_settings.limits.max_jobs)
         jid=digest([project,kind,logical,digest(payload)])[:32]
         exists=self.store.db.execute("SELECT 1 FROM jobs WHERE job_id=?",(jid,)).fetchone()
         if not exists and self.store.job_count(project,revision)>=self.settings.limits.max_jobs:
@@ -306,7 +308,7 @@ class Production:
             if not static_only and not keyframes_only and shot.workflow_kind!="text_to_image" and shot.video_mode=="first_last" and shot.end_frame: resolve(self.root,self.store,[shot.end_frame],media_type="image")
             if not no_voice and shot.dialogue_ids and shot.native_audio!="mute" and not shot.allow_native_dialogue and not static_only and not keyframes_only and shot.workflow_kind!="text_to_image":
                 raise AgentError(f"镜头 {shot.shot_id} 有 CosyVoice 对白。H3 原声为不可分离混合音轨，请静音或明确允许混用；淡化也不能去除重复对白")
-            if not requested["static_only"] and shot.workflow_kind != "text_to_image" and shot.video_mode == "first_last" and not shot.end_frame:
+            if not requested["static_only"] and not requested["keyframes_only"] and shot.workflow_kind != "text_to_image" and shot.video_mode == "first_last" and not shot.end_frame:
                 if not shot.end_frame_prompt.strip():
                     fail("tail_missing", "首尾帧模式缺少尾帧或尾帧编辑要求", objects=[shot.shot_id])
                 _, end_items=endpoint_references(self.root,self.store,plan,shot)
@@ -362,26 +364,27 @@ class Production:
             if video_workflow and s.upscale.enabled:
                 upscale_workflow = await asyncio.to_thread(prepare_upscale, self)
         images, audio_jobs, pending = {}, {}, []
+        register = self.ensure if self.director else self.store.ensure
         for shot in plan.shots:
             refs=self.image_input(plan,shot)
             self.image_reference_inputs[shot.shot_id]=refs
             shot_workflow=self.image_workflows.get(shot.shot_id,image_workflow)
             payload = image_payload(s, plan, shot, shot_workflow, refs, self.simulated)
             validate_targets(plan,shot,refs)
-            jid = self.store.ensure(plan.project_id, revision, "image", shot.shot_id, payload)
+            jid = register(plan.project_id, revision, "image", shot.shot_id, payload)
             images[shot.shot_id] = jid
             def image_handler(directory, shot=shot, jid=jid, shot_workflow=shot_workflow):
                 if self.simulated:
                     from .text_contracts import composite_result
                     return composite_result(self.image_provider(shot, directory),shot.text_requirements,directory,self.settings.media.font_file)
                 return self.render_image(plan,shot,jid,shot_workflow,shot.positive_prompt,shot.seed,directory)
-            pending.append(self.execute(jid, image_handler, self.gpu_slot, external=None if self.simulated else "comfy"))
+            pending.append((jid, image_handler, self.gpu_slot, None if self.simulated else "comfy"))
         remaining_chars = 0
         if not no_voice:
             for line in plan.dialogue:
                 voice = "offline-tone" if self.simulated else self.voice(plan, line)
                 payload = tts_payload(s, line.text, voice, line.emotion, line.generation, self.simulated)
-                jid = self.store.ensure(plan.project_id, revision, "tts", line.line_id, payload)
+                jid = register(plan.project_id, revision, "tts", line.line_id, payload)
                 audio_jobs[line.line_id] = jid
                 if not self.simulated and not self.store.reusable(jid):
                     cached = self.store.reusable_payload("tts", payload, exclude=jid)
@@ -393,16 +396,14 @@ class Production:
                     if self.simulated:
                         return self.tts_provider(line, directory)
                     return synthesize_job(self, jid, payload, directory)
-                pending.append(self.execute(jid, tts_handler, self.api_slots, external=None if self.simulated else "tts"))
+                pending.append((jid, tts_handler, self.api_slots, None if self.simulated else "tts"))
         if remaining_chars > s.aliyun.max_tts_characters_per_run:
-            for request in pending:
-                request.close()
             raise AgentError("待生成配音字符数超过单次运行预算；请调整预算或缩短台词")
-        if len(images) + len(audio_jobs) + 2 * len(plan.shots) + len(video_workflows) * int(s.upscale.enabled) + 1 > s.limits.max_jobs:
-            for request in pending:
-                request.close()
+        # Director workers see only one shot. Their full-episode check runs
+        # before casting, and each individual registration is capped above.
+        if not self.director and len(images) + len(audio_jobs) + 2 * len(plan.shots) + len(video_workflows) * int(s.upscale.enabled) + 1 > s.limits.max_jobs:
             raise AgentError("任务数量超过预算")
-        await self.batch(pending)
+        await self.batch([self.execute(jid, handler, slot, external=external) for jid, handler, slot, external in pending])
         if s.quality.enabled:
             images = await KeyframeQuality(self, plan, revision, image_workflow).run(images)
         awaiting = []
@@ -581,7 +582,7 @@ class Production:
             acceptance = video_acceptance.get(shot.shot_id) if is_video else editorial.get(shot.shot_id,{}).get("assessment")
             if not is_video and not acceptance and s.quality.enabled:
                 acceptance=self.store.quality_reports(plan.project_id,revision).get(shot.shot_id,{}).get("assessment")
-            jid = self.store.ensure(plan.project_id, revision, "clip", shot.shot_id, payload, [source_jid])
+            jid = register(plan.project_id, revision, "clip", shot.shot_id, payload, [source_jid])
             attach(self.store,jid,source_jid,acceptance)
             clip_jobs[shot.shot_id] = jid
             def clip_handler(directory, source=source, duration=durations[shot.shot_id], is_video=is_video, camera=shot.camera,native_audio=shot.native_audio):
@@ -604,8 +605,8 @@ class Production:
                     _,clip_acceptance[shot.shot_id]=await self.director.check_stage(self,plan,shot,clip_jobs[shot.shot_id],"clip",context_extra={"rendered_media":s.media.model_dump(),"crop":"center_fill; sampled_subject_visibility_checked_after_crop"})
                 except AgentError as exc:
                     detail=exc.problem
-                    if not static_only or detail["code"]!="director_visual_blocked" or detail["evidence"].get("verdict",{}).get("decision")!="rework":raise
-                    await self.director.repair_final_image(shot,clip_jobs[shot.shot_id],detail["evidence"]["assessment"],detail["evidence"]["verdict"],origin_stage="clip")
+                    if detail["code"]!="director_visual_blocked" or detail["evidence"].get("verdict",{}).get("decision")!="rework":raise
+                    await self.director.repair_rendered_shot(shot,clip_jobs[shot.shot_id],detail,"clip",video=shot.shot_id in video_jobs)
                     return await self.render(plan,no_voice=no_voice,static_only=static_only,retry_failed=retry_failed,retry_unknown=False,keyframes_only=keyframes_only,_episode_approved=_episode_approved,_clips_only=_clips_only)
         quality = {"enabled": True, "scope": "keyframes_only", "shots": {sid: {k: report[k] for k in ("run_id", "status", "selected_job", "identity_checked")} for sid, report in self.store.quality_reports(plan.project_id, revision).items()}} if s.quality.enabled else {"enabled": False}
         if _clips_only:

@@ -7,7 +7,7 @@ import json
 import re
 import time
 from pathlib import Path
-from .util import canonical, digest, read_json, file_hash
+from .util import canonical, digest, read_json, file_hash, UnknownSubmission
 from .diagnostics import fail
 
 VERSION = "attempt-memory-v1"
@@ -15,6 +15,40 @@ VERSION = "attempt-memory-v1"
 
 def origin(value):
     return re.sub(r"(?:_p\d+)+$", "", value)
+
+
+def pending_proposals(store, project, directory, observation):
+    """The desktop can reopen the frozen plan from a different director directory."""
+    from .validation_budget import pending_marker
+    with store.lock:
+        rows = store.db.execute(
+            "SELECT decision_id,observation FROM director_decisions WHERE project=? AND proposal IS NULL "
+            "AND json_extract(observation,'$.target_id')=? AND json_extract(observation,'$.stage')=? "
+            "AND json_extract(observation,'$.candidate_id') IS ?",
+            (project,observation["target_id"],observation["stage"],observation.get("candidate_id"))).fetchall()
+    saved = {}
+    for row in rows:
+        did = row["decision_id"]
+        old = json.loads(row["observation"])
+        if not re.fullmatch(r"[a-f0-9]{32}",did):
+            continue
+        if not observation.get("candidate_id") and old.get("evidence_ids") != observation.get("evidence_ids"):
+            continue
+        # Include both the injected provider and the structured SDK receipts.
+        # A changed schema or action list is not permission to resend either.
+        for folder in directory.parent.glob("*/decisions/" + did):
+            if not folder.resolve().is_relative_to(directory.parent.resolve()):
+                continue
+            for marker,receipts in (
+                ("request.json",("proposal.json",)),
+                ("decision-request.json",("decision-response.json",)),
+                ("decision-correction-request.json",("decision-correction-proposal.json","decision-correction-response.json")),
+            ):
+                if pending_marker(folder / marker) and not any((folder / name).is_file() for name in receipts):
+                    raise UnknownSubmission("当前候选的导演决策响应未知，须先对账，不能从其他制作快照再次提交")
+                if any((folder / name).is_file() for name in receipts):
+                    saved[did] = folder
+    return saved
 
 
 def material(value):
@@ -148,11 +182,26 @@ def reviewed_completion(store, row):
     except (AgentError,KeyError,TypeError,ValueError,OSError):return False
 
 
-def claim(store, project, shot, stage, problems, payload, decision, rationale, *, random_retry=None):
+def claim(store, project, shot, stage, problems, payload, decision, rationale, *, random_retry=None, reserve=None):
     fp = strategy_fingerprint(stage, problems, payload)
     key = digest([project, origin(shot), fp])
     with store.lock, store.db:
         if not store.db.in_transaction:store.db.execute("BEGIN IMMEDIATE")
+        # A prompt change gives a different fingerprint. It cannot clear an
+        # outstanding submission on this same source. Only the original job
+        # may proceed to its normal receipt reconciliation.
+        basis = payload.get("repair_basis_job") or (payload.get("source_job") if stage=="upscale" else None)
+        if basis:
+            rows = store.db.execute(
+                "SELECT payload FROM jobs WHERE project_id=? AND logical_id=? "
+                "AND state IN ('submitting','unknown','queued','running','validating') "
+                "AND kind IN ('image_candidate','end_frame','video_candidate','upscale') "
+                "AND coalesce(json_extract(payload,'$.repair_basis_job'),json_extract(payload,'$.source_job'))=?",
+                (project,shot,basis)).fetchall()
+            for row in rows:
+                pending=json.loads(row[0])
+                if pending.get("director_decision")!=decision or pending.get("strategy_fingerprint")!=fp:
+                    raise UnknownSubmission("同一源素材已有未对账的返工请求，更换修复方案不能再次派发")
         old = store.db.execute("SELECT * FROM repair_strategies WHERE strategy_id=?", (key,)).fetchone()
         if old and old["owner"] != decision:
             reviewed_uncertain=old["state"]=="undetermined" and reviewed_completion(store,old)
@@ -165,6 +214,10 @@ def claim(store, project, shot, stage, problems, payload, decision, rationale, *
             store.db.execute("UPDATE repair_strategies SET owner=?,state='claimed',attempts=attempts+1,detail=?,updated=? WHERE strategy_id=?", (decision, canonical({"payload": payload, "rationale": rationale, "random_retry": allowed}), time.time(), key))
         elif not old:
             store.db.execute("INSERT INTO repair_strategies VALUES(?,?,?,?,?,?,?,?,?,?)", (key, project, origin(shot), fp, decision, "claimed", 1, canonical({"stage": stage, "problems": problems, "payload": payload, "rationale": rationale}), None, time.time()))
+        # The reservation uses this same transaction. A denied budget rolls
+        # back a new claim (or retry) and a duplicate never reserves anything.
+        if reserve is not None:
+            reserve()
     return fp
 
 

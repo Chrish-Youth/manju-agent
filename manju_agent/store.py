@@ -102,12 +102,19 @@ class Store:
                 raise AgentError("项目尚未导入；先运行 render --plan")
             return dict(row)
 
-    def ensure(self, project_id: str, revision: str, kind: str, logical_id: str, payload: dict, dependencies=()):
+    def ensure(self, project_id: str, revision: str, kind: str, logical_id: str, payload: dict, dependencies=(), *, max_jobs=None):
         ih = digest(payload)
         jid = digest([project_id, kind, logical_id, ih])[:32]
         with self.lock, self.db:
             self.db.execute("INSERT OR IGNORE INTO jobs(job_id,project_id,kind,logical_id,input_hash,payload,updated) VALUES(?,?,?,?,?,?,?)", (jid, project_id, kind, logical_id, ih, canonical(payload), time.time()))
-            self.db.execute("INSERT OR IGNORE INTO revision_jobs VALUES(?,?,?)", (project_id, revision, jid))
+            linked = self.db.execute("INSERT OR IGNORE INTO revision_jobs VALUES(?,?,?)", (project_id, revision, jid))
+            # Check the new membership in the same write transaction. Workers
+            # use separate SQLite connections and may race for the last slot.
+            if linked.rowcount and max_jobs is not None and self.job_count(project_id,revision)>max_jobs:
+                raise AgentError("项目任务数量达到预算，请减少镜头或增加 limits.max_jobs",
+                                 code="director_job_budget",category="input_constraint",
+                                 objects=[logical_id],actions=["inspect_budget"],
+                                 evidence={"revision":revision,"max_jobs":max_jobs,"kind":kind})
             self.db.execute("DELETE FROM dependencies WHERE job_id=?", (jid,))
             for dep in dependencies:
                 self.db.execute("INSERT OR IGNORE INTO dependencies VALUES(?,?)", (jid, dep))

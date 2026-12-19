@@ -179,23 +179,31 @@ class Workbench:
             with closing(Store(self.root/"data/state.db")) as store:
                 from .director import status as director_status, matches_snapshot
                 director=director_status(store,self.project.project_id) if self.project else None
+                # Use one consistent report for the queue, preview and task statistics.
                 data["director"]=director
                 data["review_preview"]=None
                 data["director_current"]=False
                 data["human_reviews"]=[]
                 if director and plan:
+                    # Count explicit per-shot decisions, including those not yet replayed by production.
+                    manual=store.db.execute(
+                        "SELECT json_extract(e.detail,'$.decision'),count(*) FROM events e "
+                        "JOIN jobs j ON e.job_id=j.job_id WHERE j.project_id=? "
+                        "AND json_extract(e.detail,'$.type')='human_review' GROUP BY 1",
+                        (plan.project_id,)).fetchall()
+                    director["manual_decisions"]=dict(manual)
                     frozen=self.settings.model_copy(deep=True);frozen.media.width=self.project.width;frozen.media.height=self.project.height
+                    from .human_review import review_queue
+                    def url_for(f):
+                        path=Path(f['path']).resolve()
+                        return self._asset(path,library_hash=f['sha256']) if path.is_relative_to((self.root/'library').resolve()) else self._asset(path)
+                    for item in review_queue(self.root,store,frozen,plan,director):
+                        item['media']=url_for({"path":item['path'],"sha256":item['payload']['source_sha256']}) if item.get('path') else ''
+                        item['frames']=[{**f,"url":url_for(f)} for f in item.get('frames',[])]
+                        item['references']=[{**f,"url":url_for(f)} for f in item.get('references',[])]
+                        data['human_reviews'].append({k:v for k,v in item.items() if k not in {'payload','files','scope_key','path'}})
                     if matches_snapshot(store,frozen,plan,director):
                         data["director_current"]=True
-                        from .human_review import entries
-                        for item in entries(self.root,store,frozen,plan,director):
-                            def url_for(f):
-                                path=Path(f['path']).resolve()
-                                return self._asset(path,library_hash=f['sha256']) if path.is_relative_to((self.root/'library').resolve()) else self._asset(path)
-                            item['media']=url_for({"path":item['path'],"sha256":""}) if item.get('path') else ''
-                            item['frames']=[{**f,"url":url_for(f)} for f in item.get('frames',[])]
-                            item['references']=[{**f,"url":url_for(f)} for f in item.get('references',[])]
-                            data['human_reviews'].append({k:v for k,v in item.items() if k not in {'payload','files','scope_key','path'}})
                         preview=director.get("review_preview")
                         if director.get("result_state")=="needs_review":
                             data["output"]=""
@@ -250,8 +258,6 @@ class Workbench:
                 _, data["casting_errors"] = bind_cast(self.root, store, plan, strict=False) if plan else (None, [])
                 data["problems"] = store.problem_records(plan.project_id if plan else self.project.project_id) if (plan or self.project) else []
                 data["pending_assessments"] = store.pending_assessments(plan.project_id) if plan else []
-                from .director import status
-                data["director"]=status(store,self.project.project_id) if self.project else None
             from .story import issues_for, identity_proposals
             try: data["planning_issues"] = issues_for(plan) if plan else []
             except AgentError as exc: data["planning_issues"] = [exc.problem]
@@ -647,24 +653,26 @@ class Workbench:
         write_json(self.root / "projects" / plan.project_id / "ui/director.json", meta)
 
     def human_review_action(self,data):
-        from .human_review import decide
-        from .director import status,matches_snapshot
+        from .human_review import decide_many, queue_rejections
+        from .director import status
         plan=self._plan()
         if not plan:raise AgentError("请先打开项目分镜")
         settings=self.settings.model_copy(deep=True)
         settings.media.width=self.project.width;settings.media.height=self.project.height
+        if 'reviews' in data:
+            if data.get('decision')!='reject' or 'review_id' in data:
+                raise AgentError("批量操作只允许将选中的镜头排入重做")
+            reviews=data['reviews']
+        else:
+            reviews=[{'review_id':data.get('review_id'),'note':data.get('note','')}]
         with closing(Store(self.root/'data/state.db')) as store:
             report=status(store,plan.project_id)
             settings.validate_plan(plan,check_dimensions=True)
-            if not matches_snapshot(store,settings,plan,report):raise AgentError("分镜或制作配置已改变，请继续制作更新检查依据后再审核")
-            accepted,item=decide(self.root,store,settings,plan,report,data.get('review_id'),data.get('decision'),data.get('note',''))
+            decisions=decide_many(self.root,store,settings,plan,report,data.get('decision'),reviews)
         if data['decision']=='reject':
-            shot=next(s for s in plan.shots if s.shot_id==item['shot_id'])
-            shot.generation+=1
-            shot.seed=(shot.seed+1)%(2**63-1)
-            plan.source_revision+=1
+            queue_rejections(plan,{item['shot_id']:item['redo_stage'] for _,item in decisions})
             self._save_plan(plan)
-            self.phase='人工不通过 · 该镜头待重做'
+            self.phase='人工不通过 · 已排入重做'
         else:self.phase='人工通过已保存 · 待继续制作'
         self.project.stage=self.phase;self.project.last_error=self.error='';self.project.output_path=''
         self.workspace.save(self.project)

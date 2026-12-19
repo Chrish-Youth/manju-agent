@@ -20,6 +20,24 @@ function desk(){
   return {nodes,ctx,render(d,routes={}){const body=new Element('div');ctx.fixture={d,routes,body};vm.runInContext('state={director:fixture.d,routes:fixture.routes};renderDirectorProblem(fixture.body,fixture.d)',ctx);return body;}};
 }
 
+test('repair statistics distinguish verified results from outstanding work and manual intervention',()=>{
+  const app=desk(),body=new Element('div');
+  app.ctx.example={body,d:{job_estimate:{estimated_jobs:29,max_jobs:150},
+    manual_decisions:{pass:2,reject:3},
+    repair_summary:{attempts:3,passed_recheck:1,outcomes:{awaiting_review:1,verified:1,rework:1},
+      cause_counts:{motion_drift:2,wrong_state:1}},
+    repair_attempts:{first:{shot_id:'s1',remaining:['wrong_state/actor'],newly_reported:['identity_mismatch'],reappeared:['motion_drift']}}}};
+  vm.runInContext('renderRepairSummary(example.body,example.d)',app.ctx);
+  assert.match(body.text(),/复审通过 1 \/ 2 （50%），待复审 1 次/);
+  assert.match(body.text(),/动作漂移 2/);assert.match(body.text(),/仍有服装或状态/);
+  assert.match(body.text(),/新发现人物身份/);assert.match(body.text(),/人工决定 5 项/);
+  assert.match(body.text(),/后续检查再次发现动作漂移/);
+  assert.match(body.text(),/29 \/ 150/);
+  app.ctx.example={body:new Element('div'),d:{repair_summary:{attempts:1,passed_recheck:0,outcomes:{awaiting_review:1}}}};
+  vm.runInContext('renderRepairSummary(example.body,example.d)',app.ctx);
+  assert.match(app.ctx.example.body.text(),/尚无复审结果/);
+  assert.doesNotMatch(app.ctx.example.body.text(),/NaN|Infinity|undefined|0 \/ 0/);
+});
 test('legacy capability failure offers ordinary production without isolation',()=>{
   const app=desk(),p={code:'capability_route_unverified',message:'old preserved message',objects:['reference'],evidence:{}};
   const body=app.render({result_state:'blocked',last_problem:p},{reference:{evidence:{records:4,independent_content_passed:0}}});

@@ -1,5 +1,6 @@
 """Hard adoption boundaries, independent of generation success or budget."""
 import json
+import math
 from .diagnostics import fail
 
 HARD_CODES = {"identity_mismatch", "missing_subject", "wrong_state", "wrong_scene_prop",
@@ -101,15 +102,30 @@ def conflict_audit(store, image_check, clip_check, payload):
             "next_step":"bounded_region_review_against_original_identity"}
 
 
-def additional_review_count(store, project, jid, sha, stage):
+def export_window(segment):
+    """Stable location in a rendered file, independent of labels and protocols."""
+    if not isinstance(segment,dict):return None
+    start,duration=segment.get("start"),segment.get("duration")
+    if not all(type(v) in (int,float) and math.isfinite(v) for v in (start,duration)):return None
+    if start<0 or duration<=0:return None
+    return float(start),float(start+duration)
+
+
+def additional_review_count(store, project, jid, sha, stage, *, segment=None):
     # Count actual supplementary tasks/receipts, irrespective of protocol name.
     # Frozen requirements may change what can be reused, never reset history.
     with store.lock:
         rows=store.db.execute("SELECT job_id,payload,attempts,state FROM jobs WHERE project_id=? AND kind='director_review'",(project,)).fetchall()
+    window=export_window(segment) if stage=="export" else None
     count=0
     for row in rows:
         payload=json.loads(row["payload"])
         if payload.get("source_sha256")==sha and payload.get("context",{}).get("stage")==stage and payload.get("context",{}).get("supplement",0)>0:
+            # An export is one file reviewed in multiple non-overlapping windows.
+            # A legacy request without a proven window still counts conservatively.
+            if window:
+                prior=export_window(payload["context"].get("segment"))
+                if prior and (prior[1]<=window[0] or window[1]<=prior[0]):continue
             from .review_contracts import known_reparse
             count+=sum(not known_reparse(store,project,row['job_id'],attempt,payload) for attempt in range(1,row['attempts']+1))
     return count
