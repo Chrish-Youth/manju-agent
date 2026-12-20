@@ -4,12 +4,14 @@ Model assessments remain untouched. A human pass is a separate acceptance,
 never a fabricated vision pass or permission to change a locked identity.
 """
 import json
+import math
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from .util import AgentError, digest, file_hash, read_json, write_json
 from .acceptance import binding
 from .contracts import requirements
+from . import review_scope
 from .review_contracts import scope_hash
 from .media import artifact
 
@@ -36,23 +38,103 @@ def workflow_files(root, settings):
     return [artifact(p) for p in dict.fromkeys(paths)]
 
 
-def context(d,p,plan,shot,jid,stage,extra=None):
+def check_tail_source(store, project, shot, sha):
+    """An asset rename, new library version or lost old preview cannot revoke a rejection."""
+    from .diagnostics import fail
+    with store.lock:
+        rejected = store.db.execute(
+            "SELECT a.report FROM assessments a JOIN jobs j ON j.job_id=json_extract(a.report,'$.binding.job_id') "
+            "WHERE j.project_id=? AND j.logical_id=? AND j.kind='end_frame_asset' "
+            "AND json_extract(a.report,'$.status')='rejected_manual' "
+            "AND json_extract(a.report,'$.binding.output_sha256')=?", (project, shot, sha)).fetchall()
+    if rejected:
+        fail("tail_replacement_required", "本镜上传尾帧已被退回，请选择不同图片、上传新尾帧或解除错误绑定。",
+             category="review_inconclusive", objects=[shot], actions=["replace_tail"],
+             evidence={"source_sha256": sha})
+
+
+def validate_reason(item, reason):
+    if reason is None:
+        return
+    if (not isinstance(reason, dict) or set(reason) - {"code", "object_id", "region", "at_seconds", "end_seconds"}
+            or not isinstance(reason.get("code"), str) or reason["code"] not in {*LABELS, "other", "crop"}):
+        raise AgentError("请从已注册的退回原因中选择")
+    if "object_id" in reason and reason["object_id"] not in item["review_objects"]:
+        raise AgentError("退回对象不属于本镜角色或道具")
+    if reason["code"] in {"identity_mismatch","missing_subject","wrong_state"}:
+        characters = item["review_characters"]
+        if not characters or ("object_id" in reason and reason["object_id"] not in characters):
+            raise AgentError("人物问题只能指定本镜对应的出场人物")
+    if "region" in reason:
+        box = reason["region"]
+        if (not isinstance(box, list) or len(box) != 4 or not all(type(v) in (float, int) and 0 <= v <= 1 for v in box)
+                or box[2] <= box[0] or box[3] <= box[1]):
+            raise AgentError("区域需按左、上、右、下填写 0 到 1 之间的有效坐标")
+    if reason["code"] == "crop":
+        from .clip_repair import placement
+        source = item.get("crop_source")
+        if not source or "region" not in reason:
+            raise AgentError("请对照本镜未裁剪原片，填写需要保留的区域")
+        position = placement(source["visible"], [reason["region"]])
+        if not position or position == source["position"]:
+            raise AgentError("该范围超出当前画幅或与原裁剪相同，请重新选择")
+        item["redo_stage"] = "clip"
+        item["crop_selection"] = {"source_job":source["job_id"], "source_sha256":source["sha256"],
+                                  "position":position}
+    if "at_seconds" in reason or "end_seconds" in reason:
+        start = reason.get("at_seconds")
+        end = reason.get("end_seconds", start)
+        duration = item.get("review_duration")
+        if (not duration or not all(type(v) in (float, int) and 0 <= v <= duration and math.isfinite(v)
+                                    for v in (start, end)) or end < start):
+            raise AgentError("请填写本镜实际时长内的相对起止秒数")
+
+
+def suggested_reason(item):
+    """Only one unambiguous, validated location can prefill the single selection."""
+    if len(item["issues"]) != 1:
+        return None
+    issue = item["issues"][0]
+    objects = [issue[k] for k in ("character_id","prop_id") if issue.get(k)]
+    if len(objects)>1 or not objects and "at_seconds" not in issue:
+        return None
+    reason = {k:issue[k] for k in ("code","at_seconds","end_seconds") if k in issue}
+    if objects:
+        reason["object_id"] = objects[0]
+    validate_reason(item,reason)
+    return reason
+
+
+def context(d,p,plan,shot,jid,stage,extra=None,*,inputs=None):
     from .director_review import review_inputs
-    from .director import settings_fingerprint,legacy_settings_fingerprints
-    payload=review_inputs(d,p,plan,shot,jid,stage,context_extra=extra)[-1]
+    review=review_inputs(d,p,plan,shot,jid,stage,context_extra=extra)
+    paths,payload=review[2],review[-1]
+    inputs=inputs or review_scope.ReviewInputs(d.root,d.production_settings)
+    workflows=inputs.manifest(d.plan,d.report)[1]
     original=shot.model_dump()
     # Technical counters owned solely by a downstream producer do not alter
     # this artifact. Keep the full source job, output, references, story,
     # prompts and review policy in scope. A stale UI action still binds the
     # entire snapshot via review_id.
     scoped=original.copy()
+    # The review payload binds only the feedback applicable at this stage.
+    scoped.pop("rework_decision", None)
+    if stage not in {"clip", "export"}:
+        scoped.pop("clip_crop_decision", None)
+    if stage == "image":
+        scoped.pop("tail_generation", None)
+        if shot.video_mode == "first_last":
+            # Only the end asset is downstream. Keep the original end-state
+            # text, continuity, cast, workflow manifest and drawing contract.
+            scoped["end_frame"] = None
     if stage in {"image","tail"}:
         scoped["video_generation"]=0
     if stage in {"image","tail","video"}:
         scoped["upscale_generation"]=0
     scope={"version":VERSION,"review":scope_hash(payload),"shot":scoped,
-           "workflows":workflow_files(d.root,d.production_settings)}
-    key=digest({**scope,"settings":settings_fingerprint(d.production_settings)})
+           "workflows":workflows}
+    settings_key = inputs.fingerprint(stage)
+    key=digest({**scope,"settings":settings_key})
     # Existing manual records are immutable. Keep their exact scope when
     # reading a decision made before the planning settings were separated.
     with p.store.lock:
@@ -61,12 +143,20 @@ def context(d,p,plan,shot,jid,stage,extra=None):
             "WHERE json_extract(report,'$.binding.job_id')=? AND json_extract(report,'$.evidence.human_review.version')=? "
             "ORDER BY json_extract(report,'$.at') DESC",(jid,VERSION)).fetchall()
     if rows and rows[0][0]!=key:
-        fingerprints={settings_fingerprint(d.production_settings),
-                      *legacy_settings_fingerprints(d.production_settings,p.store,plan.project_id)}
-        compatible={digest({**scope,"shot":version,"settings":fp})
-                    for fp in fingerprints for version in (scoped,original)}
+        prior = {**scoped, "end_frame":original["end_frame"]}
+        legacy = digest({**scope, "shot":prior, "settings":settings_key})
+        if rows[0][0] == legacy:
+            return legacy,payload,paths,workflows
+        fingerprints=set(review_scope.historical_hashes(d.production_settings,p.store,plan.project_id))
+        try:
+            old_files=workflow_files(d.root,d.production_settings)
+        except (AgentError,OSError,ValueError,KeyError,TypeError):
+            # Do not infer an old scope if its full manifest is unavailable.
+            return key,payload,paths,workflows
+        compatible={key} | {digest({**scope,"workflows":old_files,"shot":version,"settings":fp})
+                            for fp in fingerprints for version in (scoped,prior,original)}
         key=next((row[0] for row in rows if row[0] in compatible),key)
-    return key,payload
+    return key,payload,paths,workflows
 
 
 def valid_report(report):
@@ -98,7 +188,7 @@ def approved(d,p,plan,shot,jid,stage,extra=None):
     if stage not in STAGES:return None
     with p.store.lock:
         if not p.store.db.execute("SELECT 1 FROM assessments WHERE json_extract(report,'$.binding.job_id')=? AND json_extract(report,'$.evidence.human_review.version')=? LIMIT 1",(jid,VERSION)).fetchone():return None
-    key,payload=context(d,p,plan,shot,jid,stage,extra)
+    key,payload,_,_=context(d,p,plan,shot,jid,stage,extra)
     report=latest(p.store,key)
     if report and report["binding"]["job_id"]==jid and valid_report(report):
         from .director_review import unresolved_review
@@ -107,9 +197,36 @@ def approved(d,p,plan,shot,jid,stage,extra=None):
     return None
 
 
-def entries(root,store,settings,plan,report):
+def clip_options(store, report, shot, clip, item):
+    """Show the actual uncropped producer only when its selection is still valid."""
+    from .acceptance import current, output_sha
+    from .clip_repair import visible_size
+    job = store.get(clip["payload"]["source_job"])
+    stage = "upscale" if job["kind"] == "upscale" else "video"
+    selected = report["stage_results"][shot.shot_id][stage]
+    checked = store.assessment(selected["assessment"])
+    if (selected["job_id"] != job["job_id"] or not current(store, checked)
+            or checked["binding"]["job_id"] != job["job_id"]
+            or output_sha(store, job["job_id"]) != clip["payload"]["source_sha256"]):
+        raise AgentError("本镜原片或放大输出已变更，请刷新后重新检查")
+    evidence = checked["evidence"]
+    coverage = evidence.get("coverage", {})
+    if evidence.get("human_review"):
+        review = store.get(evidence["human_review"]["source_review_job"])
+        coverage = review["result"]["coverage"]
+    size = coverage.get("source_size")
+    if size:
+        visible = visible_size({"width":size[0],"height":size[1]}, clip["payload"]["media"])
+        if visible != (1,1):
+            item["crop_source"] = {**job["result"]["files"][0], "job_id":job["job_id"], "visible":visible,
+                                   "position":clip["payload"].get("crop_position",[.5,.5])}
+    return stage
+
+
+def entries(root,store,settings,plan,report,*,inputs=None,rejections=None):
     """Only current, known, completed visual outputs are approvable."""
     if not report or report.get("snapshot_hash")!=digest(plan.model_dump()):return []
+    inputs=inputs or review_scope.ReviewInputs(root,settings)
     d=SimpleNamespace(root=root,production_settings=settings,report=report,plan=plan)
     p=SimpleNamespace(root=root,store=store,settings=settings)
     result=[]
@@ -117,11 +234,15 @@ def entries(root,store,settings,plan,report):
         for problem in report.get("remaining_problems",[]):
             if shot.shot_id not in problem.get("objects",[]):continue
             evidence=problem.get("evidence",{});checked=evidence.get("assessment")
-            if isinstance(checked,str):checked=store.assessment(checked)
-            checked=store.assessment(checked.get("token","")) if isinstance(checked,dict) else None
+            token=checked.get("token") if isinstance(checked,dict) else checked
+            checked=store.assessment(token) if isinstance(token,str) else None
             rid=(checked or {}).get("evidence",{}).get("review_job") or evidence.get("job_id")
             item={"shot_id":shot.shot_id,"index":index,"problem":problem["message"],"can_decide":False,
                   "issues":[],"status":"pending","action":shot.action,"framing":shot.framing}
+            if problem.get("code") == "tail_replacement_required":
+                item.update(redo_stage="replace_tail", stage="tail", status="rejected", disabled_reason=problem["message"])
+                result.append(item)
+                continue
             try:
                 review=store.get(rid) if rid else None
                 if not review or review["project_id"]!=plan.project_id or review["kind"]!="director_review":raise AgentError("缺少当前镜头的视觉检查依据")
@@ -129,11 +250,27 @@ def entries(root,store,settings,plan,report):
                 source=store.get(jid)
                 if stage not in STAGES or source["kind"]=="review_preview" or source["project_id"]!=plan.project_id:raise AgentError("此项不是可人工审核的单镜素材")
                 if problem.get("category")=="submission_unknown" or review["state"] in {"unknown","submitting","queued","running","validating"}:raise AgentError("请求结果尚未核对，需先完成对账，不能用人工通过替代")
-                if not store.reusable(jid):raise AgentError("候选文件或上游文件已失效，请重新制作")
-                if checked and (digest(checked["binding"])!=checked["token"]
-                                or checked["binding"]["job_id"]!=jid
-                                or checked["binding"]["output_sha256"]!=original["source_sha256"]
-                                or not store.reusable(rid)):
+                if (not checked or checked.get("actor")!="vision_reviewer"
+                        or checked.get("status") not in {"needs_review","review_conflict"}
+                        or checked["evidence"].get("verdict",{}).get("decision") not in {"uncertain","rework"}
+                        or problem.get("code") not in {"director_visual_blocked","review_conflict","director_budget_exhausted",
+                                                       "director_repair_budget","director_job_budget","strategy_ineffective",
+                                                       "strategy_review_retry_limit"}):
+                    raise AgentError("没有可裁决的完整视觉争议，需先处理执行或检查问题。")
+                saved=report.get("settings_scopes") or {}
+                if (stage=="export" and saved.get("full")==report.get("settings_hash")
+                        and report.get("review_delivery",saved.get("delivery"))!=inputs.scopes["delivery"]):
+                    raise AgentError("交付参数已改变，请重新导出并检查当前片段。")
+                if not store.reusable(jid,invalidate=False):raise AgentError("候选文件或上游文件已失效，请重新制作")
+                binding=checked["binding"]
+                if (digest(binding)!=checked["token"] or binding["job_id"]!=jid
+                        or binding["output_sha256"]!=original["source_sha256"]
+                        or binding["input_hash"]!=source["input_hash"] or binding["scope"]!=stage+"_visual"
+                        or digest(original)!=review["input_hash"]
+                        or digest(original["context"])!=binding["requirements_hash"]
+                        or digest(original["policy"])!=binding["policy_hash"]
+                        or not store.reusable(rid,invalidate=False)
+                        or review["result"]["verdict"]!=checked["evidence"]["verdict"]):
                     raise AgentError("原检查与候选或采样文件不再匹配，请重新检查")
                 # Match Production.render's two tail paths. A cast or outfit
                 # change at the end must not be compared with the opening pose.
@@ -143,28 +280,39 @@ def entries(root,store,settings,plan,report):
                     review_shot=(endpoint_shot(plan,shot,end=True) if shot.end_frame
                                  else endpoint_references(root,store,plan,shot)[0])
                 extra={k:v for k,v in original["context"].items() if k in EXTRAS}
-                key,payload=context(d,p,plan,review_shot,jid,stage,extra)
+                key,payload,paths,workflows=context(d,p,plan,review_shot,jid,stage,extra,inputs=inputs)
                 if scope_hash(original)!=scope_hash(payload):raise AgentError("分镜、参考或检查要求已改变，旧检查不能直接采用")
-                from .director_review import review_inputs,unresolved_review
+                from .director_review import unresolved_review
                 unresolved_review(p,plan,payload,rid)
-                paths=review_inputs(d,p,plan,review_shot,jid,stage,context_extra=extra)[2]
                 frames=(checked or {}).get("evidence",{}).get("frames",[])
                 if not frames:
                     folder=root/"projects"/plan.project_id/"assets"/rid/('attempt-'+str(review['attempts']))
                     if (folder/"frames.json").is_file():frames=json.loads((folder/"frames.json").read_text('utf-8'))['frames']
-                files=[*source["result"]["files"],*[artifact(path) for path in paths.values()],*frames,*workflow_files(root,settings)]
+                basis={**payload["context"]["references"],**payload["context"]["anchors"]}
+                reference_files={name:{"path":str(path.resolve()),"sha256":basis[name]["sha256"]}
+                                 for name,path in paths.items()}
+                files=[*source["result"]["files"],*reference_files.values(),*frames,*workflows]
                 guards=[{"path":f["path"],"sha256":f["sha256"]} for f in files]
-                if any(not Path(f['path']).is_file() or file_hash(Path(f['path']))!=f['sha256'] for f in guards):raise AgentError("检查图片已改变，请重新检查")
+                if any(not Path(f['path']).is_file() or store.asset_hash(Path(f['path']))!=f['sha256'] for f in guards):raise AgentError("检查图片已改变，请重新检查")
                 verdict=(checked or {}).get("evidence",{}).get("verdict",{}) or evidence.get("verdict",{})
                 issues=[{"code":i["code"],"title":LABELS.get(i["code"],"画面与要求不符"),"expected":i.get("expected",""),"evidence":i.get("evidence","")} for i in verdict.get("issues",[])]
-                for issue in issues:
+                for issue, reported in zip(issues, verdict.get("issues", [])):
+                    issue.update({k:reported[k] for k in ("character_id","prop_id","at_seconds","end_seconds")
+                                  if reported.get(k) is not None})
                     issue['model_expected']=issue['expected']
                     if issue['code']=='identity_mismatch':issue['expected']='保持与人物定妆基准相同的五官、脸型和发型。'
                     elif issue['code']=='wrong_state':issue['expected']='服装和人物状态应与已锁定的服装 / 状态基准一致。'
                     elif issue['code']=='missing_subject':issue['expected']='本镜应出现：'+ '、'.join(next(c.name for c in plan.characters if c.character_id==s.character_id) for s in review_shot.characters)
                 previous=latest(store,key)
-                status="passed" if previous and valid_report(previous) else "rejected" if previous and previous['status']=='rejected_manual' else "pending"
-                references=[{"label":("已采用关键帧" if name=="accepted_keyframe" else "服装 / 状态基准" if name.startswith('outfit:') else "人物定妆基准"),"target":name,**artifact(path)} for name,path in paths.items()]
+                if previous and valid_report(previous):
+                    status="passed"
+                elif previous and _valid_decision(previous,"reject","rejected_manual"):
+                    status="rejected"
+                    if rejections is not None:
+                        rejections[key]=previous
+                else:
+                    status="pending"
+                references=[{"label":"已采用关键帧","target":name,**file} for name,file in reference_files.items()]
                 for ref in references:
                     name=ref['target']
                     if name=='accepted_keyframe':continue
@@ -174,19 +322,43 @@ def entries(root,store,settings,plan,report):
                     version=payload['context']['references'].get(name,{}).get('version')
                     ref['label']=('前镜' if is_previous else '')+('服装 / 状态基准' if key_name.startswith('outfit:') else '人物定妆基准')+' · '+character+(f' · v{version}' if version else '')
                 redo_stage = stage if stage in {"video","upscale"} else "image"
+                if stage == "tail":
+                    expected = "end_frame_asset" if shot.end_frame else "end_frame"
+                    if source["kind"] != expected or source["logical_id"] != shot.shot_id:
+                        raise AgentError("尾帧来源与当前镜头不一致，请重新检查")
+                    redo_stage = "replace_tail" if shot.end_frame else "tail"
                 if stage in {"clip","export"} and payload["context"]["motion_mode"] == "per_shot_generation":
-                    # review_inputs verified the actual clip route (also for mixed episodes).
-                    redo_stage = "video"
+                    clip = source if stage == "clip" else store.get(report["shot_results"][shot.shot_id]["clip_job"])
+                    redo_stage = clip_options(store, report, shot, clip, item)
+                    if status == "rejected" and previous["evidence"]["human_review"]["policy"].get("redo_stage") == "clip":
+                        redo_stage = "clip"
                 item.update(review_id=digest([key,report["snapshot_hash"],guards]),scope_key=key,stage=stage,job_id=jid,
-                            redo_stage=redo_stage,
+                            redo_stage=redo_stage, review_duration=review["result"]["coverage"].get("duration"),
+                            review_start=(original["context"].get("segment") or {}).get("start", 0),
+                            review_characters=[c.character_id for c in review_shot.characters],
+                            review_objects=[c.character_id for c in review_shot.characters] + list(review_shot.prop_ids),
+                            reason=(previous or {}).get("evidence",{}).get("human_review",{}).get("policy",{}).get("reason"),
                             source_assessment=(checked or {}).get("token"),review_job=rid,files=guards,
                             path=source["result"]["path"],frames=frames,references=references,
                             issues=issues,model_summary=verdict.get("summary",problem["message"]),can_decide=True,
                             status=status,note=(previous or {}).get('evidence',{}).get('human_review',{}).get('note',''),
                             payload=payload)
+                try:
+                    if suggestion := suggested_reason(item):
+                        item["suggested_reason"] = suggestion
+                except AgentError as exc:
+                    item["location_warning"] = str(exc)
             except (AgentError,KeyError,TypeError,ValueError,OSError) as exc:item['disabled_reason']=str(exc)
             if not any(v.get('review_id') and v.get('review_id')==item.get('review_id') for v in result):result.append(item)
     return result
+
+
+def rejection_route(item, record):
+    if item["redo_stage"] == "clip":
+        return {"clip_crop_decision":record["token"]}
+    if record["evidence"]["human_review"]["policy"].get("recheck"):
+        return {"stage":item["redo_stage"], "rework_decision":record["token"]}
+    return item["redo_stage"]
 
 
 def queue_rejections(plan, routes):
@@ -197,7 +369,19 @@ def queue_rejections(plan, routes):
         if shot.shot_id not in routes:
             continue
         route=routes[shot.shot_id]
-        if route == "video":
+        if isinstance(route, dict) and set(route)=={"stage","rework_decision"}:
+            shot.rework_decision = route["rework_decision"]
+            route = route["stage"]
+        if isinstance(route, dict) and set(route)=={"clip_crop_decision"}:
+            shot.clip_crop_decision = route["clip_crop_decision"]
+        elif route == "replace_tail":
+            if not shot.end_frame:
+                raise AgentError("当前镜头未绑定上传尾帧")
+        elif route == "tail":
+            if shot.end_frame or not shot.end_frame_prompt.strip():
+                raise AgentError("当前镜头没有独立生成尾帧的依据")
+            shot.tail_generation += 1
+        elif route == "video":
             shot.video_generation += 1
         elif route == "upscale":
             shot.upscale_generation += 1
@@ -206,37 +390,70 @@ def queue_rejections(plan, routes):
             shot.seed = (shot.seed + 1) % (2**63 - 1)
         else:
             raise AgentError("返工阶段无效，请重新审核")
+        if isinstance(route, str):
+            shot.clip_crop_decision = None
         plan.source_revision += 1
 
 
-def review_queue(root, store, settings, plan, report):
+def active_batch(report):
+    return report.get("retained_reviews",report) if report else {}
+
+
+def retain_batch(d, previous):
+    """A desktop restart may open the frozen plan in a new director directory."""
+    if not previous or previous.get("motion_mode")!=d.report["motion_mode"]:
+        return
+    exact=previous.get("snapshot_hash")==digest(d.plan.model_dump())
+    if exact and previous.get("casting_problems"):
+        d.report["casting_problems"]=previous["casting_problems"]
+    batch=active_batch(previous)
+    if not batch.get("remaining_problems"):
+        return
+    if not exact:
+        # Only an exact replay of recorded rejections may cross revisions.
+        items=review_queue(d.root,d.store,d.production_settings,d.plan,batch)
+        if not any(i.get("status")=="rejected" for i in items):
+            return
+    # Keep review evidence independent of the new preflight. No old delivery,
+    # spending authority, controller state or preview is imported.
+    fields={"snapshot_path","snapshot_hash","motion_mode","settings_hash","settings_scopes",
+            "review_basis","review_delivery","remaining_problems","stage_results","shot_results"}
+    d.report["retained_reviews"]={k:batch[k] for k in fields if k in batch}
+    d.report["remaining_problems"]=batch["remaining_problems"]
+
+
+def review_queue(root, store, settings, plan, report, *, inputs=None):
     """Only replay verified rejections from the same immutable review batch.
 
     Matching this queue never makes an old preview or delivery current.
     """
-    from .director import matches_snapshot
     from .models import Plan
-    if not report or not report.get("remaining_problems"):
+    report=active_batch(report)
+    if not report.get("remaining_problems"):
         return []
-    if matches_snapshot(store, settings, plan, report):
-        return entries(root, store, settings, plan, report)
+    inputs=inputs or review_scope.ReviewInputs(root,settings)
+    if not review_scope.review_block(root, store, settings, plan, report, inputs=inputs):
+        return entries(root, store, settings, plan, report, inputs=inputs)
     try:
         path = Path(report["snapshot_path"]).resolve()
         if not path.is_relative_to((root / "projects" / plan.project_id / "director").resolve()):
             return []
         frozen = Plan.model_validate(read_json(path))
         if (frozen.project_id != plan.project_id or frozen.source_revision >= plan.source_revision
-                or not matches_snapshot(store, settings, frozen, report)):
+                or review_scope.review_block(root, store, settings, frozen, report, inputs=inputs)):
             return []
     except (KeyError, TypeError, ValueError, OSError):
         return []
-    items = entries(root, store, settings, frozen, report)
+    # Reconstruct the frozen batch from the same verified records that established each status.
+    records = {}
+    items = entries(root, store, settings, frozen, report, inputs=inputs, rejections=records)
     rejected = {}
     for item in items:
-        if item["status"] != "rejected":
+        # A replacement reminder is not a fresh decision on the frozen batch.
+        if item["status"] != "rejected" or not item.get("scope_key"):
             continue
-        record = latest(store, item["scope_key"])
-        if not record or not _valid_decision(record, "reject", "rejected_manual"):
+        record = records.get(item["scope_key"])
+        if not record:
             return []
         evidence = record["evidence"]["human_review"]
         if (evidence.get("review_id") != item["review_id"] or evidence.get("snapshot_hash") != report["snapshot_hash"]
@@ -245,15 +462,18 @@ def review_queue(root, store, settings, plan, report):
         # A legacy rejection always changed the drawing. New decisions bind
         # the verified downstream route inside the hashed human policy.
         route=evidence["policy"].get("redo_stage")
-        if route is not None and route != item["redo_stage"]:
+        legacy_tail = route == "image" and item["stage"] == "tail"
+        if route is not None and route != item["redo_stage"] and not legacy_tail:
             return []
-        rejected[item["shot_id"]]=route or "image"
+        rejected[item["shot_id"]] = rejection_route(item,record) if route and not legacy_tail else "image"
     queue_rejections(frozen, rejected)
     if digest(frozen.model_dump()) != digest(plan.model_dump()):
         return []
     for item in items:
         if item["shot_id"] in rejected:
-            item.update(status="rejected", can_decide=False, disabled_reason="该镜头已排入重做，继续制作时统一执行。")
+            message = ("请重新选择或上传尾帧，或解除原绑定后填写尾帧要求。" if item["redo_stage"] == "replace_tail"
+                       else "该镜头已排入重做，继续制作时统一执行。")
+            item.update(status="rejected", can_decide=False, disabled_reason=message)
     return items
 
 
@@ -267,11 +487,12 @@ def decide_many(root, store, settings, plan, report, decision, reviews):
         raise AgentError("请选择需要审核的镜头和操作")
     if len(reviews)>len(plan.shots) or (decision=="pass" and len(reviews)!=1):
         raise AgentError("通过必须逐项确认，每镜只能选择一次")
+    report=active_batch(report)
     items = {v["review_id"]:v for v in review_queue(root,store,settings,plan,report) if v.get("can_decide")}
     selected = []
     seen = set()
     for review in reviews:
-        if not isinstance(review,dict) or set(review)-{"review_id","note"}:
+        if not isinstance(review,dict) or set(review)-{"review_id","note","reason"}:
             raise AgentError("审核条目格式无效")
         rid, note = review.get("review_id"), review.get("note","")
         item = items.get(rid) if isinstance(rid,str) else None
@@ -279,6 +500,13 @@ def decide_many(root, store, settings, plan, report, decision, reviews):
                 or (len(reviews)>1 and item["status"]!="pending")):
             raise AgentError("审核对象重复或已改变，请刷新后重新审核",code="human_review_stale")
         if not isinstance(note,str) or len(note)>1000:raise AgentError("审核备注最多1000字")
+        if decision != "reject" and review.get("reason") is not None:
+            raise AgentError("只有退回可填写返工原因")
+        reason = review.get("reason")
+        if decision == "reject" and reason is None:
+            reason = item.get("suggested_reason")
+        validate_reason(item, reason)
+        item["reason"] = reason
         selected.append((item,note))
         seen.add(item["shot_id"])
     return [_record_decision(root,store,plan,report,item,decision,note) for item,note in selected]
@@ -287,10 +515,21 @@ def decide_many(root, store, settings, plan, report, decision, reviews):
 def _record_decision(root,store,plan,report,item,decision,note):
     review_id=item["review_id"]
     previous=latest(store,item['scope_key'])
-    if previous and previous['evidence']['human_review']['decision']==decision and previous['evidence']['human_review']['note']==note:return previous,item
+    saved = (previous or {}).get("evidence", {}).get("human_review", {})
+    if (saved.get("decision") == decision and saved.get("note") == note
+            and saved.get("policy", {}).get("reason") == item.get("reason")):
+        return previous,item
     policy={"version":VERSION,"scope_key":item['scope_key'],"decision":decision,"note":note,"files":item['files']}
     if decision=="reject":
         policy["redo_stage"]=item["redo_stage"]
+        if item.get("reason"):
+            policy["reason"] = item["reason"]
+        if item.get("crop_selection"):
+            policy["crop_selection"] = item["crop_selection"]
+        elif item.get("reason"):
+            from .repair_focus import manual_target
+            policy["recheck"] = {"project":plan.project_id, "shot":item["shot_id"], "stage":item["stage"],
+                                 "target":manual_target(item)}
     value=binding(store,item['job_id'],item['payload']['context'],policy,scope='human_visual')
     human={"version":VERSION,"policy":policy,"scope_key":item['scope_key'],"review_id":review_id,
            "project_id":plan.project_id,"shot_id":item['shot_id'],"stage":item['stage'],"decision":decision,"note":note,

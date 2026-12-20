@@ -2,6 +2,7 @@
 from __future__ import annotations
 import base64
 from contextlib import closing
+from functools import cache
 import json
 import mimetypes
 import os
@@ -39,7 +40,8 @@ class Workbench:
         self.lock = self.workspace.lock
         self.worker = self.thread = None
         self.busy = False
-        self.budget_confirmation = None
+        self.budget_confirmation = self.resume_confirmation = None
+        self._config_hash = file_hash(self.root/"config.json") if (self.root/"config.json").is_file() else None
         self.logs, self.media = [], {}
         self.error, self.phase, self.comfy = "", "等待剧本", "checking"
         self.report, self.project, self.selected = None, None, 0
@@ -127,11 +129,12 @@ class Workbench:
     def save_draft(self):
         write_json(self.workspace.directory / "draft.json", {**self.form, "project_id": self.project.project_id if self.project else ""})
 
-    def _plan(self):
+    def _plan(self, report=...):
         if self.project and self.project.plan_path:
             if isinstance(self.worker,DesktopWorker) and self.busy and self.project.production_strategy!="manual" and self.project.plan_path==self.worker.published_plan_path:
-                from .director import status
-                with closing(Store(self.root/"data/state.db")) as store:report=status(store,self.project.project_id)
+                if report is ...:
+                    from .director import status
+                    with closing(Store(self.root/"data/state.db")) as store:report=status(store,self.project.project_id)
                 if report and report.get("updated",0)>=self.worker.started_at and report.get("snapshot_path"):
                     return Plan.model_validate(read_json(self._owned(report["snapshot_path"])))
             return Plan.model_validate(read_json(self._owned(self.project.plan_path)))
@@ -173,19 +176,53 @@ class Workbench:
         except (OSError, AgentError):
             return ""
 
+    def _current_form(self,form):
+        project=self.project
+        if not project or not isinstance(form,dict):
+            return False
+        try:
+            return (form["name"].strip()==project.name.strip()
+                    and form["story"].strip()==Path(project.story_file).read_text(encoding="utf-8-sig").strip()
+                    and float(form["seconds"])==project.seconds and form["aspect"]==project.aspect
+                    and form.get("strategy",project.production_strategy)==project.production_strategy
+                    and form["static_only"]==project.static_only)
+        except (OSError,KeyError,TypeError,ValueError,AttributeError):
+            return False
+
+    def _refresh_config(self):
+        path=self.root/"config.json"
+        current=file_hash(path) if path.is_file() else None
+        if current!=self._config_hash:
+            self.settings=Settings.load(self.root)
+            self.routes=route_status(self.root,self.settings)
+            self._config_hash=current
+
     def snapshot(self):
         with self.lock:
-            data=self._snapshot()
-            try: plan=self._plan()
-            except (AgentError,ValueError,OSError): plan=None
-            with closing(Store(self.root/"data/state.db")) as store:
-                from .director import status as director_status, matches_snapshot
+            if not self.busy:self._refresh_config()
+            with closing(Store(self.root/"data/state.db",preview=True)) as store:
+                from .director import status as director_status
                 director=director_status(store,self.project.project_id) if self.project else None
+                try:
+                    plan=self._plan(director)
+                except (OSError, ValueError, AgentError) as exc:
+                    plan=None
+                    self.error="保存的分镜无法读取：" + safe_error(exc)
+                    self.phase="需要处理"
+                workflow=cache(Workflow)
+                data,review_refs=self._snapshot(store,plan,workflow)
+                data["current_form"]=self._current_form(self.form)
                 # Use one consistent report for the queue, preview and task statistics.
                 data["director"]=director
                 data["review_preview"]=None
                 data["director_current"]=False
                 data["human_reviews"]=[]
+                if self.project and not plan and not self.busy:
+                    from .planning_recovery import reference_task
+                    try:
+                        data["planning_review"]=reference_task(self.root,store,self.settings,self.project)
+                    except (AgentError,OSError,ValueError,TypeError,KeyError):
+                        data["planning_review_error"]="分镜裁决依据已改变或无法核实，请检查原文、草稿和模型设置。"
                 if plan and plan.production_strategy!="manual":
                     data["output"]=""
                 if director and plan:
@@ -201,36 +238,58 @@ class Workbench:
                         (plan.project_id,)).fetchall()
                     director["manual_decisions"]=dict(manual)
                     frozen=self.settings.model_copy(deep=True);frozen.media.width=self.project.width;frozen.media.height=self.project.height
-                    from .human_review import review_queue
+                    from .review_scope import ReviewInputs, review_block
+                    from .casting_queue import batch_blocker, candidates
+                    inputs=ReviewInputs(self.root,frozen,workflow=workflow)
+                    data["casting_tasks"]=candidates(self.root,store,frozen,plan,director,inputs=inputs)
+                    for task in data["casting_tasks"]:
+                        task["media"]=self._asset(task.pop("path",""))
+                        if not task["media"]:task["can_confirm"]=False
+                    data["casting_blocker"]=batch_blocker(director,data["casting_tasks"]) if data["casting_tasks"] else ""
+                    from .human_review import active_batch, review_queue
                     def url_for(f):
                         path=Path(f['path']).resolve()
                         return self._asset(path,library_hash=f['sha256']) if path.is_relative_to((self.root/'library').resolve()) else self._asset(path)
-                    for item in review_queue(self.root,store,frozen,plan,director):
+                    for item in review_queue(self.root,store,frozen,plan,director,inputs=inputs):
                         item['media']=url_for({"path":item['path'],"sha256":item['payload']['source_sha256']}) if item.get('path') else ''
                         item['frames']=[{**f,"url":url_for(f)} for f in item.get('frames',[])]
                         item['references']=[{**f,"url":url_for(f)} for f in item.get('references',[])]
+                        if item.get("crop_source"):
+                            item["crop_media"] = url_for(item.pop("crop_source"))
                         data['human_reviews'].append({k:v for k,v in item.items() if k not in {'payload','files','scope_key','path'}})
-                    if matches_snapshot(store,frozen,plan,director):
-                        data["director_current"]=True
+                    if not self.busy and director.get("repair_batch"):
+                        from .director_repair import pending_export
+                        batch=pending_export(director,data["human_reviews"])
+                        if batch:
+                            limit=ledger.job_limit(frozen)
+                            data["repair_batch"]={**batch,"max_jobs":limit,"shortfall":max(0,batch["estimated_jobs"]-limit)}
+                    if director.get("remaining_problems") and not data["human_reviews"]:
+                        data["review_stale_reason"]=review_block(self.root,store,frozen,plan,active_batch(director),inputs=inputs)
+                    from .delivery_audit import delivery_status
+                    data["director_current"],approved=delivery_status(store,frozen,plan,director,inputs=inputs)
+                    if data["director_current"]:
                         preview=director.get("review_preview")
                         if director.get("result_state")=="needs_review":
                             data["output"]=""
                         if preview and preview.get("snapshot_hash")==digest(plan.model_dump()) and store.reusable(preview["job_id"]):
                             path=Path(preview["path"])
-                            if path.is_file() and file_hash(path)==preview["sha256"]:
+                            if path.is_file() and store.asset_hash(path)==preview["sha256"]:
                                 data["review_preview"]={"url":self._asset(path),"ready":preview["ready"],"total":preview["total"],"review_only":True,"adopted":False}
-                        from .acceptance import current, output_sha
+                        from .acceptance import current
                         from .contracts import requirements
                         for shot,view in zip(plan.shots,data["shots"]):
+                            if view["reference_error"]:
+                                view.update(clip="",clip_duration=None)
+                                continue
                             saved=director.get("stage_results",{}).get(shot.shot_id,{}).get("image",{})
                             checked=store.assessment(saved.get("assessment",""))
-                            if checked and checked['status']=='accepted_manual' and checked.get('evidence',{}).get('human_review') and current(store,checked):
+                            if checked and checked["status"]=="accepted_manual" and checked.get("evidence",{}).get("human_review") and checked["binding"]["job_id"]==saved.get("job_id") and current(store,checked):
                                 selected=store.get(saved['job_id'])
                                 view.update(image=self._asset(selected['result']['path']),stale=False,director_assessment={'status':'accepted_manual','actor':'user','token':checked['token'],'verdict':{'summary':'人工审核通过；模型原结论保留。','issues':[]}},reference_input_map=selected['payload'].get('reference_input_map',[]))
                             if checked and checked["status"] in {"accepted_agent","accepted_defective"} and current(store,checked) and checked["binding"]["job_id"]==saved.get("job_id"):
                                 review_job=store.get(checked["evidence"]["review_job"])
                                 context=review_job["payload"]["context"]
-                                refs=review_references(self.root,store,plan,shot)
+                                refs=review_refs[shot.shot_id]
                                 ids={c.character_id for c in shot.characters}
                                 refs={k:v for k,v in refs.items() if k in ids or any(k.startswith("outfit:"+cid+"/") for cid in ids)}
                                 expected_refs={k:{x:v.get(x) for x in ("asset_id","version","sha256","purpose","description")} for k,v in refs.items()}
@@ -238,42 +297,52 @@ class Workbench:
                                     selected=store.get(saved["job_id"])
                                     view.update(image=self._asset(selected["result"]["path"]),stale=False,director_assessment={"status":checked["status"],"actor":checked["actor"],"token":checked["token"],"verdict":checked["evidence"]["verdict"]},reference_input_map=selected["payload"].get("reference_input_map",[]))
                             clip=director.get("shot_results",{}).get(shot.shot_id,{})
-                            if clip and store.reusable(clip["clip_job"]) and output_sha(store,clip["clip_job"])==clip["clip_sha256"]:
-                                selected=store.get(clip["clip_job"])
+                            selected=store.verified_job(clip["clip_job"],invalidate=False) if clip else None
+                            if selected and selected["result"]["files"][0]["sha256"]==clip["clip_sha256"]:
                                 view.update(clip=self._asset(selected["result"]["path"]),clip_duration=selected["result"]["duration"])
                         data["image_count"]=sum(bool(v["image"] and not v["stale"]) for v in data["shots"])
+                    from .speech_audit import listening_current
+                    data["listening_available"]=listening_current(
+                        self.root,store,frozen,plan,director,data["director_current"])
                 if data["director_current"] and director.get("result_state") in {"delivered","delivered_with_defects"}:
-                    from .delivery_audit import approved_export
-                    approved=approved_export(store,frozen,plan,director)
-                    if approved:
+                    invalid=next((s for s in data["shots"] if s["reference_error"]),None)
+                    if invalid:
+                        data["error"]=f"第 {invalid['index']} 镜参考失效。{invalid['reference_error']}"
+                    elif approved:
                         try:
-                            bind_cast(self.root,store,plan,strict=True)
+                            _,data["casting_errors"]=bind_cast(self.root,store,plan,strict=True)
                             data["output"]=self._asset(approved["result"]["path"])
                         except AgentError as exc:
                             data["error"]=safe_error(exc)
+                            if exc.problem["code"]=="casting_blocked":
+                                data["casting_errors"]=exc.problem["evidence"]["issues"]
                     if not data["output"]:
                         director["result_state"]="blocked"
                         director["last_problem"]={"code":"delivery_evidence_invalid",
-                            "message":"当前成片缺少可核验的交付依据，请继续制作并重新核对",
+                            "message":data["error"] if invalid else "当前成片缺少可核验的交付依据，请继续制作并重新核对",
                             "actions":["resume"],"objects":[plan.project_id]}
                 data["library"]=[{**item,"url":self._asset(item["path"],library_hash=item["sha256"])} for item in store.library()]
-            data["routes"]=self.routes
-            data["settings"]["generation"]=self.settings.comfyui.model_dump()
-            data["settings"]["media"]=self.settings.media.model_dump()
-            data["settings"]["upscale"]=self.settings.upscale.model_dump()
-            try: plan=self._plan()
-            except (AgentError,ValueError,OSError): plan=None
-            data["audio_tracks"]=[r.model_dump() for r in plan.audio_tracks] if plan else []
-            data["character_lock_enabled"] = bool(plan and plan.character_lock_enabled)
-            data["production_strategy"]=self.project.production_strategy if self.project else self.form["strategy"]
-            data["execution_plan_path"]=getattr(getattr(self.worker,"project",None),"plan_path","")
-            data["newer_draft_pending"]=bool(self.worker and self.project and self.project.plan_path!=getattr(self.worker,"published_plan_path",self.project.plan_path))
-            data["settings"]["autonomy"]=self.settings.autonomy.model_dump()
-            data["visual_identities"] = [i.model_dump() for i in plan.visual_identities] if plan else []
-            with closing(Store(self.root/"data/state.db")) as store:
-                _, data["casting_errors"] = bind_cast(self.root, store, plan, strict=False) if plan else (None, [])
+                data["routes"]=self.routes
+                data["settings"]["generation"]=self.settings.comfyui.model_dump()
+                data["settings"]["media"]=self.settings.media.model_dump()
+                data["settings"]["upscale"]=self.settings.upscale.model_dump()
+                data["audio_tracks"]=[r.model_dump() for r in plan.audio_tracks] if plan else []
+                data["character_lock_enabled"] = bool(plan and plan.character_lock_enabled)
+                data["production_strategy"]=self.project.production_strategy if self.project else self.form["strategy"]
+                data["execution_plan_path"]=getattr(getattr(self.worker,"project",None),"plan_path","")
+                data["newer_draft_pending"]=bool(self.worker and self.project and self.project.plan_path!=getattr(self.worker,"published_plan_path",self.project.plan_path))
+                data["settings"]["autonomy"]=self.settings.autonomy.model_dump()
+                data["visual_identities"] = [i.model_dump() for i in plan.visual_identities] if plan else []
+                if "casting_errors" not in data:
+                    _, data["casting_errors"] = bind_cast(self.root, store, plan, strict=False) if plan else (None, [])
                 data["problems"] = store.problem_records(plan.project_id if plan else self.project.project_id) if (plan or self.project) else []
                 data["pending_assessments"] = store.pending_assessments(plan.project_id) if plan else []
+                from .workbench_recovery import next_action, tasks
+                data["recovery_tasks"]=tasks(self.root,store,self.project,plan,data)
+                data["next_action"]=next_action(data)
+                if data["next_action"]=="resume-original":
+                    scopes=[r["scope"] for r in data["recovery_tasks"] if r["action"]=="resume-original"]
+                    data["receipt_scope"]=digest([data["project_id"],plan.model_dump() if plan else None,scopes])
             from .story import issues_for, identity_proposals
             try: data["planning_issues"] = issues_for(plan) if plan else []
             except AgentError as exc: data["planning_issues"] = [exc.problem]
@@ -283,195 +352,185 @@ class Workbench:
             data["reference_targets"]={"character":[[c.character_id,c.name] for c in plan.characters],"outfit":[[o.outfit_id,c.name+" · "+o.description] for c in plan.characters for o in c.outfits],"scene":[[s.scene_id,s.description] for s in plan.scenes],"prop":[[p.prop_id,p.description] for p in plan.props]} if plan else {}
             return data
 
-    def _snapshot(self):
-        with self.lock:
-            try:
-                plan = self._plan()
-            except (OSError, ValueError, AgentError) as exc:
-                plan = None
-                self.error = "保存的分镜无法读取：" + safe_error(exc)
-                self.phase = "需要处理"
-            shots, jobs, characters = [], [], []
-            export, image_count, voice_count = "", 0, 0
-            quality_gate = True
-            production_gate = True
-            if plan:
-                dimensions = frame_dimensions(plan.aspect_ratio, self.settings)
-                production_gate = (self.project.width, self.project.height) == dimensions
-                upscale_hash = ""
-                if self.settings.upscale.enabled:
+    def _snapshot(self, store, plan, workflow):
+        shots, jobs, characters = [], [], []
+        review_refs = {}
+        export, image_count, voice_count = "", 0, 0
+        quality_gate = True
+        production_gate = True
+        if plan:
+            dimensions = frame_dimensions(plan.aspect_ratio, self.settings)
+            production_gate = (self.project.width, self.project.height) == dimensions
+            upscale_hash = ""
+            if self.settings.upscale.enabled:
+                try:
+                    upscale_hash = workflow(self.settings.local_path(self.root, self.settings.upscale.workflow)).hash
+                except (AgentError, OSError, ValueError, KeyError, TypeError):
+                    pass
+            revision = digest(plan.model_dump())[:20]
+            rows = [dict(r) for r in store.db.execute("SELECT * FROM jobs WHERE project_id=? ORDER BY updated DESC", (plan.project_id,))]
+            by_id = {r["job_id"]:r for r in rows}
+            def result_for(jid):
+                result = by_id.get(jid,{}).get("result")
+                return json.loads(result) if isinstance(result,str) else result or {}
+            latest = {}
+            for job in rows:
+                key = (job["kind"], job["logical_id"])
+                if key not in latest:
+                    job["payload"] = json.loads(job["payload"])
+                    job["result"] = json.loads(job["result"]) if job["result"] else {}
+                    latest[key] = job
+            current = store.db.execute("SELECT revision,path FROM revisions WHERE project_id=?", (plan.project_id,)).fetchone()
+            bound_jobs={r["job_id"] for r in store.db.execute("SELECT job_id FROM revision_jobs WHERE project_id=? AND revision=?",(plan.project_id,current["revision"]))} if current else set()
+            matches = bool(current and current["revision"] == revision)
+            # Older saved plans may omit fields added with defaults; compare normalized
+            # contents too so schema evolution does not hide an unchanged delivery.
+            if current and not matches:
+                try:
+                    matches = Plan.model_validate(read_json(self._owned(current["path"]))).model_dump() == plan.model_dump()
+                except (OSError, ValueError, AgentError):
+                    pass
+            dialogue = {d.line_id: d for d in plan.dialogue}
+            meta = self._meta()
+            quality_references = store.references(plan.project_id)
+            video_reports=store.video_quality(plan.project_id,revision)
+            quality_rows = store.db.execute("SELECT q.shot_id,q.report FROM quality_runs q JOIN quality_bindings b ON b.run_id=q.run_id WHERE b.project_id=? AND b.revision=?", (plan.project_id, revision))
+            quality_reports = {r["shot_id"]: json.loads(r["report"]) for r in quality_rows}
+            for index, shot in enumerate(plan.shots):
+                reference_error=""
+                job = latest.get(("image", shot.shot_id), {})
+                expected_payload = None
+                try:
+                    references=review_references(self.root,store,plan,shot)
+                    items=resolve(self.root,store,shot.image_references,media_type="image") if shot.image_route=="reference" else []
+                    generation_refs=fingerprint(items)
+                    review_refs[shot.shot_id]=references
+                except AgentError as exc:
+                    reference_error=safe_error(exc)
+                    generation_refs=[]
+                if plan.character_lock_enabled and not reference_error:
                     try:
-                        upscale_hash = Workflow(self.settings.local_path(self.root, self.settings.upscale.workflow)).hash
-                    except (AgentError, OSError, ValueError, KeyError, TypeError):
-                        pass
-                revision = digest(plan.model_dump())[:20]
-                rows = self._rows("SELECT * FROM jobs WHERE project_id=? ORDER BY updated DESC", (plan.project_id,))
-                latest = {}
-                for job in rows:
-                    key = (job["kind"], job["logical_id"])
-                    if key not in latest:
-                        job["payload"] = json.loads(job["payload"])
-                        job["result"] = json.loads(job["result"]) if job["result"] else {}
-                        latest[key] = job
-                current = self._rows("SELECT revision,path FROM revisions WHERE project_id=?", (plan.project_id,))
-                bound_jobs={r["job_id"] for r in self._rows("SELECT job_id FROM revision_jobs WHERE project_id=? AND revision=?",(plan.project_id,current[0]["revision"]))} if current else set()
-                matches = bool(current and current[0]["revision"] == revision)
-                # Older saved plans may omit fields added with defaults; compare normalized
-                # contents too so schema evolution does not hide an unchanged delivery.
-                if current and not matches:
-                    try:
-                        matches = Plan.model_validate(read_json(self._owned(current[0]["path"]))).model_dump() == plan.model_dump()
-                    except (OSError, ValueError, AgentError):
-                        pass
-                dialogue = {d.line_id: d for d in plan.dialogue}
-                meta = self._meta()
-                references = {r["character_id"]: json.loads(r["asset"]) for r in self._rows("SELECT character_id,asset FROM quality_references WHERE project_id=?", (plan.project_id,))}
-                with closing(Store(self.root/"data/state.db")) as store:
-                    video_reports=store.video_quality(plan.project_id,revision)
-                quality_rows = self._rows("SELECT q.shot_id,q.report FROM quality_runs q JOIN quality_bindings b ON b.run_id=q.run_id WHERE b.project_id=? AND b.revision=?", (plan.project_id, revision))
-                quality_reports = {r["shot_id"]: json.loads(r["report"]) for r in quality_rows}
-                for index, shot in enumerate(plan.shots):
-                    reference_error=""
-                    try:
-                        with closing(Store(self.root/"data/state.db")) as store:
-                            references=review_references(self.root,store,plan,shot)
-                            generation_refs=fingerprint(resolve(self.root,store,shot.image_references,media_type="image")) if shot.image_route=="reference" else []
-                    except AgentError as exc:
-                        reference_error=safe_error(exc);generation_refs=[]
-                    job = latest.get(("image", shot.shot_id), {})
-                    if plan.character_lock_enabled and not reference_error:
-                        try:
-                            simulated = job.get("payload", {}).get("simulated", False)
-                            w = None if simulated else Workflow(self.settings.local_path(self.root, self.settings.comfyui.reference_image_workflow if shot.image_route == "reference" else self.settings.comfyui.image_workflow))
-                            with closing(Store(self.root/"data/state.db")) as store:
-                                items = resolve(self.root, store, shot.image_references, media_type="image") if shot.image_route == "reference" else []
-                                expected_payload = image_payload(self.settings, plan, shot, w, items, simulated)
-                                expected_id = digest([plan.project_id, "image", shot.shot_id, digest(expected_payload)])[:32]
-                                job = store.get(expected_id)
-                        except (AgentError, OSError):
-                            pass
-                    payload = job.get("payload", {})
-                    image_url = self._asset(job.get("result", {}).get("path")) if job.get("state") == "succeeded" else ""
-                    fresh_image = bool(image_url and payload.get("prompt") == shot.positive_prompt and payload.get("seed") == shot.seed and payload.get("generation") == shot.generation and payload.get("aspect_ratio") == plan.aspect_ratio)
-                    fresh_image = fresh_image and not reference_error and payload.get("references",[])==generation_refs
-                    if plan.character_lock_enabled:
-                        try:
-                            w = Workflow(self.settings.local_path(self.root, self.settings.comfyui.reference_image_workflow if shot.image_route == "reference" else self.settings.comfyui.image_workflow)) if not payload.get("simulated") else None
-                            with closing(Store(self.root/"data/state.db")) as store:
-                                items = resolve(self.root, store, shot.image_references, media_type="image") if shot.image_route == "reference" else []
-                            fresh_image = fresh_image and payload == image_payload(self.settings, plan, shot, w, items, payload.get("simulated", False))
-                        except (AgentError, OSError):
-                            fresh_image = False
-                    quality = quality_reports.get(shot.shot_id) if self.settings.quality.enabled else None
-                    if quality:
-                        source_hash = job.get("result", {}).get("files", [{}])[0].get("sha256")
-                        expected_run = run_id_for(plan.project_id, shot.shot_id, job.get("job_id"), context_for(plan, shot, references), self.settings.quality, self.settings.aliyun.base_url, source_hash)
-                        if not fresh_image or quality["run_id"] != expected_run:
+                        simulated = job.get("payload", {}).get("simulated", False)
+                        w = None if simulated else workflow(self.settings.local_path(self.root, self.settings.comfyui.reference_image_workflow if shot.image_route == "reference" else self.settings.comfyui.image_workflow))
+                        expected_payload = image_payload(self.settings, plan, shot, w, items, simulated)
+                        expected_id = digest([plan.project_id, "image", shot.shot_id, digest(expected_payload)])[:32]
+                        if expected_id in by_id:
+                            job = store.get(expected_id)
+                    except (AgentError, OSError, ValueError, KeyError, TypeError) as exc:
+                        reference_error="关键帧工作流或参考输入无法核实。"+safe_error(exc)
+                payload = job.get("payload", {})
+                image_url = self._asset(job.get("result", {}).get("path")) if job.get("state") == "succeeded" else ""
+                fresh_image = bool(image_url and payload.get("prompt") == shot.positive_prompt and payload.get("seed") == shot.seed and payload.get("generation") == shot.generation and payload.get("aspect_ratio") == plan.aspect_ratio)
+                fresh_image = fresh_image and not reference_error and payload.get("references",[])==generation_refs
+                if plan.character_lock_enabled:
+                    fresh_image = fresh_image and payload == expected_payload
+                quality = quality_reports.get(shot.shot_id) if self.settings.quality.enabled and not reference_error else None
+                if quality:
+                    source_hash = ((job.get("result") or {}).get("files") or [{}])[0].get("sha256")
+                    expected_run = run_id_for(plan.project_id, shot.shot_id, job.get("job_id"), context_for(plan, shot, references), self.settings.quality, self.settings.aliyun.base_url, source_hash)
+                    if not fresh_image or quality["run_id"] != expected_run:
+                        quality = None
+                    elif quality["status"] in ACCEPTED:
+                        selected = store.get(quality["selected_job"])
+                        if (not store.reusable(job["job_id"]) or not store.reusable(selected["job_id"])
+                                or quality.get("selected_sha256") != selected["result"]["files"][0]["sha256"]):
                             quality = None
-                        elif quality["status"] in ACCEPTED:
-                            with closing(Store(self.root/"data/state.db")) as store:
-                                selected = store.get(quality["selected_job"])
-                                if (not store.reusable(job["job_id"]) or not store.reusable(selected["job_id"])
-                                        or quality.get("selected_sha256") != selected["result"]["files"][0]["sha256"]):
-                                    quality = None
-                    quality_view = None
-                    if quality:
-                        quality_view = {k: quality.get(k) for k in ("run_id", "status", "model", "note", "identity_checked", "selected_job")}
-                        quality_view["candidates"] = []
-                        for candidate in quality["candidates"]:
-                            candidate_rows = self._rows("SELECT * FROM jobs WHERE job_id=? AND project_id=?", (candidate["job_id"], plan.project_id))
-                            candidate_job = candidate_rows[0] if candidate_rows else {}
-                            result = json.loads(candidate_job["result"]) if candidate_job.get("result") else {}
-                            candidate_url = self._asset(result.get("path")) if candidate_job.get("state") == "succeeded" else ""
-                            quality_view["candidates"].append({**candidate, "image": candidate_url})
-                            if candidate["job_id"] == quality["selected_job"] and candidate_url and quality["status"] in ACCEPTED:
-                                image_url = candidate_url
-                        if quality["status"] not in ACCEPTED:
-                            quality_gate = False
-                    elif self.settings.quality.enabled:
+                quality_view = None
+                if quality:
+                    quality_view = {k: quality.get(k) for k in ("run_id", "status", "model", "note", "identity_checked", "selected_job")}
+                    quality_view["candidates"] = []
+                    for candidate in quality["candidates"]:
+                        candidate_job = by_id.get(candidate["job_id"],{})
+                        result = result_for(candidate["job_id"])
+                        candidate_url = self._asset(result.get("path")) if candidate_job.get("state") == "succeeded" else ""
+                        quality_view["candidates"].append({**candidate, "image": candidate_url})
+                        if candidate["job_id"] == quality["selected_job"] and candidate_url and quality["status"] in ACCEPTED:
+                            image_url = candidate_url
+                    if quality["status"] not in ACCEPTED:
                         quality_gate = False
-                    editorial = None
-                    if plan.character_lock_enabled and fresh_image:
-                        with closing(Store(self.root/"data/state.db")) as store:
-                            if store.reusable(job["job_id"]):
-                                editorial = report_for(self.root, store, self.settings, plan, shot, job["job_id"], quality.get("selected_job") if quality else None, quality)
-                                editorial = {**editorial, "candidates": [{**c, "image": self._asset(store.get(c["job_id"])["result"]["path"]) if store.reusable(c["job_id"]) else ""} for c in editorial["candidates"]]}
-                                if editorial["status"] in {"accepted_manual","accepted_agent"}:
-                                    image_url = self._asset(store.get(editorial["selected_job"])["result"]["path"])
-                    if plan.character_lock_enabled and (not editorial or editorial["status"] not in {"accepted_manual","accepted_agent"}):
-                        quality_gate = False
-                    image_count += int(fresh_image)
-                    lines = []
-                    for lid in shot.dialogue_ids:
-                        line = dialogue[lid]
-                        job = latest.get(("tts", lid), {})
-                        audio_url = self._asset(job.get("result", {}).get("path")) if job.get("state") == "succeeded" else ""
-                        p = job.get("payload", {})
-                        fresh_voice = bool(audio_url and p.get("text") == line.text and p.get("generation") == line.generation and p.get("instructions") == line.emotion)
-                        voice_count += int(fresh_voice)
-                        lines.append({**line.model_dump(), "audio": audio_url if fresh_voice else "", "speaker": next(c.name for c in plan.characters if c.character_id == line.speaker_id)})
-                    clip_job = latest.get(("clip", shot.shot_id), {})
-                    clip = self._asset(clip_job.get("result", {}).get("path")) if matches and clip_job.get("job_id") in bound_jobs and clip_job.get("state") == "succeeded" else ""
-                    clip_payload = clip_job.get("payload", {})
-                    clip_media = clip_payload.get("media", {})
-                    clip_current = not clip_media or (clip_media.get("width"), clip_media.get("height")) == dimensions
-                    if clip_payload.get("is_video"):
-                        previous_policy = clip_payload.get("upscale", {"enabled": False})
-                        clip_current = clip_current and previous_policy == upscale_policy(self.settings) and clip_payload.get("upscale_generation", 0) == shot.upscale_generation
-                    if not clip_current:
-                        production_gate = False
-                        clip = ""
-                    clip_duration = clip_job.get("result", {}).get("duration") if clip else None
-                    if self.settings.quality.enabled:
-                        approved = quality and quality["status"] in ACCEPTED
-                        if approved and clip:
-                            selected_rows = self._rows("SELECT result FROM jobs WHERE job_id=?", (quality["selected_job"],))
-                            chosen = json.loads(selected_rows[0]["result"]) if selected_rows else {}
-                            chosen_hash = chosen.get("files", [{}])[0].get("sha256")
-                            clip_payload = clip_job.get("payload", {})
-                            source_hash = clip_payload.get("source_sha256")
-                            if clip_payload.get("is_video"):
-                                video = latest.get(("video", shot.shot_id), {})
-                                source_hash = video.get("payload", {}).get("keyframe_sha256") or video.get("payload", {}).get("first_frame_sha256")
-                            approved = bool(chosen_hash and source_hash == chosen_hash)
-                        if not approved:
-                            clip, clip_duration = "", None
-                    vqa=video_reports.get(shot.shot_id) if self.settings.quality.video_enabled else None
-                    if vqa:
-                        try:
-                            with closing(Store(self.root/"data/state.db")) as store:
-                                original=store.get(vqa["source_job"])
-                                expected=video_run_id(original["job_id"],video_context(plan,shot,original["payload"]),self.settings.quality,self.settings.aliyun.base_url,original["result"]["files"][0]["sha256"])
-                                if reference_error or expected!=vqa["run_id"] or not store.reusable(original["job_id"]) or vqa["status"] in ACCEPTED and (not store.reusable(vqa["selected_job"]) or vqa.get("selected_sha256")!=store.get(vqa["selected_job"])["result"]["files"][0]["sha256"]): vqa=None
-                        except (AgentError,KeyError): vqa=None
-                    if self.settings.quality.video_enabled and shot.workflow_kind!="text_to_image" and not self.project.static_only:
-                        if not vqa or vqa["status"] not in ACCEPTED:
-                            quality_gate=False;clip="";clip_duration=None
-                    if vqa:
-                        vqa={**vqa,"candidates":[{**c,"video":self._asset((json.loads(r[0]["result"]) if r and r[0]["result"] else {}).get("path"))} for c in vqa["candidates"] for r in [self._rows("SELECT result FROM jobs WHERE job_id=?",(c["job_id"],))]]}
-                    upscale_job = latest.get(("upscale", shot.shot_id), {})
-                    up_payload = upscale_job.get("payload", {})
-                    selected_video = (vqa or {}).get("selected_job") or latest.get(("video", shot.shot_id), {}).get("job_id")
-                    up_current = bool(self.settings.upscale.enabled and up_payload.get("source_job") == selected_video and up_payload.get("multiplier") == self.settings.upscale.multiplier and up_payload.get("split_latent") == self.settings.upscale.split_latent and up_payload.get("generation") == shot.upscale_generation and up_payload.get("workflow_hash") == upscale_hash and matches and upscale_job.get("job_id") in bound_jobs)
-                    upscale_view = {"state": upscale_job.get("state", "pending") if up_current else "pending", "current": up_current, "metrics": upscale_job.get("result", {}).get("upscale") if up_current else None}
-                    if clip_payload.get("is_video") and self.settings.upscale.enabled and (not up_current or upscale_job.get("state") != "succeeded" or clip_payload.get("source_job") != upscale_job.get("job_id")):
-                        production_gate = False
+                elif self.settings.quality.enabled:
+                    quality_gate = False
+                editorial = None
+                if plan.character_lock_enabled and fresh_image:
+                    if store.reusable(job["job_id"]):
+                        editorial = report_for(self.root, store, self.settings, plan, shot, job["job_id"],
+                                               quality.get("selected_job") if quality else None, quality, persist=False)
+                        editorial = {**editorial, "candidates": [{**c, "image": self._asset(store.get(c["job_id"])["result"]["path"]) if store.reusable(c["job_id"]) else ""} for c in editorial["candidates"]]}
+                        if editorial["status"] in {"accepted_manual","accepted_agent"}:
+                            image_url = self._asset(store.get(editorial["selected_job"])["result"]["path"])
+                if plan.character_lock_enabled and (not editorial or editorial["status"] not in {"accepted_manual","accepted_agent"}):
+                    quality_gate = False
+                image_count += int(fresh_image)
+                lines = []
+                for lid in shot.dialogue_ids:
+                    line = dialogue[lid]
+                    job = latest.get(("tts", lid), {})
+                    audio_url = self._asset(job.get("result", {}).get("path")) if job.get("state") == "succeeded" else ""
+                    p = job.get("payload", {})
+                    fresh_voice = bool(audio_url and p.get("text") == line.text and p.get("generation") == line.generation and p.get("instructions") == line.emotion)
+                    voice_count += int(fresh_voice)
+                    lines.append({**line.model_dump(), "audio": audio_url if fresh_voice else "", "speaker": next(c.name for c in plan.characters if c.character_id == line.speaker_id)})
+                clip_job = latest.get(("clip", shot.shot_id), {})
+                clip = self._asset(clip_job.get("result", {}).get("path")) if matches and clip_job.get("job_id") in bound_jobs and clip_job.get("state") == "succeeded" else ""
+                clip_payload = clip_job.get("payload", {})
+                clip_media = clip_payload.get("media", {})
+                clip_current = not clip_media or (clip_media.get("width"), clip_media.get("height")) == dimensions
+                if clip_payload.get("is_video"):
+                    previous_policy = clip_payload.get("upscale", {"enabled": False})
+                    clip_current = clip_current and previous_policy == upscale_policy(self.settings) and clip_payload.get("upscale_generation", 0) == shot.upscale_generation
+                if not clip_current:
+                    production_gate = False
+                    clip = ""
+                clip_duration = clip_job.get("result", {}).get("duration") if clip else None
+                if self.settings.quality.enabled:
+                    approved = quality and quality["status"] in ACCEPTED
+                    if approved and clip:
+                        chosen = result_for(quality["selected_job"])
+                        chosen_hash = chosen.get("files", [{}])[0].get("sha256")
+                        clip_payload = clip_job.get("payload", {})
+                        source_hash = clip_payload.get("source_sha256")
+                        if clip_payload.get("is_video"):
+                            video = latest.get(("video", shot.shot_id), {})
+                            source_hash = video.get("payload", {}).get("keyframe_sha256") or video.get("payload", {}).get("first_frame_sha256")
+                        approved = bool(chosen_hash and source_hash == chosen_hash)
+                    if not approved:
                         clip, clip_duration = "", None
-                    prompt_job=latest.get(("video_prompt",shot.shot_id),{})
-                    compiled=prompt_job.get("result",{}).get("prompt","") if matches else ""
-                    shots.append({**shot.model_dump(), "upscale": upscale_view, "index": index + 1, "image": image_url, "stale": bool(image_url and not fresh_image), "clip": clip, "clip_duration": clip_duration, "quality": quality_view,"video_quality":vqa,"compiled_video_prompt":compiled,"reference_error":reference_error,"scene_description":next(s.description for s in plan.scenes if s.scene_id==shot.scene_id),"prop_descriptions":[p.description for p in plan.props if p.prop_id in shot.prop_ids], "lines": lines, "lighting": meta.get(shot.shot_id, {}).get("lighting", ""), "mood": meta.get(shot.shot_id, {}).get("mood", "")})
-                    shots[-1]["editorial"] = editorial
-                    shots[-1]["reference_input_map"] = payload.get("reference_input_map", []) if fresh_image else []
-                if matches and quality_gate and production_gate and self.project.output_path:
-                    export = self._asset(self.project.output_path)
-                characters = [c.model_dump() for c in plan.characters]
-                for character in characters:
-                    character["reference"] = self._asset(references.get(character["character_id"], {}).get("path"))
-                for job in latest.values():
-                    jobs.append({"kind": job["kind"], "id": job["logical_id"], "state": job["state"], "attempts": job["attempts"], "error": safe_error(RuntimeError(job["error"] or "")), "previous": not matches})
-            projects = [{"id": p.project_id, "name": p.name, "stage": p.stage, "seconds": p.seconds, "aspect": p.aspect} for p in self.workspace.history()]
-            phase = "画面质检待确认" if shots and plan.production_strategy=="manual" and self.settings.quality.enabled and not quality_gate and not self.busy and self.phase == "制作完成" else self.phase
-            return {"form": self.form.copy(), "plan_aspect": plan.aspect_ratio if plan else self.form["aspect"], "project_id": self.project.project_id if self.project else "", "busy": self.busy, "phase": phase, "error": self.error, "comfy": self.comfy, "shots": shots, "characters": characters, "selected": min(self.selected, max(0, len(shots)-1)), "output": export, "image_count": image_count, "voice_count": voice_count, "voice_total": len(plan.dialogue) if plan else 0, "projects": projects, "jobs": jobs, "logs": self.logs[-120:], "report": self.report, "settings": {"base_url": self.settings.aliyun.base_url, "tts_ws_url": self.settings.aliyun.tts_ws_url, "llm_model": self.settings.aliyun.llm_model, "tts_model": self.settings.aliyun.tts_model, "voices": self.settings.aliyun.voices.copy(), "quality": self.settings.quality.model_dump(), "comfy_url": self.settings.comfyui.base_url, "image_workflow": self.settings.comfyui.image_workflow, "video_workflow": self.settings.comfyui.video_workflow, "key_present": bool(os.environ.get(self.settings.aliyun.api_key_env)), "max_seconds": self.settings.limits.max_project_seconds}}
+                vqa=video_reports.get(shot.shot_id) if self.settings.quality.video_enabled else None
+                if vqa:
+                    try:
+                        original=store.get(vqa["source_job"])
+                        expected=video_run_id(original["job_id"],video_context(plan,shot,original["payload"]),self.settings.quality,self.settings.aliyun.base_url,original["result"]["files"][0]["sha256"])
+                        if reference_error or expected!=vqa["run_id"] or not store.reusable(original["job_id"]) or vqa["status"] in ACCEPTED and (not store.reusable(vqa["selected_job"]) or vqa.get("selected_sha256")!=store.get(vqa["selected_job"])["result"]["files"][0]["sha256"]): vqa=None
+                    except (AgentError,KeyError): vqa=None
+                if self.settings.quality.video_enabled and shot.workflow_kind!="text_to_image" and not self.project.static_only:
+                    if not vqa or vqa["status"] not in ACCEPTED:
+                        quality_gate=False;clip="";clip_duration=None
+                if vqa:
+                    vqa={**vqa,"candidates":[{**c,"video":self._asset(result_for(c["job_id"]).get("path"))} for c in vqa["candidates"]]}
+                upscale_job = latest.get(("upscale", shot.shot_id), {})
+                up_payload = upscale_job.get("payload", {})
+                selected_video = (vqa or {}).get("selected_job") or latest.get(("video", shot.shot_id), {}).get("job_id")
+                up_current = bool(self.settings.upscale.enabled and up_payload.get("source_job") == selected_video and up_payload.get("multiplier") == self.settings.upscale.multiplier and up_payload.get("split_latent") == self.settings.upscale.split_latent and up_payload.get("generation") == shot.upscale_generation and up_payload.get("workflow_hash") == upscale_hash and matches and upscale_job.get("job_id") in bound_jobs)
+                upscale_view = {"state": upscale_job.get("state", "pending") if up_current else "pending", "current": up_current, "metrics": upscale_job.get("result", {}).get("upscale") if up_current else None}
+                if clip_payload.get("is_video") and self.settings.upscale.enabled and (not up_current or upscale_job.get("state") != "succeeded" or clip_payload.get("source_job") != upscale_job.get("job_id")):
+                    production_gate = False
+                    clip, clip_duration = "", None
+                prompt_job=latest.get(("video_prompt",shot.shot_id),{})
+                compiled=prompt_job.get("result",{}).get("prompt","") if matches else ""
+                shots.append({**shot.model_dump(), "upscale": upscale_view, "index": index + 1, "image": image_url, "stale": bool(image_url and not fresh_image), "clip": clip, "clip_duration": clip_duration, "quality": quality_view,"video_quality":vqa,"compiled_video_prompt":compiled,"reference_error":reference_error,"scene_description":next(s.description for s in plan.scenes if s.scene_id==shot.scene_id),"prop_descriptions":[p.description for p in plan.props if p.prop_id in shot.prop_ids], "lines": lines, "lighting": meta.get(shot.shot_id, {}).get("lighting", ""), "mood": meta.get(shot.shot_id, {}).get("mood", "")})
+                shots[-1]["editorial"] = editorial
+                shots[-1]["reference_input_map"] = payload.get("reference_input_map", []) if fresh_image else []
+            if matches and quality_gate and production_gate and self.project.output_path:
+                export = self._asset(self.project.output_path)
+            characters = [c.model_dump() for c in plan.characters]
+            for character in characters:
+                character["reference"] = self._asset(quality_references.get(character["character_id"], {}).get("path"))
+            for job in latest.values():
+                jobs.append({"kind": job["kind"], "id": job["logical_id"], "state": job["state"], "attempts": job["attempts"], "error": safe_error(RuntimeError(job["error"] or "")), "previous": not matches})
+        projects = [{"id": p.project_id, "name": p.name, "stage": p.stage, "seconds": p.seconds, "aspect": p.aspect} for p in self.workspace.history()]
+        phase = "画面质检待确认" if shots and plan.production_strategy=="manual" and self.settings.quality.enabled and not quality_gate and not self.busy and self.phase == "制作完成" else self.phase
+        data = {"form": self.form.copy(), "plan_aspect": plan.aspect_ratio if plan else self.form["aspect"], "project_id": self.project.project_id if self.project else "", "busy": self.busy, "phase": phase, "error": self.error, "comfy": self.comfy, "shots": shots, "characters": characters, "selected": min(self.selected, max(0, len(shots)-1)), "output": export, "image_count": image_count, "voice_count": voice_count, "voice_total": len(plan.dialogue) if plan else 0, "projects": projects, "jobs": jobs, "logs": self.logs[-120:], "report": self.report, "settings": {"base_url": self.settings.aliyun.base_url, "tts_ws_url": self.settings.aliyun.tts_ws_url, "llm_model": self.settings.aliyun.llm_model, "tts_model": self.settings.aliyun.tts_model, "voices": self.settings.aliyun.voices.copy(), "quality": self.settings.quality.model_dump(), "comfy_url": self.settings.comfyui.base_url, "image_workflow": self.settings.comfyui.image_workflow, "video_workflow": self.settings.comfyui.video_workflow, "key_present": bool(os.environ.get(self.settings.aliyun.api_key_env)), "max_seconds": self.settings.limits.max_project_seconds}}
+        return data, review_refs
 
     def save_settings(self, data):
         """Edit only the exposed fields; preserve workflows, budgets and other configuration."""
@@ -644,7 +703,11 @@ class Workbench:
             with closing(Store(self.root/"data/state.db")) as store:
                 resolve(self.root,store,shot.image_references,media_type="image")
                 resolve(self.root,store,shot.video_references)
-                if shot.end_frame: resolve(self.root,store,[shot.end_frame],media_type="image")
+                if shot.end_frame:
+                    from .human_review import check_tail_source
+                    bound = resolve(self.root,store,[shot.end_frame],media_type="image")[0]
+                    if "end_frame" in update and shot.video_mode == "first_last":
+                        check_tail_source(store, plan.project_id, shot.shot_id, bound["sha256"])
         if "duration" in data:
             shot.estimated_duration_seconds = float(data["duration"])
         lighting = str(data.get("lighting", previous.get("lighting", ""))).strip()[:100]
@@ -670,7 +733,7 @@ class Workbench:
         write_json(self.root / "projects" / plan.project_id / "ui/director.json", meta)
 
     def human_review_action(self,data):
-        from .human_review import decide_many, queue_rejections
+        from .human_review import decide_many, queue_rejections, rejection_route
         from .director import status
         plan=self._plan()
         if not plan:raise AgentError("请先打开项目分镜")
@@ -681,15 +744,17 @@ class Workbench:
                 raise AgentError("批量操作只允许将选中的镜头排入重做")
             reviews=data['reviews']
         else:
-            reviews=[{'review_id':data.get('review_id'),'note':data.get('note','')}]
-        with closing(Store(self.root/'data/state.db')) as store:
+            reviews=[{'review_id':data.get('review_id'),'note':data.get('note',''),'reason':data.get('reason')}]
+        from .util import WorkspaceLock
+        with WorkspaceLock(self.root/"data/worker.lock"), closing(Store(self.root/'data/state.db')) as store:
             report=status(store,plan.project_id)
             settings.validate_plan(plan,check_dimensions=True)
             decisions=decide_many(self.root,store,settings,plan,report,data.get('decision'),reviews)
         if data['decision']=='reject':
-            queue_rejections(plan,{item['shot_id']:item['redo_stage'] for _,item in decisions})
+            queue_rejections(plan,{item['shot_id']:rejection_route(item, decision) for decision,item in decisions})
             self._save_plan(plan)
-            self.phase='人工不通过 · 已排入重做'
+            replace = any(item["redo_stage"] == "replace_tail" for _,item in decisions)
+            self.phase = '人工不通过 · 请更换已退回的尾帧' if replace else '人工不通过 · 已排入重做'
         else:self.phase='人工通过已保存 · 待继续制作'
         self.project.stage=self.phase;self.project.last_error=self.error='';self.project.output_path=''
         self.workspace.save(self.project)
@@ -742,6 +807,33 @@ class Workbench:
         self.project.stage, self.project.last_error, self.error = self.phase, "", ""
         self.workspace.save(self.project)
 
+    def recovery_action(self,action,data):
+        from .director import status
+        from .reconciliation import reconcile
+        from .workbench_recovery import resume_preview
+        from .util import WorkspaceLock
+        if not self.project or data.get("project_id")!=self.project.project_id:
+            raise AgentError("当前项目已改变，请刷新后再操作。")
+        with WorkspaceLock(self.root/"data/worker.lock"), closing(Store(self.root/"data/state.db")) as store:
+            settings=Settings.model_validate(read_json(self.root/"config.json"))
+            settings.media.width,settings.media.height=self.project.width,self.project.height
+            if action=="reconcile-job":
+                return reconcile(self.root,store,settings,self.project.project_id,data)
+            confirmation,self.resume_confirmation=self.resume_confirmation,None
+            if not self._current_form(self.form):
+                raise AgentError("剧本草稿、制作策略或画幅已改变，请先从项目页重新打开原版本。")
+            preview=resume_preview(self.root,store,self.project,self._plan(),settings,status(store,self.project.project_id))
+            if action=="resume-preview":
+                if set(data)!={"project_id"}:raise AgentError("继续制作预览不接受额外请求参数。")
+                if not preview["blockers"]:
+                    self.resume_confirmation=(secrets.token_urlsafe(24),preview["scope"])
+                    preview["confirmation_id"]=self.resume_confirmation[0]
+                return preview
+            if (not confirmation or set(data)!={"project_id","confirmation_id","confirmed"}
+                    or data.get("confirmed") is not True or preview["blockers"]
+                    or confirmation!=(data.get("confirmation_id"),preview["scope"])):
+                raise AgentError("请重新预览当前项目、审核队列与剩余额度，确认后再继续。")
+
     def project_budget(self, action, data):
         from . import project_budget
         from .util import WorkspaceLock
@@ -772,7 +864,7 @@ class Workbench:
 
     def listening_review(self):
         from .director import status, matches_snapshot
-        from .speech_audit import recognition_attempts
+        from .speech_audit import listening_current, recognition_attempts, verified_receipt
         plan=self._plan()
         if not plan or plan.project_id!=self.project.project_id:raise AgentError("请先打开项目")
         with closing(Store(self.root/"data/state.db")) as store:
@@ -780,14 +872,15 @@ class Workbench:
             settings=Settings.model_validate(read_json(self.root/"config.json"))
             settings.media.width,settings.media.height=self.project.width,self.project.height
             speech=(director or {}).get("speech_audit",{})
-            if (not matches_snapshot(store,settings,plan,director) or speech.get("status")!="needs_review"
-                    or not speech.get("source_job")):
+            if not listening_current(self.root,store,settings,plan,director,matches_snapshot(store,settings,plan,director)):
                 raise AgentError("听审依据已变化，请先重新检查当前版本")
             job=store.get(speech["source_job"])
             if (job["project_id"]!=plan.project_id or job["kind"]!="export"
                     or job["payload"].get("snapshot_hash")!=director["snapshot_hash"]
+                    or digest(job["payload"])!=job["input_hash"]
                     or not store.reusable(job["job_id"],invalidate=False)
-                    or file_hash(Path(job["result"]["path"]))!=speech["source_sha256"]):
+                    or file_hash(Path(job["result"]["path"]))!=speech["source_sha256"]
+                    or (not speech.get("reason") and not verified_receipt(store,job,speech))):
                 raise AgentError("成片或依赖已变化，请重新合成后听审")
             url=self._asset(job["result"]["path"])
             if not url:raise AgentError("无法打开本版听审素材")
@@ -817,6 +910,52 @@ class Workbench:
                 return
             if self.busy:
                 raise AgentError("任务正在进行，请等待完成或停止后再修改")
+            if data.get("retry_unknown"):
+                raise AgentError("请按任务和尝试次数核对未知请求，不能整集重发。")
+            if action=="resume-original":
+                # The desk may have been left open across a changed receipt or a new pending attempt.
+                from .util import WorkspaceLock
+                with WorkspaceLock(self.root/"data/worker.lock"):
+                    current=self.snapshot()
+                    if (set(data)!={"project_id","scope","retry_failed"} or type(data["retry_failed"]) is not bool
+                            or not current["current_form"] or current["next_action"]!="resume-original"
+                            or data["project_id"]!=current["project_id"] or data["scope"]!=current["receipt_scope"]):
+                        raise AgentError("项目、分镜或回执已改变，请重新核对后继续。")
+                action,data="make",{"retry_failed":data["retry_failed"]}
+            if action in {"human-review","resolve-references","retry-plan","confirm-casting-batch","resume-preview","confirm-resume","reconcile-job"}:
+                self._refresh_config()
+            if action in {"resume-preview","confirm-resume","reconcile-job"}:
+                result=self.recovery_action(action,data)
+                if action!="confirm-resume":
+                    return result
+                action,data="make",{}
+            if action=="confirm-casting-batch":
+                from .casting_queue import candidates
+                from .director import status
+                from .util import WorkspaceLock
+                with WorkspaceLock(self.root/"data/worker.lock"), closing(Store(self.root/"data/state.db")) as store:
+                    plan=self._plan()
+                    if not plan:raise AgentError("请先打开定妆项目。")
+                    settings=Settings.load(self.root)
+                    settings.media.width=self.project.width
+                    settings.media.height=self.project.height
+                    updated=candidates(self.root,store,settings,plan,status(store,plan.project_id) or {},decision=data)
+                    self._save_plan(updated)
+                    self.phase=self.project.stage="本批定妆已确认 · 待继续制作"
+                    self.workspace.save(self.project)
+                return
+            if action in {"resolve-references","retry-plan"}:
+                if not self._current_form(self.form):
+                    raise AgentError("当前草稿已改变，不能对原版本提交引用选择。")
+                from .planning_recovery import reference_task
+                from .util import WorkspaceLock
+                with WorkspaceLock(self.root/"data/worker.lock"), closing(Store(self.root/"data/state.db")) as store:
+                    self.settings=Settings.load(self.root)
+                    task=reference_task(self.root,store,self.settings,self.project,decision=data if action=="resolve-references" else None)
+                    if (not task or action=="retry-plan" and (not task.get("submitted")
+                            or data!={"project_id":task["project_id"],"scope":task["scope"]})):
+                        raise AgentError("当前没有可裁决的分镜引用，请刷新后核对。")
+                action,data="plan",{"retry_failed":True}
             if action in {"episode-budget","prepare-budget-increase","confirm-budget-increase"}:
                 return self.project_budget(action,data)
             if action=="listening-review":
@@ -884,6 +1023,10 @@ class Workbench:
                     self.form = {k: form.get(k,self.form[k]) for k in self.form}
                 elif not self.project:
                     raise AgentError("请先填写剧本")
+            if action in {"make","render","regenerate-voice","regenerate-video","regenerate-upscale"} and self.project.plan_path:
+                from .workbench_recovery import require_tails
+                with closing(Store(self.root/"data/state.db")) as store:
+                    require_tails(self.root,store,self.project,self._plan())
             if action in ("regenerate", "regenerate-voice","regenerate-video","regenerate-upscale"):
                 plan = self._plan()
                 if not plan:
@@ -912,7 +1055,7 @@ class Workbench:
             self.busy = True
             self.phase = "准备制作" if action != "doctor" else "正在检查环境"
             self.save_draft()
-            self.worker = self.worker_factory(self.workspace, self.project if action != "doctor" else None, action, self._emit, retry_failed=bool(data.get("retry_failed")), retry_unknown=bool(data.get("retry_unknown")))
+            self.worker = self.worker_factory(self.workspace, self.project if action != "doctor" else None, action, self._emit, retry_failed=bool(data.get("retry_failed")), retry_unknown=False)
             self.thread = threading.Thread(target=self.worker.run, name="manju-production", daemon=False)
             self.thread.start()
 
@@ -1028,7 +1171,7 @@ class Workbench:
                     p = Production(self.root, self.settings)
                     try:
                         p.cancel_path = cancel_path
-                        p.retry_failed, p.retry_unknown = bool(data.get("retry_failed")), bool(data.get("retry_unknown"))
+                        p.retry_failed, p.retry_unknown = bool(data.get("retry_failed")), False
                         shot = Shot(shot_id=c.character_id, scene_id=plan.scenes[0].scene_id, characters=[ShotCharacter(character_id=c.character_id, outfit_id=origin.get("outfit_id"))], positive_prompt=prompt, seed=int(data.get("seed", 1)), image_route="reference" if refs else "text", image_references=refs)
                         portrait_plan = plan.model_copy(update={"character_lock_enabled": False, "aspect_ratio": "1:1", "story_facts":None, "semantic_review":None})
                         path = self.settings.comfyui.reference_image_workflow if refs else self.settings.comfyui.image_workflow
@@ -1187,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
             self._headers(200, "text/html; charset=utf-8", len(body), {"Set-Cookie": f"manju_session={self.server.cookie}; HttpOnly; SameSite=Strict; Path=/", "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"})
             if not head:
                 self.wfile.write(body)
-        elif path in ("/app.js", "/sections.js", "/timeline.js", "/quality.js", "/production.js", "/casting.js", "/review.js", "/styles.css"):
+        elif path in ("/app.js", "/sections.js", "/timeline.js", "/quality.js", "/production.js", "/casting.js", "/review.js", "/recovery.js", "/styles.css"):
             self._file(web / path[1:], head)
         else:
             self._json(404, {"error": "页面不存在"})

@@ -138,6 +138,13 @@ def doctor(root, settings, *, for_production=False, plan=None, static_only=False
     return 0 if report["comfyui"].get("reachable") and aliyun_ok and all(w.get("compatible") for w in report["workflows"].values()) and all(report["media"].get(k) for k in ("subtitle_filter", "h264_encoder", "font_file_exists")) else 2
 
 
+def planning_payload(settings,client,project,story,seconds,aspect,strategy):
+    payload = {"story_hash": digest(story), "project_id": project, "seconds": seconds, "aspect": aspect, "model": settings.aliyun.llm_model, "host": settings.aliyun.base_url, "max_shots": settings.limits.max_shots, "schema_hash": digest([Plan.model_json_schema(), client.plan_response_format()]), "prompt_version": 5,"strategy":strategy}
+    if settings.aliyun.shot_plan_max_tokens != DEFAULT_PLANNING_MAX_TOKENS:
+        payload["shot_plan_max_tokens"] = settings.aliyun.shot_plan_max_tokens
+    return payload
+
+
 def story_plan(root, settings, args):
     if not math.isfinite(args.seconds) or args.seconds <= 0 or args.seconds > settings.limits.max_project_seconds:
         raise AgentError("目标时长必须在项目预算范围内")
@@ -152,16 +159,18 @@ def story_plan(root, settings, args):
             from .diagnostics import fail
             fail("autonomy_vision_missing","自主制作缺少视觉模型；请先在设置中配置",actions=["configure_vision"])
         client.ready("quality",settings.quality.vision_model)
-    payload = {"story_hash": digest(story), "project_id": args.project, "seconds": args.seconds, "aspect": args.aspect, "model": settings.aliyun.llm_model, "host": settings.aliyun.base_url, "max_shots": settings.limits.max_shots, "schema_hash": digest([Plan.model_json_schema(), client.plan_response_format()]), "prompt_version": 5,"strategy":strategy}
-    if settings.aliyun.shot_plan_max_tokens != DEFAULT_PLANNING_MAX_TOKENS:
-        payload["shot_plan_max_tokens"] = settings.aliyun.shot_plan_max_tokens
+    payload = planning_payload(settings,client,args.project,story,args.seconds,args.aspect,strategy)
     revision = "draft-" + digest(payload)[:20]
     directory = root / "projects" / args.project / "drafts" / revision
     target = directory / "plan.json"
     store = Store(root / "data/state.db")
     try:
-        store.revision(args.project, revision, target)
         jid = store.ensure(args.project, revision, "story", "plan", payload)
+        active = store.db.execute("SELECT revision,path FROM revisions WHERE project_id=?", (args.project,)).fetchone()
+        if (active and active["revision"]!=revision and Path(active["path"]).is_file()
+                and store.get(jid)["state"] in {"failed","unknown","submitting"}):
+            raise AgentError("项目已有后续分镜，不能用历史失败回执覆盖当前版本",code="planning_draft_superseded")
+        store.revision(args.project, revision, target)
         with store.lock:
             previous=store.db.execute("SELECT r.revision,j.payload FROM revision_jobs r JOIN jobs j ON j.job_id=r.job_id WHERE r.project_id=? AND j.kind='story' AND r.revision!=? ORDER BY j.updated DESC",(args.project,revision)).fetchall()
         match_keys=("story_hash","project_id","seconds","aspect","model","host","max_shots","schema_hash")
@@ -172,42 +181,18 @@ def story_plan(root, settings, args):
             emit({"reused": True, "plan": store.get(jid)["result"]["path"]})
             return
         job = store.get(jid)
-        if job["attempts"] >= 1 + settings.limits.max_retries:
-            raise AgentError("规划重试达到上限；失败记录与次数已保留，请核查具体原因")
-        if job["state"] != "planned":
-            if job["state"] == "failed" and args.retry_failed:
-                store.reset(jid)
-            elif job["state"] in ("unknown", "submitting") and args.retry_unknown:
-                store.reset(jid)
-            else:
-                raise AgentError("规划任务已失败或结果未知；检查保存的输出，修复后使用相应重试参数")
-        if strategy!="manual":
-            from .director_budget import Budget
-            budget=Budget(store,args.project,settings.autonomy)
-            attempt=job["attempts"]+1
-            parent="planning:"+digest(payload)+":"+str(attempt)
-            budget.reserve(parent,{"model":3})
-            original_call=client.call
-            def planning_call(**kw):
-                from .planning_repair import REPAIR_CALL
-                from .planning_semantics import SEMANTIC_CALL
-                owner=parent
-                semantic=SEMANTIC_CALL.get()
-                if semantic:
-                    owner="planning-semantic-repair:"+digest([parent,semantic["key"]])
-                    budget.reserve(owner,{"model":2,"repair":1},shot="planning",problem="planning_semantics")
-                elif REPAIR_CALL.get():
-                    owner="planning-repair:"+digest([parent,kw])
-                    budget.reserve(owner,{"model":1,"repair":1},shot="planning",problem="planning_constraints")
-                # Identical calls in different drafts can have the same local
-                # attempt number. Bind the reservation to its actual bundle.
-                key="planning-call-v2:"+digest([owner,kw])
-                budget.reserve(key,{"model":1},parent=owner)
-                response=original_call(**kw)
-                budget.submitted(key,{"request_id":response.get("request_id"),"usage":response.get("usage",{})})
-                return response
-            client.call=planning_call
-        store.begin(jid)
+        has_receipts = any(directory.glob("*-response.json"))
+        if job["state"]!="planned":
+            if job["state"]=="failed" and not args.retry_failed and not has_receipts:
+                raise AgentError("规划失败，核对失败原因后再重试")
+            if job["state"] in ("unknown","submitting","queued","running","validating") and not args.retry_unknown:
+                from .reconciliation import local_receipt
+                if not local_receipt(root,store,job):
+                    raise UnknownSubmission("上次分镜请求尚未对账，未重发")
+        from .planning_recovery import verify_selection
+        from .planning_dispatch import install
+        verify_selection(store,jid,directory/"reference-selection.json")
+        install(client,store,settings,job,directory,strategy,retry_failed=args.retry_failed)
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "story.txt").write_text(story, encoding="utf-8")
         print("正在生成剧本和分镜……", flush=True)
@@ -216,16 +201,21 @@ def story_plan(root, settings, args):
             from .character_lock import enable
             plan = enable(plan)
             plan.production_strategy=strategy
-            write_json(target, plan.model_dump())
             settings.validate_plan(plan)
+            write_json(target, plan.model_dump())
             store.update(jid, "succeeded", result={"path": str(target), "files": [artifact(target), artifact(directory / "usage.json")]})
             emit({"plan": str(target), "shots": len(plan.shots), "dialogue": len(plan.dialogue)})
         except Exception as exc:
-            store.update(jid, "unknown" if isinstance(exc, UnknownSubmission) else "failed", error=safe_error(exc))
             from .diagnostics import from_exception
             problem = from_exception(exc, stage="story_planning", jid=jid)
-            store.put_problem(problem,jid)
-            write_json(directory/"problem.json",problem)
+            state = "unknown" if isinstance(exc, UnknownSubmission) else "failed"
+            latest = store.get(jid)
+            prior = store.db.execute("SELECT detail FROM problems WHERE job_id=? ORDER BY problem_id DESC LIMIT 1",(jid,)).fetchone()
+            if (latest["state"]!=state or latest["attempts"]!=job["attempts"]
+                    or not prior or json.loads(prior[0])!=problem or not (directory/"problem.json").is_file()):
+                store.update(jid,state,error=safe_error(exc))
+                store.put_problem(problem,jid)
+                write_json(directory/"problem.json",problem)
             raise
     finally:
         store.close()

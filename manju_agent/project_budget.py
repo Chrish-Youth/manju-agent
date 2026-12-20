@@ -13,7 +13,7 @@ from .util import AgentError, canonical, digest
 ADJUSTABLE = ("max_model_calls", "max_gpu_tasks", "max_jobs", "max_runtime_seconds")
 
 
-def quote(store, settings, plan, *, static_only):
+def quote(store, settings, plan, *, static_only, reviews=None):
     """Reading a plan must not freeze policy, advance runtime or invalidate jobs."""
     plan = enable(plan)
     budget = Budget(store, plan.project_id, settings.autonomy, preview=True)
@@ -22,6 +22,26 @@ def quote(store, settings, plan, *, static_only):
     caps = {k: limits[k] for k in ADJUSTABLE}
     estimate = check_episode_jobs(store, settings, plan, static_only=static_only,
                                   max_jobs=caps["max_jobs"], funding=snapshot, enforce=False)
+    from .director import status
+    from .director_repair import pending_export
+    from .human_review import review_queue
+    report = status(store,plan.project_id) or {}
+    if report.get("repair_batch") and report.get("snapshot_hash")==digest(plan.model_dump()):
+        if reviews is None:
+            reviews = review_queue(store.path.parent.parent,store,settings,plan,report)
+        batch = pending_export(report,reviews)
+        if batch:
+            total = max(estimate["estimated_jobs"],batch["estimated_jobs"])
+            costs = estimate["model_breakdown"]
+            for kind in ("visual","writing","asr"):
+                costs[kind] = max(costs[kind],batch[kind])
+            model = sum(costs.values())
+            gpu = max(estimate["gpu_tasks"],batch["gpu"])
+            available = estimate["remaining"]
+            estimate.update(repair_batch=batch,estimated_jobs=total,additional_jobs=total-estimate["registered"],
+                            shortfall=max(0,total-caps["max_jobs"]),model_calls=model,gpu_tasks=gpu,
+                            model_shortfall=max(estimate["model_shortfall"],model-available["model"]),
+                            gpu_shortfall=max(0,gpu-available["gpu"]))
     attempts = recognition_attempts(SimpleNamespace(store=store, root=store.path.parent.parent),plan.project_id)
     recognition = {"enabled":bool(plan.dialogue and settings.quality.asr_model),
                    "attempts":attempts,"remaining":max(0,settings.quality.asr_max_calls-attempts)}

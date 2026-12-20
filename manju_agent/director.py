@@ -11,7 +11,8 @@ import json
 import time
 from pathlib import Path
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
+from . import repair_focus
 from PIL import Image
 from .util import AgentError, UnknownSubmission, digest, read_json, write_json, file_hash, canonical
 from .diagnostics import fail, from_exception
@@ -79,12 +80,16 @@ def _settings_values(settings):
     return value
 
 
-def settings_fingerprint(settings):
+def production_values(settings):
     # The writer's token budget cannot change an already frozen shot. The
     # shot count limit applies to the whole plan and is checked separately.
     value=_settings_values(settings)
     del value["aliyun"]["shot_plan_max_tokens"],value["limits"]["max_shots"]
-    return digest(value)
+    return value
+
+
+def settings_fingerprint(settings):
+    return digest(production_values(settings))
 
 
 def legacy_settings_fingerprints(settings,store,project):
@@ -107,12 +112,23 @@ def legacy_settings_fingerprints(settings,store,project):
         yield digest(value)
 
 
-def matches_snapshot(store,settings,plan,report):
+def matches_snapshot(store,settings,plan,report,*,inputs=None):
     if not report or report.get("snapshot_hash")!=digest(plan.model_dump()):return False
     try:settings.validate_plan(plan,check_dimensions=True)
     except AgentError:return False
+    from .review_scope import ReviewInputs
+    inputs=inputs or ReviewInputs(store.path.parent.parent,settings)
     saved=report.get("settings_hash")
-    return saved==settings_fingerprint(settings) or saved in legacy_settings_fingerprints(settings,store,plan.project_id)
+    if not (saved==inputs.scopes["full"] or saved in legacy_settings_fingerprints(settings,store,plan.project_id)):
+        return False
+    if report.get("settings_scopes"):
+        recorded=report["settings_scopes"].get("workflows")
+        try:
+            if not recorded or recorded!=digest(inputs.manifest(plan,report)):
+                return False
+        except (AgentError, OSError, ValueError, TypeError, KeyError):
+            return False
+    return True
 
 
 def status(store,project):
@@ -159,9 +175,17 @@ class VisualIssue(BaseModel):
     evidence: str = Field(min_length=1,max_length=1000)
     expected: str = Field(min_length=1,max_length=1000)
     character_id: str | None = None
+    prop_id: str | None = None
     at_seconds: float | None = Field(default=None,ge=0,allow_inf_nan=False)
     end_seconds: float | None = Field(default=None,ge=0,allow_inf_nan=False)
     noncritical: bool = False
+
+    @model_serializer(mode="wrap")
+    def compatible_dump(self, handler):
+        value = handler(self)
+        if self.prop_id is None:
+            value.pop("prop_id", None)
+        return value
 
 
 class VisualVerdict(BaseModel):
@@ -197,13 +221,20 @@ class Director:
         self.voice_usage=VoiceUsage()
 
     def stop_check(self):
-        if (self.root/"projects"/self.plan.project_id/"cancel.request").exists():
-            paused=(self.root/"projects"/self.plan.project_id/"cancel.request").read_text(encoding="utf-8").strip()=="pause"
+        marker=self.root/"projects"/self.plan.project_id/"cancel.request"
+        if self.report.get("result_state") not in {"paused","stopped"} and marker.exists():
+            paused=marker.read_text(encoding="utf-8").strip()=="pause"
             self.persist(stage="paused" if paused else "stopped",result_state="paused" if paused else "stopped")
+        if self.report.get("result_state") in {"paused","stopped"}:
             fail("director_stopped","已停止后续派发，保留已有结果",actions=["resume"])
 
     def persist(self,**changes):
         self.report.update(changes)
+        if "remaining_problems" in changes:
+            from .review_scope import basis
+            self.report.pop("retained_reviews",None)
+            self.report["review_basis"]=basis(self.report)
+            self.report["review_delivery"]=self.report.get("settings_scopes",{}).get("delivery")
         self.report.update(policy=POLICY,budget=self.budget.snapshot(),updated=time.time())
         self.report["repair_summary"]=director_repair.statistics(self.report)
         if self.p.validation_budget:self.report["validation_budget"]=self.p.validation_budget.snapshot()
@@ -259,11 +290,13 @@ class Director:
         focus=obs.get("reference_focus",[])
         if choice.recipe=="match_reference":
             from .character_lock import input_map
-            if not focus or focus!=reference_focus(plan,shot,input_map(plan,shot,refs),verdict,obs["failed_recipes"]):
+            if not focus or focus!=reference_focus(plan,shot,input_map(plan,shot,refs),verdict,obs["failed_recipes"]+obs.get("excluded_by_history",[])):
                 fail("director_reference_missing","局部返工使用的角色参考或输入顺序已改变")
         prompt=correction_prompt(plan,shot,base["prompt"],choice,verdict,legacy=bool(obs and "repair_compiler" not in obs),focus=focus)
         payload={**base,"prompt":prompt,"compiled_prompt":reference_prompt(plan,shot,prompt,refs) if refs else prompt,"director_bundle":bundle,"director_decision":did,"repair_problem":digest([shot.shot_id,"image",sorted(i["code"] for i in verdict["issues"])]),"repair_basis_job":original}
         stage="tail" if job["kind"]=="end_frame" else "image"
+        if obs.get("repair_compiler") == repair_focus.VERSION:
+            payload["repair_intent"] = repair_focus.intent(shot, verdict, choice.recipe)
         payload["strategy_fingerprint"]=self.budget.claim_candidate(
             shot.shot_id,stage,[i["code"] for i in verdict["issues"]],payload,did,choice.reason,
             semantic_hash=digest(self.semantic_input(p,plan,shot,payload["compiled_prompt"])) if plan.story_facts else None,
@@ -422,9 +455,19 @@ class Director:
     def video_repair_payload(self,p,shot,original,choice,verdict,bundle,did):
         base=p.store.get(original)["payload"]
         obs=self.repair_observation(did)
-        prompt=video_correction(base,choice.recipe,legacy=bool(obs and "repair_compiler" not in obs))
+        extra, guidance = {}, ""
+        if obs.get("repair_compiler") == repair_focus.VERSION:
+            if obs["verdict"] != verdict or obs["target_id"] != shot.shot_id:
+                fail("director_final_repair_stale", "视频修正与原始问题不一致", category="review_inconclusive")
+            focus = repair_focus.intent(shot, verdict, choice.recipe, base["duration"])
+            guidance = repair_focus.instructions(shot, focus, base["references"])
+            previous = p.store.get(obs["candidate_id"])["payload"].get("repair_checks", [])
+            checks = repair_focus.targets(shot, verdict["issues"], base["duration"])
+            extra = {"repair_intent": focus, "repair_checks": previous + [t for t in checks if t not in previous]}
+            repair_focus.check_capacity(self, shot, obs, base["duration"], extra["repair_checks"])
+        prompt=video_correction(base,choice.recipe,legacy=bool(obs and "repair_compiler" not in obs),guidance=guidance)
         codes=[i["code"] for i in verdict["issues"]]
-        cp={**base,"prompt":prompt,"director_bundle":bundle,"director_decision":did,
+        cp={**base,**extra,"prompt":prompt,"director_bundle":bundle,"director_decision":did,
             "repair_basis_job":original,"repair_problem":digest([shot.shot_id,"video",sorted(codes)])}
         semantic_hash=digest(self.semantic_input(p,self.plan,shot,prompt)) if self.plan.story_facts else None
         cp["strategy_fingerprint"]=self.budget.claim_candidate(shot.shot_id,"video",codes,cp,did,choice.reason,
@@ -440,6 +483,9 @@ class Director:
         with retain_visual_evidence(checked):
             director_repair.verify_rejection(self,shot,stage,source,checked["token"],verdict)
             accepted,frame=director_repair.video_basis(self,shot,source,stage)
+            from .clip_repair import diagnose
+            if await diagnose(self, shot, source, stage, checked):
+                return
             basis=accepted["job_id"]
             root=self.store.get(basis)["payload"].get("repair_basis_job",basis)
             prior=self.report.get("video_repairs",{}).get(shot.shot_id,{})
@@ -499,12 +545,41 @@ class Director:
         self.remember_stage(shot,"video",selected,accepted)
         return selected,accepted
 
+    def upscale_repair_payload(self, shot, jid, choice, verdict, bundle, did):
+        base = self.store.get(jid)["payload"]
+        cp = {**base, "director_bundle":bundle, "director_decision":did,
+              "repair_problem":digest([shot.shot_id,"upscale","distortion"])}
+        if self.repair_observation(did).get("repair_compiler") == repair_focus.VERSION:
+            duration = self.p.media.probe_video(Path(self.store.get(jid)["result"]["path"]))["duration"]
+            cp.update(repair_intent=repair_focus.intent(shot, verdict, choice.recipe, duration),
+                      repair_checks=repair_focus.targets(shot, verdict["issues"], duration),
+                      seed=int(digest([choice.recipe,base["source_sha256"],base["seed"]])[:15],16))
+        cp["strategy_fingerprint"]=self.budget.claim_candidate(
+            shot.shot_id,"upscale",[i["code"] for i in verdict["issues"]],cp,did,choice.reason)
+        return cp
+
+    async def plan_upscale_repair(self, shot, source, stage, checked, origin, proof, comparison):
+        verdict = checked["evidence"]["verdict"]
+        obs = {"stage":"upscale","origin_stage":stage,"target_id":shot.shot_id,"candidate_id":origin["job_id"],
+               "verdict":verdict,"failed_recipes":[],
+               "evidence_ids":[checked["token"],output_sha(self.store,source),proof["token"],comparison["token"]]}
+        did, choice = await self.decision(obs, ["repair_upscale","stop"])
+        if choice.action == "stop":
+            self.done(did, {"state":"blocked","verdict":verdict})
+            fail("director_visual_blocked", "放大结果存在畸变，保留原片和补证供核验",
+                 category="generation_content", evidence={"assessment":checked,"verdict":verdict})
+        bundle = self.budget.bundle_key(did)
+        self.upscale_repair_payload(shot, origin["job_id"], choice, verdict, bundle, did)
+        self.report.setdefault("upscale_repairs", {})[shot.shot_id] = {
+            "state":"pending", "decision":did, "bundle":bundle, "basis_job":origin["job_id"],
+            "export_job":source, "origin_stage":stage, "final_assessment":checked["token"], "verdict":verdict,
+            "proposal":choice.model_dump(), "recipes":[choice.recipe]}
+        self.persist()
+
     async def upscale_stage(self,p,plan,shot,jid,source_assessment,wf):
         source_job=p.store.get(jid)["payload"]["source_job"]
         async def repair(choice,verdict,bundle,did):
-            base=p.store.get(jid)["payload"]
-            cp={**base,"director_bundle":bundle,"director_decision":did,"repair_problem":digest([shot.shot_id,"upscale","distortion"])}
-            cp["strategy_fingerprint"]=self.budget.claim_candidate(shot.shot_id,"upscale",[i["code"] for i in verdict["issues"]],cp,did,choice.reason)
+            cp = self.upscale_repair_payload(shot, jid, choice, verdict, bundle, did)
             cid=p.ensure(plan.project_id,self.report["snapshot_hash"][:20],"upscale",shot.shot_id,cp,[source_job])
             attach(p.store,cid,source_job,source_assessment)
             def generate(directory):
@@ -513,7 +588,36 @@ class Director:
                 return {**result,"source_job":source_job,"upscale":p.media.validate_upscale(Path(source),Path(result["path"]),cp["multiplier"])}
             await p.execute(cid,generate,p.gpu_slot,external="comfy")
             return cid
-        return await self.check_stage(p,plan,shot,jid,"upscale",generate=repair,source=(source_job,source_assessment))
+        pending = self.report.get("upscale_repairs", {}).get(shot.shot_id)
+        if not pending:
+            return await self.check_stage(p,plan,shot,jid,"upscale",generate=repair,source=(source_job,source_assessment))
+        if pending["basis_job"] != jid:
+            fail("director_final_repair_stale", "放大返工依据已改变", category="review_inconclusive")
+        if pending["state"] == "pending":
+            choice, checked = director_repair.verify_intent(self, shot, pending, "repair_upscale")
+            obs = self.repair_observation(pending["decision"])
+            for token, job_id, result in zip(obs["evidence_ids"][2:], (jid,source_job), ("rework","pass"), strict=True):
+                proof = p.store.assessment(token)
+                if (not proof or digest(proof["binding"]) != token or proof["binding"]["job_id"] != job_id
+                        or proof["binding"]["output_sha256"] != output_sha(p.store, job_id)
+                        or proof["evidence"]["verdict"]["decision"] != result
+                        or not p.store.reusable(proof["evidence"]["review_job"])):
+                    fail("director_final_repair_stale", "放大归因的原片对照证据已失效", category="review_inconclusive")
+            candidate = await repair(choice,pending["verdict"],pending["bundle"],pending["decision"])
+            director_repair.candidate(self.report,shot,"upscale",pending["origin_stage"],pending["decision"],choice,checked,candidate)
+        else:
+            candidate = pending["candidate_job"]
+            job = p.store.get(candidate)
+            if (job["kind"] != "upscale" or job["payload"].get("source_job") != source_job
+                    or job["payload"].get("director_decision") != pending["decision"]
+                    or output_sha(p.store,candidate) != pending["candidate_sha256"]):
+                fail("director_final_repair_stale", "放大候选与原片不再匹配", category="review_inconclusive")
+        selected, accepted = await self.check_stage(p,plan,shot,candidate,"upscale",attempted=pending["recipes"],
+                                                     defer_selection=True)
+        self.done(pending["decision"], {"candidate_id":candidate,"selected_id":selected,"final_repair":True})
+        pending.update(state="upscale_adopted", candidate_job=selected, candidate_sha256=output_sha(p.store,selected))
+        self.remember_stage(shot,"upscale",selected,accepted)
+        return selected, accepted
 
     async def upscale_failure(self,p,shot,jid,source,exc):
         # Only a known server execution failure may bypass this optional step.
@@ -584,7 +688,8 @@ class Director:
         if any(a.startswith("repair_") for a in allowed):
             available = scoped_recipes(observation,allowed,RECIPES)
             allowed = [a for a in allowed if available[a]]
-            if allowed == ["stop"] and observation.get("failed_recipes"):
+            causes = {i["code"] for i in observation.get("verdict", {}).get("issues", [])}
+            if allowed == ["stop"] and any(causes & CAUSES.get(recipe,set()) for recipe in observation.get("failed_recipes",[])):
                 fail("strategy_ineffective","已尝试的修复未解决问题，当前没有其他有依据的方案",
                      category="generation_content",objects=[observation["target_id"]],
                      evidence={"failed_recipes":observation["failed_recipes"]})
@@ -602,11 +707,28 @@ class Director:
             row=self.store.db.execute("SELECT * FROM director_decisions WHERE decision_id=?",(did,)).fetchone()
         if row:
             observation=json.loads(row["observation"])
+            allowed=[a for a in allowed if a in observation["allowed_actions"]]
         else:
+            if any(a.startswith("repair_") for a in allowed):
+                blocked = director_memory.exhausted_recipes(self, observation)
+                if blocked:
+                    tried = sorted(set(observation.get("failed_recipes", [])) | blocked)
+                    observation = {**observation, "excluded_by_history":sorted(blocked)}
+                    if observation["stage"] == "image":
+                        shot = next(s for s in self.plan.shots if s.shot_id == observation["target_id"])
+                        inputs = self.store.get(observation["candidate_id"])["payload"].get("reference_input_map", [])
+                        observation["reference_focus"] = reference_focus(self.plan, shot, inputs, observation["verdict"], tried)
+                    choices = scoped_recipes({**observation, "failed_recipes":tried}, allowed, RECIPES)
+                    allowed = [a for a in allowed if choices[a]]
+                    if allowed == ["stop"]:
+                        fail("strategy_ineffective", "相同素材和目标已尝试过这些方案，没有可用的新策略",
+                             category="generation_content", objects=[observation["target_id"]],
+                             evidence={"failed_recipes":tried})
+                    observation.update(allowed_actions=allowed, allowed_recipes={a:choices[a] for a in allowed})
             observation={**observation,"attempt_history":director_memory.summary(self.store,self.plan.project_id,observation["target_id"]),
                          "remaining_actions":list(allowed)}
             if any(a.startswith("repair_") for a in allowed):
-                observation["repair_compiler"]="directed-repair-v1"
+                observation["repair_compiler"]=repair_focus.VERSION
                 last=next((v for v in reversed(list(self.report.get("repair_attempts",{}).values()))
                            if v["candidate_job"]==observation.get("candidate_id") and v["shot_id"]==observation["target_id"]),None)
                 if last:observation["last_repair"]=dict(last)
@@ -784,7 +906,8 @@ class Director:
 
     async def check_stage(self,p,plan,shot,jid,stage,*,generate=None,source=None,refs_override=None,context_extra=None,
                           attempted=(),defer_selection=False):
-        from .director_review import protocol_feedback as feedback_for,protocol_error,review_inputs,unresolved_review
+        from .director_review import evidence_limit,protocol_feedback as feedback_for,protocol_error,review_inputs,unresolved_review
+        limit = evidence_limit(self, stage)
         from .review_contracts import scope_hash
         self.stop_check()
         def select(job, assessment):
@@ -805,7 +928,7 @@ class Director:
                 from .director_review import review_inputs
                 previous=old["payload"]["context"]
                 extras=dict(context_extra or {})
-                for field in ("protocol_feedback","review_disagreement"):
+                for field in ("protocol_feedback","review_disagreement","supplement_source"):
                     if field in previous:extras[field]=previous[field]
                 expected=review_inputs(self,p,plan,shot,jid,stage,supplement=previous["supplement"],refs_override=refs_override,context_extra=extras,prior_issues=previous["prior_issues"])[-1]
                 if digest(expected)==old["input_hash"]:
@@ -832,7 +955,7 @@ class Director:
                 supplement=1;protocol_retries=1;protocol_feedback={"protocol_feedback":saved_step["feedback"]}
             # An older process could leave an invalid known review after a
             # content repair. Recover it without sending the old request again.
-            if not protocol_feedback and protocol_retries==0 and self.budget.policy["max_evidence_reviews"]:
+            if not protocol_feedback and protocol_retries==0 and limit:
                 for row in reversed(p.store.listing(plan.project_id)):
                     if row["kind"]!="director_review" or row["state"]!="failed":continue
                     prior=p.store.get(row["job_id"]);payload=prior["payload"]
@@ -867,7 +990,7 @@ class Director:
                     receipt=failed_review["kind"]=="director_review" and any((folder/name).is_file() for name in ("provider-result.json","raw-response.json"))
                 from .judgment import additional_review_count
                 used=additional_review_count(p.store,plan.project_id,current_job,output_sha(p.store,current_job),stage,segment=segment)
-                if not receipt or not protocol_error(code) or protocol_retries>=1 or used>=self.budget.policy["max_evidence_reviews"] or supplement>=self.budget.policy["max_evidence_reviews"]:raise
+                if not receipt or not protocol_error(code) or protocol_retries>=1 or used>=limit or supplement>=limit:raise
                 protocol_retries+=1;supplement+=1
                 protocol_feedback={"protocol_feedback":feedback_for(code,exc.problem.get("objects",[]),exc.problem["message"],motion_mode,exc.problem.get('evidence'))}
                 self.report.setdefault("protocol_rechecks",[]).append({"shot_id":shot.shot_id,"stage":stage,"source_job":current_job,"contract_hash":protocol_scope,"invalid_review_job":review_id,"feedback":protocol_feedback["protocol_feedback"],"source_sha256":output_sha(p.store,current_job),"max_additional_reviews":1})
@@ -884,7 +1007,7 @@ class Director:
             from .judgment import additional_review_count
             used=additional_review_count(p.store,plan.project_id,current_job,output_sha(p.store,current_job),stage,segment=segment)
             conflicting=stage=="clip" and motion_mode=="static_comic_camera" and verdict["decision"]=="rework" and {i["code"] for i in verdict["issues"]}<={"identity_mismatch"} and not source_payload.get("is_video",True) and source_payload.get("source_sha256")==image.get("sha256") and current(p.store,image_check) and image_check["status"]=="accepted_agent"
-            if conflicting and supplement==0 and used<self.budget.policy["max_evidence_reviews"] and self.production_settings.quality.video_sampling.max_extra_reviews:
+            if conflicting and supplement==0 and used<limit:
                 from .judgment import conflict_audit
                 details={"keyframe_assessment":image_check["token"],"clip_assessment":checked["token"],"drawing_sha256":image["sha256"],"subjects":verdict["subjects"],"evidence_audit":conflict_audit(p.store,image_check,checked,source_payload),"reason":"同一生成源不等于同一审片证据。先核对参考/采样/变换，再独立比较原锁定脸；不可用上游pass强迫通过，仍不一致或证据不足则保留争议。","max_additional_reviews":1}
                 self.report.setdefault("review_disagreements",[]).append({"shot_id":shot.shot_id,"source_job":current_job,"source_sha256":output_sha(p.store,current_job),"contract_hash":protocol_scope,"details":details,"issues":verdict["issues"]})
@@ -901,7 +1024,7 @@ class Director:
                 return select(*self.defective(p,shot,current_job,stage,checked,verdict,AgentError("导出抽帧仍有已披露的本地残余问题",code="director_export_residual",category="generation_content")))
             allowed=["stop"]
             if verdict["decision"]=="pass":allowed.append("adopt")
-            elif verdict["decision"]=="uncertain" and used<min(self.budget.policy["max_evidence_reviews"],self.production_settings.quality.video_sampling.max_extra_reviews if stage in {"video","upscale","clip","export"} else self.budget.policy["max_evidence_reviews"]):allowed.append("supplement_evidence")
+            elif verdict["decision"]=="uncertain" and used<limit:allowed.append("supplement_evidence")
             elif verdict["decision"]=="rework" and generate:allowed.append("repair_"+("image" if stage=="outfit" else stage))
             if stage=="upscale" and source and verdict["decision"]=="rework" and self.budget.policy["allow_original_on_upscale_failure"]:allowed.append("use_source_video")
             excluded = [] if self.random_retry_policy(verdict) and stage in {"image","tail","outfit"} else list(failed)
@@ -915,6 +1038,7 @@ class Director:
                     self.budget.settle_adoption(parent,did,adopted,self.directory/"decisions"/did)
                 return select(current_job,adopted)
             if choice.action=="supplement_evidence":
+                protocol_feedback["supplement_source"]=checked["token"]
                 prior_issues=verdict["issues"];supplement+=1;self.done(did,{"supplement":supplement});continue
             if choice.action=="use_source_video":
                 if not source or not current(p.store,source[1]) or source[1]["status"]!="accepted_agent":fail("director_source_stale","原视频没有当前有效通过检查")
@@ -950,7 +1074,11 @@ class Director:
             fail("director_visual_blocked","视觉证据未达到当前要求，保留素材并停止相关下游",category="generation_content" if verdict["decision"]=="rework" else "review_inconclusive",objects=[shot.shot_id],constraints=["locked_identity","story_facts"],evidence={"verdict":verdict,"assessment":checked,"local_model_limitation_confirmed":False})
 
     async def casting(self):
+        from .casting_queue import audition, wait_for_user
         p=self.p;plan=self.plan
+        self.report.pop("pending_casting",None)
+        self.report["pending_castings"]=[]
+        unresolved=[]
         for identity in plan.visual_identities:
             members=[c for c in plan.characters if c.visual_identity_id==identity.visual_identity_id]
             if identity.reference_lock:
@@ -970,16 +1098,20 @@ class Director:
                         from .director_review import PRIMARY_AUDITION
                         selected,assessment=await self.check_stage(p,plan,shot,jid,"identity",refs_override={},context_extra={"appearance":c.appearance,"casting_audition":PRIMARY_AUDITION},generate=None)
                     except AgentError as exc:
+                        audition(self,c,None,jid,problem=exc.problem)
                         candidates.append({"job_id":jid,"problem":exc.problem});self.done(did,{"candidate_id":jid,"accepted":False})
                         if exc.problem["code"] not in {"director_visual_blocked"}:raise
                         continue
                     ref=await self.import_checked(selected,"character",target,c.name,c.appearance,assessment)
                     if plan.production_strategy=="casting_confirm":
-                        self.persist(stage="casting_confirmation",pending_casting={"target_id":target,"reference":ref.model_dump(),"assessment":assessment},result_state="needs_confirmation")
-                        fail("director_casting_confirmation","已检查的定妆候选等待确认；之后自动制作",category="review_inconclusive",actions=["confirm_casting"])
+                        audition(self,c,None,selected,reference=ref,assessment=assessment)
+                        break
                     identity.reference_lock=ReferenceLock(reference=ref,sha256=output_sha(self.store,selected),confirmed_at=time.time(),actor="agent",policy=POLICY,evidence={"assessment":assessment["token"],"decision_id":did})
                     self.done(did,{"reference":ref.model_dump(),"lock":identity.reference_lock.model_dump()});self.save_snapshot();break
-                if not identity.reference_lock:fail("director_casting_unresolved","人物定妆候选未达到要求",category="generation_content",evidence={"candidates":candidates})
+                if not identity.reference_lock:
+                    if not any(r["target_id"]==identity.visual_identity_id for r in self.report["pending_castings"]):
+                        unresolved.extend(candidates)
+                    continue
             for c in members:
                 if len(members)>1 and not c.shared_identity_confirmed:
                     explicit=any(set(i.entity_ids)>={m.character_id for m in members} and i.relation=="same_face" and i.provenance.basis=="explicit" for i in plan.story_facts.identity_relations)
@@ -993,6 +1125,11 @@ class Director:
                     # Audit makes clear this is agent evidence, not a user click.
                     self.report.setdefault("shared_identity_decisions",[]).append({"character_id":c.character_id,"actor":"agent","identity":identity.visual_identity_id,"source_sha256":plan.story_facts.source_sha256})
             self.save_snapshot()
+        # Outfits and shots depend on the complete set of verified identities.
+        wait_for_user(self)
+        if unresolved:
+            fail("director_casting_unresolved","人物定妆候选未达到要求",category="generation_content",
+                 actions=["supplement_casting"],evidence={"candidates":unresolved})
         for c in plan.characters:
             identity=next(i for i in plan.visual_identities if i.visual_identity_id==c.visual_identity_id)
             for outfit in c.outfits:
@@ -1006,14 +1143,24 @@ class Director:
                 wf=None if p.simulated else Workflow(p.settings.local_path(self.root,p.settings.comfyui.reference_image_workflow))
                 async def repair_outfit(choice,verdict,bundle,repair_id):
                     return await self.repaired_image(p,plan,shot,jid,wf,actual_refs,choice,verdict,bundle,repair_id)
-                selected,assessment=await self.check_stage(p,plan,shot,jid,"outfit",refs_override=refs,context_extra={"outfit":outfit.description,"state":outfit.state},generate=repair_outfit)
+                try:
+                    selected,assessment=await self.check_stage(p,plan,shot,jid,"outfit",refs_override=refs,context_extra={"outfit":outfit.description,"state":outfit.state},generate=repair_outfit)
+                except AgentError as exc:
+                    audition(self,c,outfit,jid,problem=exc.problem)
+                    if exc.problem["code"]!="director_visual_blocked":raise
+                    unresolved.append({"job_id":jid,"problem":exc.problem})
+                    continue
                 origin={"asset_id":identity.reference_lock.reference.asset_id,"version":identity.reference_lock.reference.version,"sha256":identity.reference_lock.sha256}
                 ref=await self.import_checked(selected,"outfit",target,c.name+" · "+outfit.outfit_id,outfit.description+" "+outfit.state,assessment,origin)
                 if plan.production_strategy=="casting_confirm":
-                    self.persist(stage="casting_confirmation",pending_casting={"target_id":target,"reference":ref.model_dump(),"assessment":assessment},result_state="needs_confirmation")
-                    fail("director_casting_confirmation","服装候选已检查，等待用户确认",actions=["confirm_casting"])
+                    audition(self,c,outfit,selected,reference=ref,assessment=assessment)
+                    continue
                 outfit.reference_lock=ReferenceLock(reference=ref,sha256=output_sha(self.store,selected),confirmed_at=time.time(),actor="agent",policy=POLICY,evidence={"assessment":assessment["token"],"decision_id":did})
                 self.done(did,{"reference":ref.model_dump(),"lock":outfit.reference_lock.model_dump()});self.save_snapshot()
+        wait_for_user(self)
+        if unresolved:
+            fail("director_casting_unresolved","服装定妆候选未达到要求",category="generation_content",
+                 actions=["supplement_casting"],evidence={"candidates":unresolved})
         await self.prepare_constraints()
         self.plan,_=bind(self.root,self.store,self.plan);self.save_snapshot()
 
@@ -1106,32 +1253,42 @@ class Director:
         return AssetRef(asset_id=item["asset_id"],version=item["version"],purpose=kind)
 
     def save_snapshot(self):
+        from .review_scope import capture
+        self.report["settings_scopes"]=capture(self.root,self.production_settings,self.plan,self.report)
         write_json(self.directory/"plan.json",self.plan.model_dump())
         self.persist(snapshot_hash=digest(self.plan.model_dump()),snapshot_path=str(self.directory/"plan.json"))
         self.store.revision(self.plan.project_id,self.report["snapshot_hash"][:20],self.directory/"plan.json")
 
     async def review_result(self, results, pending, errors, *, no_voice=False):
         """Finish available work without promoting disputed media to delivery."""
-        from .review_preview import specification, render
         self.stop_check()
         self.report.pop("last_problem", None)
         self.report.pop("review_preview_problem", None)
         pending_ids={s.shot_id for s in self.plan.shots if any(s.shot_id in p.get("objects",[]) for p in errors)}
-        self.persist(stage="review_preview",result_state="running",remaining_problems=errors,shot_progress={"ready":[s.shot_id for s in self.plan.shots if s.shot_id in results and s.shot_id not in pending_ids],"pending":sorted(pending_ids),"total":len(self.plan.shots)})
+        self.report["shot_progress"]={"ready":[s.shot_id for s in self.plan.shots if s.shot_id in results and s.shot_id not in pending_ids],"pending":sorted(pending_ids),"total":len(self.plan.shots)}
+        # A frozen disputed film is already playable in the review queue.
+        # Encoding another preview would consume one of the required slots.
         preview = None
+        if not self.report.get("repair_batch"):
+            self.persist(stage="review_preview",result_state="running",remaining_problems=errors)
+            preview = await self._review_preview(results,pending,errors,no_voice)
+        self.persist(stage="needs_review",result_state="needs_review",remaining_problems=errors)
+        return {"path":str(self.directory/"state.json"),"plan":str(self.directory/"plan.json"),"result_state":"needs_review","review_only":True,"adopted":False,"review_preview":preview,"director":self.report}
+
+    async def _review_preview(self,results,pending,errors,no_voice):
+        from .review_preview import specification, render
         try:
             spec = specification(self.plan,self.store,results,pending,errors,self.p.settings.media,no_voice=no_voice)
             jid = self.p.ensure(self.plan.project_id,self.report["snapshot_hash"][:20],"review_preview","episode",spec,spec["dependencies"])
             preview = await self.p.execute(jid,lambda directory:render(self.p.media,spec,directory,self.plan.title,simulated=self.p.simulated),self.p.edit_slot)
             self.report["review_preview"] = {"job_id":jid,"path":preview["path"],"sha256":file_hash(Path(preview["path"])),"snapshot_hash":spec["snapshot_hash"],"ready":sum(s["state"]=="ready" for s in spec["segments"]),"total":len(spec["segments"])}
             self.report["shot_progress"] = {"ready":[s["shot_id"] for s in spec["segments"] if s["state"]=="ready"],"pending":[s["shot_id"] for s in spec["segments"] if s["state"]!="ready"],"total":len(spec["segments"])}
+            return preview
         except Exception as exc:
             self.stop_check()
             # An encoder/file problem must not hide the pending queue either.
             self.report.pop("review_preview",None)
             self.report["review_preview_problem"]=from_exception(exc,stage="review_preview")
-        self.persist(stage="needs_review",result_state="needs_review",remaining_problems=errors)
-        return {"path":str(self.directory/"state.json"),"plan":str(self.directory/"plan.json"),"result_state":"needs_review","review_only":True,"adopted":False,"review_preview":preview,"director":self.report}
 
     async def run(self,plan,*,no_voice=False,static_only=False,keyframes_only=False,retry_failed=False,retry_unknown=False):
         self.voice_usage=VoiceUsage()
@@ -1162,6 +1319,11 @@ class Director:
         self.report["settings_hash"]=settings_fingerprint(self.production_settings)
         self.report["motion_mode"]="static_comic_camera" if static_only or keyframes_only else "per_shot_generation"
         if (self.directory/"plan.json").exists():self.plan=Plan.model_validate(read_json(self.directory/"plan.json"))
+        from .human_review import retain_batch
+        previous = status(self.store,self.plan.project_id)
+        if not state.exists():
+            director_repair.restore_repairs(self, previous)
+        retain_batch(self,previous)
         # The main executor handles casting, preview, export and final checks
         # directly, without Production.render setting these flags for it.
         self.p.retry_failed=retry_failed
@@ -1174,6 +1336,11 @@ class Director:
                     voice_used=self.voice_usage.used,
                     keyframes_only=keyframes_only,no_voice=no_voice,simulated=self.p.simulated)
                 self.shot_seconds=dict(self.report["job_estimate"]["shot_seconds"])
+                for shot in self.plan.shots:
+                    checks = repair_focus.manual_checks(self.store,self.plan.project_id,shot)
+                    if not keyframes_only and any("at_seconds" in t for t in checks):
+                        repair_focus.check_sampling(self.production_settings,shot,self.shot_seconds[shot.shot_id],
+                                                    checks,self.production_settings.media.fps)
                 self.duration_problem=None
             except AgentError as exc:
                 evidence=exc.problem["evidence"]
@@ -1208,6 +1375,10 @@ class Director:
                 self.report["job_estimate"].update(self.budget.bind_revision(self.plan))
             self.report.pop("review_preview",None)
             self.report.pop("last_problem",None)
+            if self.report.get("repair_batch"):
+                unresolved = await director_repair.resume_export(self)
+                if unresolved:
+                    return await self.review_result({}, {}, unresolved, no_voice=no_voice)
             self.persist(stage="shots",result_state="running",remaining_problems=[],shot_progress={"ready":[],"pending":[],"total":len(self.plan.shots)})
             from .engine import Production
             slots=asyncio.Semaphore(self.budget.policy["shot_concurrency"])
@@ -1231,7 +1402,10 @@ class Director:
                             self.persist()
                     except Exception as exc:
                         detail=from_exception(exc,stage="autonomous_shot");detail["objects"].append(shot.shot_id)
-                        if detail["code"]=="director_stopped":raise
+                        if detail["code"]=="director_stopped":
+                            if self.report.get("result_state")!="paused":
+                                self.report.update(stage="stopped",result_state="stopped")
+                            raise
                         if detail["code"]=="director_duration_split":duration_splits[shot.shot_id]=detail["evidence"]["duration"]
                         else:
                             errors.append(detail);failed_ids.add(shot.shot_id);self.store.put_problem(detail)
@@ -1242,7 +1416,8 @@ class Director:
                         worker.close()
             while True:
                 duration_splits.clear()
-                await asyncio.gather(*(one(s) for s in self.plan.shots if s.shot_id not in results and s.shot_id not in failed_ids))
+                # Stop new dispatches, but let in-flight handlers record their receipts before closing workers.
+                await self.p.batch(one(s) for s in self.plan.shots if s.shot_id not in results and s.shot_id not in failed_ids)
                 self.stop_check()
                 if self.duration_problem:
                     raise self.duration_problem
@@ -1271,6 +1446,18 @@ class Director:
             check_duration(self.production_settings.limits.max_project_seconds,clips)
             tracks=resolve(self.root,self.store,self.plan.audio_tracks,media_type="audio")
             payload={"snapshot_hash":self.report["snapshot_hash"],"clips":[{"sha256":file_hash(Path(c["path"])),"duration":c["duration"]} for c in clips],"dialogue":dialogue,"media":self.p.settings.media.model_dump(),"tracks":fingerprint(tracks),"policy":POLICY}
+            # Two different repairs may encode byte-identical clips. Keep the
+            # new upstream checks and the final edition independently bound.
+            repaired = {}
+            for shot in self.plan.shots:
+                sid = shot.shot_id
+                stages = self.report["stage_results"][sid]
+                if any(self.store.get(stages[key]["job_id"])["payload"].get("repair_intent")
+                       for key in ("image","video","upscale","clip") if key in stages):
+                    repaired[sid] = {"job":self.report["shot_results"][sid]["clip_job"],
+                                     "assessment":stages["clip"]["assessment"]}
+            if repaired:
+                payload["repaired_clips"] = repaired
             jid=self.p.ensure(plan.project_id,self.report["snapshot_hash"][:20],"export","film",payload,deps)
             for dep in deps:attach(self.store,jid,dep,dep_acceptance.get(dep))
             result=await self.p.execute(jid,lambda directory:self.p.media.export(clips,dialogue,directory,self.plan.title,preview=no_voice,simulated=self.p.simulated,quality={"policy":POLICY,"audio_content":"not_checked","lip_sync":"not_checked"},tracks=tracks,max_seconds=self.production_settings.limits.max_project_seconds),self.p.edit_slot)
@@ -1287,8 +1474,11 @@ class Director:
                 speech=await speech_audit(self,jid,result,dialogue)
             except UnknownSubmission:
                 from .speech_audit import pending_report
-                self.persist(speech_audit=pending_report("submission_unknown",jid,output_sha(self.store,jid),dialogue))
+                speech=pending_report("submission_unknown",jid,output_sha(self.store,jid),dialogue)
+                self.persist(speech_audit={**speech,"model":self.production_settings.quality.asr_model})
                 raise
+            if speech.get("reason") and speech["status"]=="needs_review":
+                speech["model"]=self.production_settings.quality.asr_model
             self.persist(speech_audit=speech)
             if not verified_delivery(self.store,self.store.get(jid),speech,
                                      configured=bool(self.production_settings.quality.asr_model)):
@@ -1300,7 +1490,7 @@ class Director:
                 fail("speech_content_uncertain", message+"，未正式交付", category="review_inconclusive",
                      actions=["inspect_audio"],evidence=speech)
             # Recheck each final segment with its own identity/state requirements.
-            # Basic episode sampling is explicit; phase three expands temporal QA.
+            frozen_errors = []
             for index,shot in enumerate(self.plan.shots):
                 previous=clips[index-1] if index else None
                 segment=next(c for c in clips if c["shot_id"]==shot.shot_id)
@@ -1308,24 +1498,21 @@ class Director:
                 try:
                     await self.check_stage(self.p,self.plan,shot,jid,"export",context_extra={"episode_shots":[s.shot_id for s in self.plan.shots],"segment":segment,"previous_segment":previous,"previous_requirements":requirements(self.plan,self.plan.shots[index-1],"export") if index else None,"sampling_issues":black_issues,"audio_content":speech["status"],"lip_sync":"not_checked"})
                 except AgentError as exc:
-                    detail=exc.problem
+                    if exc.problem["code"] == "director_stopped":
+                        raise
                     self.stop_check()
-                    clip_job=self.report["shot_results"][shot.shot_id]["clip_job"]
-                    if detail["code"]=="director_visual_blocked" and detail["evidence"].get("verdict",{}).get("decision")=="rework":
-                        try:
-                            await self.repair_rendered_shot(shot,jid,detail,"export",video=self.store.get(clip_job)["payload"]["is_video"])
-                        except AgentError as repair_error:
-                            if repair_error.problem["code"]=="director_stopped":raise
-                            self.stop_check();detail=repair_error.problem
-                        else:
-                            return await self._run(plan,no_voice=no_voice,static_only=static_only,keyframes_only=keyframes_only,retry_failed=retry_failed)
-                    if detail["code"]=="director_stopped":raise
-                    detail=dict(detail)
-                    detail["objects"]=list(dict.fromkeys([*detail.get("objects",[]),shot.shot_id]))
-                    errors.append(detail)
-                    self.persist(remaining_problems=list(errors))
-            if errors:
-                return await self.review_result(results,{},errors,no_voice=no_voice)
+                    detail = dict(exc.problem)
+                    detail["objects"] = list(dict.fromkeys([*detail.get("objects", []), shot.shot_id]))
+                    frozen_errors.append((shot, detail))
+                    self.persist(remaining_problems=[e for _, e in frozen_errors])
+            if frozen_errors:
+                completed, ready = await director_repair.repair_export(self, jid, frozen_errors)
+                unresolved = [e for s,e in frozen_errors if s.shot_id not in completed]
+                if ready:
+                    return await self._run(plan,no_voice=no_voice,static_only=static_only,keyframes_only=keyframes_only,retry_failed=retry_failed)
+                # An admitted replacement is not evidence for a new clip yet.
+                outdated = {sid:results.pop(sid) for sid in completed}
+                return await self.review_result(results, outdated, unresolved, no_voice=no_voice)
             if no_voice and self.plan.dialogue:
                 self.persist(stage="voice_preview",result_state="preview",remaining_problems=[])
                 return {**result,"result_state":"preview","review_only":True,"adopted":False,

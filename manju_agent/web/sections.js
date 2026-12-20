@@ -155,7 +155,7 @@ function renderSection(){
   }
   // Preserve an unfinished settings form when switching tools; its values live in this draft.
   if($("section-body").dataset.view==="settings")rememberSettingsDraft();
-  const currentKey=()=>JSON.stringify([view,libraryMode,librarySelected,state.library,state.audio_tracks,state.project_id,sectionProject,sectionCharacter,sectionLine,state.busy,state.projects,state.characters,state.shots,state.settings.voices,state.settings.tts_model]);
+  const currentKey=()=>JSON.stringify([view,libraryMode,librarySelected,state.library,state.audio_tracks,state.project_id,sectionProject,sectionCharacter,sectionLine,state.busy,state.projects,state.characters,state.casting_tasks,state.casting_blocker,state.shots,state.settings.voices,state.settings.tts_model]);
   const key=currentKey();
   if(key===sectionKey&&$("section-body").dataset.view===view)return;sectionKey=key;$("section-body").replaceChildren();$("section-actions").replaceChildren();$("section-body").dataset.view=view;
   ({projects:buildProjects,characters:buildCharacters,voice:buildVoice}[view])();

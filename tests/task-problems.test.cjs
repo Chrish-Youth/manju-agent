@@ -118,3 +118,18 @@ test('missing preview keeps queue usable and explains encoder failure',()=>{
   assert.ok(!body.text().includes('查看整集审片预览'));
   assert.equal(vm.runInContext('filmSource()',app.ctx),'');
 });
+
+test('live batch totals replace an obsolete initial job estimate and do not trigger a run',async()=>{
+  const app=desk(),body=new Element('div'),calls=[];
+  app.ctx.fixture={body,d:{job_estimate:{estimated_jobs:12,max_jobs:25}},batch:{estimated_jobs:26,max_jobs:26,shortfall:0}};
+  app.ctx.openResumePreview=()=>calls.push('preview');
+  app.ctx.openProjectBudget=()=>calls.push('budget');
+  app.ctx.showPanel=()=>calls.push('panel');
+  vm.runInContext('state={repair_batch:fixture.batch}; renderRepairSummary(fixture.body,fixture.d,state.repair_batch)',app.ctx);
+  assert.match(body.text(),/预计共 26 项，当前上限 26 项/);
+  assert.doesNotMatch(body.text(),/12 \/ 25/);
+  await vm.runInContext('openRepairBatch()',app.ctx);
+  app.ctx.fixture.batch.shortfall=1;
+  await vm.runInContext('openRepairBatch()',app.ctx);
+  assert.deepEqual(calls,['preview','panel','budget']);
+});

@@ -20,7 +20,7 @@ def report_identity(root,store,settings,plan,shot,source_job):
     return review_id,context
 
 
-def report_for(root, store, settings, plan, shot, source_job, selected_job=None, quality=None):
+def report_for(root, store, settings, plan, shot, source_job, selected_job=None, quality=None, *, persist=True):
     source=store.get(source_job)
     review_id,context=report_identity(root,store,settings,plan,shot,source_job)
     existing = store.keyframe_edit(review_id)
@@ -46,7 +46,8 @@ def report_for(root, store, settings, plan, shot, source_job, selected_job=None,
     from .acceptance import output_sha
     for c in report["candidates"]:
         c["sha256"] = output_sha(store, c["job_id"])
-    store.put_keyframe_edit(plan.project_id, shot.shot_id, report)
+    if persist:
+        store.put_keyframe_edit(plan.project_id, shot.shot_id, report)
     return report
 
 

@@ -323,23 +323,64 @@ class Budget:
     def semantic_key(shot, input_hash):
         return "repair-semantic:"+digest([shot,input_hash])
 
-    def _forecast_repair(self, shot, stage, decision, bundle, new_semantic):
+    def repair_scope(self):
+        _, plan, options = self.episode
+        return digest([digest(plan.model_dump())[:20], {k:v for k,v in options.items() if k!="max_jobs"}])
+
+    def export_batch(self, source, forecasts):
+        """Combine rolled-back claims with the admitted work for this exact cut."""
+        _, plan, _ = self.episode
+        scope = self.repair_scope()
+        prior = [f for row in self.rows() if (f:=json.loads(row["evidence"]).get("forecast"))
+                 and f["scope"]==scope and f.get("export_source")==source]
+        base = max([f["estimated_jobs"]-f["individual_jobs"] for f in forecasts]
+                   + [f["estimated_jobs"] for f in prior])
+        # The shared final checks occur once. A completed image's clip still
+        # needs review, while its candidate and semantic calls are already held.
+        jobs = Counter()
+        for f in forecasts:
+            jobs.update(f["repair_jobs"])
+        for f in prior:
+            jobs.update({k:v for k,v in f["repair_jobs"].items() if k in {"clip_review","upscale","upscale_review","speech_audit"}})
+        return {"source":source, "scope":scope, "pending":[f["shot_id"] for f in forecasts],
+                "estimated_jobs":base + sum(f["individual_jobs"] for f in forecasts),
+                "visual":jobs["candidate_review"]+jobs["clip_review"]+jobs["upscale_review"]+len(plan.shots),
+                "writing":jobs["prompt_semantic_review"], "asr":int(bool(jobs["speech_audit"])),
+                "gpu":jobs["candidate"]+jobs["upscale"]}
+
+    def _forecast_repair(self, shot, stage, decision, bundle, new_semantic, clip_origin=None):
         """Inside the strategy transaction, account for both the repair and its rechecks."""
         settings,plan,options = self.episode
         estimate = check_episode_jobs(self.store,settings,plan,**options)
         row = self.store.db.execute(
-            "SELECT json_extract(observation,'$.origin_stage') FROM director_decisions WHERE project=? AND decision_id=?",
+            "SELECT json_extract(observation,'$.origin_stage'), json_extract(observation,'$.evidence_ids[0]') "
+            "FROM director_decisions WHERE project=? AND decision_id=?",
             (self.project,decision)).fetchone()
-        origin = row[0] if row else None
+        origin = clip_origin["stage"] if clip_origin else row[0] if row else None
         # New output, independent visual review and (for prompt changes) semantic check.
-        extra = {"candidate":1, "candidate_review":1}
+        extra = {} if clip_origin else {"candidate":1, "candidate_review":1}
         if new_semantic:
             extra["prompt_semantic_review"]=1
         if origin in {"clip","export"}:
             extra.update(clip=1,clip_review=1)
             if stage=="video" and settings.upscale.enabled:
                 extra.update(upscale=1,upscale_review=1)
-        if origin == "export":
+        scope = self.repair_scope()
+        individual = sum(extra.values())
+        export_source = None
+        if clip_origin and origin == "export":
+            export_source = clip_origin["job"]
+        elif origin == "export" and row[1]:
+            checked = self.store.assessment(row[1])
+            if checked and checked["binding"]["scope"] == "export_visual":
+                export_source = checked["binding"]["job_id"]
+        # All independent replacements on one immutable export share just
+        # the next assembly, technical audit, audio and full segment checks.
+        shared = export_source and self.store.db.execute(
+            "SELECT 1 FROM director_reservations WHERE project=? AND json_extract(evidence,'$.forecast.scope')=? "
+            "AND json_extract(evidence,'$.forecast.export_source')=? AND json_extract(evidence,'$.forecast.repair_jobs.export')=1",
+            (self.project, scope, export_source)).fetchone()
+        if origin == "export" and not shared:
             extra.update(export=1,delivery_audit=1,segment_reviews=len(plan.shots))
             if (not options.get("simulated") and not options.get("no_voice") and plan.dialogue
                     and settings.quality.asr_model):
@@ -347,13 +388,12 @@ class Budget:
         # Parallel shots can reserve before either worker registers the jobs.
         # Use the high-water mark, never add registered slots a second time.
         # An allowance change cannot reset the revision's high-water mark.
-        scope = digest([estimate["revision"], {k:v for k,v in options.items() if k!="max_jobs"}])
         prior = self.store.db.execute(
             "SELECT max(json_extract(evidence,'$.forecast.estimated_jobs')) FROM director_reservations "
             "WHERE project=? AND json_extract(evidence,'$.forecast.scope')=?",(self.project,scope)).fetchone()[0]
         projected = max(estimate["estimated_jobs"],prior or 0) + sum(extra.values())
         limit = estimate["max_jobs"]
-        forecast = {"scope":scope,"shot_id":shot,"revision":estimate["revision"],"repair_jobs":extra,
+        forecast = {"scope":scope,"export_source":export_source,"shot_id":shot,"revision":estimate["revision"],"repair_jobs":extra,"individual_jobs":individual,
                     "estimated_jobs":projected,"max_jobs":limit,"shortfall":max(0,projected-limit)}
         if projected > limit:
             fail("director_job_budget",f"本次返工和复审后预计需要 {projected} 个任务，上限 {limit}，缺少 {projected-limit} 个名额。已保留原审核依据。",
@@ -374,7 +414,8 @@ class Budget:
                 previous = self.store.db.execute("SELECT 1 FROM director_reservations WHERE project=? AND key=?",
                                                  (self.project,bundle)).fetchone()
                 try:
-                    self._reserve_locked(bundle,self.bundle_costs(repair),elapsed,
+                    costs = {"model":2, "repair":1} if stage == "clip" else self.bundle_costs(repair)
+                    self._reserve_locked(bundle,costs,elapsed,
                                          shot=casting_shot or shot,problem=problem)
                 except AgentError as exc:
                     if repair:exc.problem["evidence"]["reservation_phase"]="repair_bundle"
@@ -389,7 +430,7 @@ class Budget:
                     if new_semantic:
                         self._reserve_locked(self.semantic_key(shot,semantic_hash),{"model":1},elapsed,shot=shot)
                     if self.episode and problem_stage != "outfit":
-                        self._forecast_repair(shot,stage,decision,bundle,new_semantic)
+                        self._forecast_repair(shot,stage,decision,bundle,new_semantic,payload.get("clip_origin") if stage=="clip" else None)
 
             return claim(self.store,self.project,shot,stage,problems,payload,decision,rationale,
                          random_retry=random_retry,reserve=reserve_candidate)

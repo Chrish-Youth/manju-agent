@@ -8,7 +8,7 @@ from pathlib import Path
 from PIL import Image
 
 from .media import artifact
-from .util import AgentError, canonical, file_hash
+from .util import AgentError, canonical
 
 
 def import_asset(root, store, *, asset_id, name, kind, description, content, suffix, source_job=None, identity_origin=None):
@@ -60,7 +60,7 @@ def resolve(root, store, refs, *, media_type=None):
     for ref in refs:
         item = store.library_asset(ref.asset_id, ref.version)
         path = Path(item["path"]).resolve()
-        if not path.is_relative_to((root / "library").resolve()) or not path.is_file() or file_hash(path) != item["sha256"]:
+        if not path.is_relative_to((root / "library").resolve()) or not path.is_file() or store.asset_hash(path) != item["sha256"]:
             raise AgentError(f"参考 {ref.asset_id} v{ref.version} 缺失或被修改，请导入新版本后重新绑定", code="reference_changed", category="input_constraint", objects=[ref.asset_id])
         if media_type and item["media_type"] != media_type:
             raise AgentError(f"参考 {ref.asset_id} 必须是{media_type}素材")

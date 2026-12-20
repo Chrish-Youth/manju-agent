@@ -1,9 +1,10 @@
 """Per-character evidence and coverage validation shared by visual reviewers."""
 from typing import Literal
-from pydantic import BaseModel,ConfigDict,Field,model_validator
+from pydantic import BaseModel,ConfigDict,Field,model_validator,model_serializer
 from .diagnostics import fail
 
 VERSION="visual-evidence-v3"
+MAX_SUBJECT_FRAMES = 64
 
 
 class FaceFeature(BaseModel):
@@ -36,14 +37,28 @@ class SubjectEvidence(BaseModel):
     visibility: Literal["face_visible","partial","occluded","back_view","missing"]
     position: str = Field(min_length=1,max_length=200)
     evidence: str = Field(min_length=1,max_length=1000)
-    frame_indices: list[int] = Field(min_length=1,max_length=64)
+    frame_indices: list[int] = Field(min_length=1,max_length=MAX_SUBJECT_FRAMES)
     bbox: list[float] | None = Field(default=None,min_length=4,max_length=4)
     identity_evidence: str | None = Field(default=None,max_length=1000)
     state_evidence: str | None = Field(default=None,max_length=1000)
     face_comparison: FaceComparison | None = None
+    additional_face_comparisons: list[FaceComparison] = Field(default_factory=list, max_length=MAX_SUBJECT_FRAMES-1)
+
+    @model_serializer(mode="wrap")
+    def compatible_dump(self, handler):
+        value = handler(self)
+        if not self.additional_face_comparisons:
+            value.pop("additional_face_comparisons", None)
+        return value
 
     @model_validator(mode="after")
     def coherent(self):
+        if self.additional_face_comparisons:
+            if self.identity != "match" or not self.face_comparison:
+                raise ValueError("补充同脸证据需要本人的主比较帧和明确同脸结论")
+            indices = [c.frame_index for c in [self.face_comparison, *self.additional_face_comparisons]]
+            if len(set(indices)) != len(indices):
+                raise ValueError("同一人物的同一帧不能重复提交面部比较")
         if self.identity in {"match","mismatch"} and self.state_evidence and not self.identity_evidence:
             raise ValueError("服装证据不能单独证明身份")
         if self.identity in {"match","mismatch"} and self.visibility in {"occluded","back_view","missing"}:

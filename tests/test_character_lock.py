@@ -395,6 +395,30 @@ class EditorialFlowTests(unittest.TestCase):
                 self.assertEqual(app.snapshot()["shots"][0]["editorial"]["automatic_check"],"not_checked")
             finally:h.close()
 
+    def test_displaying_candidates_never_persists_or_overwrites_an_adoption(self):
+        with temporary_workspace() as f:
+            h=self.harness(Path(f))
+            try:
+                self.assertTrue(h.run()["awaiting_keyframe_confirmation"])
+                app=Workbench(Path(f))
+                db=h.p.store.db
+                def records():
+                    return list(map(tuple,db.execute("SELECT * FROM keyframe_edits ORDER BY review_id")))
+                initial=records()
+                self.assertTrue(initial)
+                with patch.object(type(h.p.store),"put_keyframe_edit",side_effect=AssertionError("view wrote a decision")):
+                    shot=app.snapshot()["shots"][0]
+                self.assertEqual(records(),initial)
+                row=shot["editorial"]
+                app.command("approve-keyframe",{"shot_id":shot["shot_id"],"review_id":row["review_id"],
+                                               "job_id":row["selected_job"]})
+                approved=records()
+                self.assertNotEqual(approved,initial)
+                self.assertEqual(app.snapshot()["shots"][0]["editorial"]["status"],"accepted_manual")
+                self.assertEqual(records(),approved)
+            finally:
+                h.close()
+
     def test_episode_gate_manual_adoption_and_resume(self):
         with temporary_workspace() as f:
             h=self.harness(Path(f))

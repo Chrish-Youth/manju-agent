@@ -167,3 +167,123 @@ def statistics(report):
     return {"attempts":len(entries),"passed_recheck":states["verified"],"outcomes":dict(states),
             "cause_counts":dict(reasons),
             "manual_adoptions":sum(len(resolutions) for resolutions in report.get("human_resolutions",{}).values())}
+
+def local_export_defect(shot, detail):
+    """Only local, positively identified defects may share one frozen cut."""
+    from .sampling import RISK_WORDS
+    verdict = detail["evidence"]["verdict"]
+    issues = {i["code"] for i in verdict["issues"]}
+    return (bool(issues) and issues <= {"distortion", "identity_mismatch", "missing_subject"}
+            and not any(w in shot.action.lower() for w in RISK_WORDS)
+            and not any(s["visibility"] == "occluded" for s in verdict["subjects"])
+            and any(c["category"] == "continuity" and c["status"] == "pass" for c in verdict["checks"]))
+
+
+async def repair_export(d, jid, errors):
+    """Never change a producer while the old edition is still being inspected."""
+    if not errors or any(e["code"] != "director_visual_blocked"
+                         or e["evidence"].get("verdict", {}).get("decision") != "rework" for _, e in errors):
+        return set(), False
+    from .util import AgentError
+    completed = set()
+    local = [i for i,(s,e) in enumerate(errors) if local_export_defect(s,e)]
+    # Continuity, ambiguous visibility and state changes depend on old neighbors.
+    # Finish the independent group first, or one dependent repair at a time.
+    group = local or [0]
+    for index in group:
+        shot, detail = errors[index]
+        d.stop_check()
+        clip = d.store.get(d.report["shot_results"][shot.shot_id]["clip_job"])
+        try:
+            await d.repair_rendered_shot(shot, jid, detail, "export", video=clip["payload"]["is_video"])
+        except AgentError as exc:
+            if exc.problem["code"] == "director_stopped":
+                raise
+            d.stop_check()
+            issue = dict(exc.problem)
+            issue["objects"] = list(dict.fromkeys([*issue["objects"], shot.shot_id]))
+            errors[index] = shot, issue
+            if issue["category"] == "submission_unknown":
+                break
+        else:
+            completed.add(shot.shot_id)
+    remaining = [e for s,e in errors if s.shot_id not in completed]
+    if remaining and len(local)==len(errors) and all(e["code"]=="director_job_budget"
+            and e["evidence"].get("export_source")==jid for e in remaining):
+        d.report["repair_batch"] = d.budget.export_batch(jid,[e["evidence"] for e in remaining])
+    return completed, len(completed) == len(group)
+
+
+def pending_export(report, items):
+    """Only a complete, unchanged batch of budget-held rejections can resume."""
+    batch = report.get("repair_batch")
+    problems = report.get("remaining_problems",[])
+    if (batch and items and len(items)==len(problems)
+            and batch["pending"]==[i["shot_id"] for i in items]
+            and all(i.get("can_decide") and i["status"]=="pending" and i["stage"]=="export"
+                    and i["job_id"]==batch["source"] and p["code"]=="director_job_budget"
+                    and (i["shot_id"],batch["source"],batch["scope"])==tuple(
+                        p["evidence"].get(k) for k in ("shot_id","export_source","scope"))
+                    and i["source_assessment"]==p["evidence"].get("assessment")
+                    for i,p in zip(items,problems))):
+        return batch
+
+
+async def resume_export(d):
+    """Finish the independent repairs before making any new cut."""
+    from .human_review import review_queue
+    from .reconciliation import outstanding
+    items = review_queue(d.root,d.store,d.production_settings,d.plan,d.report)
+    batch = pending_export(d.report,items)
+    if items and all(i["status"] in {"passed","rejected"} for i in items):
+        d.report.pop("repair_batch")
+        return
+    if not batch or batch["scope"]!=d.budget.repair_scope():
+        fail("director_final_repair_stale","待返工镜头、原片或审核依据已改变，请核对当前版本",category="review_inconclusive")
+    if any(not r.get("recovered") for r in outstanding(d.root,d.store,d.plan.project_id)):
+        fail("director_repair_unknown","仍有未核对的提交，不能继续返工",category="submission_unknown")
+    if batch["estimated_jobs"] > d.budget.job_limit(d.production_settings):
+        return d.report["remaining_problems"]
+    shots = {s.shot_id:s for s in d.plan.shots}
+    errors = []
+    for item,problem in zip(items,d.report["remaining_problems"]):
+        checked = d.store.assessment(item["source_assessment"])
+        detail = {**problem, "code":"director_visual_blocked","category":"generation_content",
+                  "message":"原成片片段未通过，待完成返工", "actions":[],
+                  "evidence":{"assessment":checked,"verdict":checked["evidence"]["verdict"]}}
+        shot = shots[item["shot_id"]]
+        if not local_export_defect(shot,detail):
+            fail("director_final_repair_stale","该问题需要重新核对相邻镜头",category="review_inconclusive")
+        errors.append((shot,detail))
+    d.report.pop("repair_batch")
+    completed, ready = await repair_export(d,batch["source"],errors)
+    if not ready:
+        return [e for s,e in errors if s.shot_id not in completed]
+
+
+def restore_repairs(d, previous):
+    """A desktop restart may open the cast-bound snapshot in a new directory."""
+    from pathlib import Path
+    from .review_scope import review_block
+    from .util import read_json
+    repairs = ("final_repairs", "video_repairs", "upscale_repairs", "clip_repairs", "repair_batch")
+    if (not previous or previous.get("motion_mode") != d.report["motion_mode"]
+            or not any(previous.get(key) for key in repairs)
+            or review_block(d.root,d.store,d.production_settings,d.plan,previous)):
+        return
+    fields = (*repairs, "repair_attempts", "stage_results", "shot_results")
+    try:
+        path = Path(previous["snapshot_path"]).resolve()
+        directory = (d.root/"projects"/d.plan.project_id/"director").resolve()
+        if (not path.is_relative_to(directory) or path.name != "plan.json"
+                or digest(read_json(path)) != previous["snapshot_hash"]):
+            raise ValueError
+        saved = read_json(path.with_name("state.json"))
+        if any(saved.get(key) != previous.get(key) for key in fields):
+            raise ValueError
+    except (KeyError, ValueError, TypeError, OSError):
+        fail("director_final_repair_stale", "冻结分镜与原返工记录不一致，不能恢复候选",
+             category="review_inconclusive")
+    # These pointers are still passed through verify_intent, current and
+    # check_stage. No budget, previous delivery or pass is imported.
+    d.report.update({key:previous[key] for key in fields if key in previous})

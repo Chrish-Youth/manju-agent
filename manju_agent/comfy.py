@@ -74,22 +74,77 @@ class ComfyClient:
         if missing:
             raise AgentError("ComfyUI："+"；".join(dict.fromkeys(missing)),code="workflow_unavailable",category="input_constraint",actions=["fix_workflow_or_install_required_model"],evidence={"missing":list(dict.fromkeys(missing))})
 
-    def reconcile(self, jid):
+    def reconcile(self, jid, *, audit=None, verify=False):
+        """Read only remote state. Never adopt an earlier attempt of this job."""
         job = self.store.get(jid)
-        if job["prompt_id"]:
-            return job["prompt_id"]
+        known = job["prompt_id"]
+        if job["state"]=="planned" or not job["attempts"]:
+            # Before begin(), reconcile once more while transport errors are
+            # still provably pre-dispatch. A prior attempt is never a new result.
+            queue=self.json("/queue")
+            running=queue.get("queue_running",[])+queue.get("queue_pending",[])
+            if any(record_job_id(row)==jid for row in running):
+                raise UnknownSubmission("服务端仍有同一任务在排队，请先核对。")
+            history=self.json("/history")
+            for record in history.values():
+                if record_job_id(record)!=jid:
+                    continue
+                attempt=record["prompt"][3].get("agent_attempt")
+                if not job["attempts"] or (type(attempt) is int and attempt>job["attempts"]):
+                    raise UnknownSubmission("服务端已有未记入本机的提交，未再派发。")
+            return None
+        if audit and (audit.get("job_id")!=jid or audit.get("input_hash")!=job["input_hash"]
+                      or audit.get("attempt",job["attempts"])!=job["attempts"]
+                      or ("submitted_graph" in audit and digest(audit["submitted_graph"])!=audit.get("graph_sha256"))
+                      or ("workflow_hash" in job["payload"] and audit.get("workflow_hash")!=job["payload"]["workflow_hash"])
+                      or audit.get("service",self.settings.base_url)!=self.settings.base_url
+                      or (audit.get("prompt_id") and known and audit["prompt_id"]!=known)):
+            raise UnknownSubmission("提交记录与当前任务、服务或尝试不一致，未重发。")
+
+        if known and not verify:
+            return known
+
+        def match(record, pid=None):
+            prompt = record.get("prompt") if isinstance(record,dict) else record
+            if record_job_id(record)!=jid:
+                return None
+            tag=prompt[3]
+            if not isinstance(prompt[1],str) or not prompt[1] or (pid and pid!=prompt[1]):
+                return None
+            if known and prompt[1]!=known:
+                return None
+            attempt=tag.get("agent_attempt",job["attempts"] if known else 1)
+            if type(attempt) is not int or attempt!=job["attempts"] or tag.get("agent_input_hash",job["input_hash"])!=job["input_hash"]:
+                return None
+            if audit:
+                if audit.get("graph_sha256") and digest(prompt[2])!=audit["graph_sha256"]:
+                    return None
+                if audit.get("attempt") and (not audit.get("client_id")
+                        or tag.get("agent_submission_id")!=audit["client_id"]
+                        or tag.get("agent_input_hash")!=job["input_hash"] or tag.get("agent_attempt")!=attempt):
+                    return None
+                if audit.get("prompt_id") and prompt[1]!=audit["prompt_id"]:
+                    return None
+            return prompt[1]
+
         queue = self.json("/queue")
-        for row in queue.get("queue_running", []) + queue.get("queue_pending", []):
-            if record_job_id(row) == jid:
-                self.store.update(jid, "queued", prompt_id=row[1])
-                return row[1]
-        history = self.json("/history")
-        for pid, record in history.items():
-            if record_job_id(record) == jid:
-                self.store.update(jid, "queued", prompt_id=pid)
-                if getattr(self,"on_submitted",None):self.on_submitted(jid,pid)
-                return pid
-        return None
+        matches={match(row) for row in queue.get("queue_running", []) + queue.get("queue_pending", [])}
+        matches.discard(None)
+        if not matches or verify or audit:
+            history = self.json("/history/"+known if known else "/history")
+            matches.update(match(record,pid) for pid,record in history.items())
+            matches.discard(None)
+        if len(matches)!=1:
+            return None
+        pid=matches.pop()
+        with self.store.lock:
+            latest=self.store.get(jid)
+            if any(latest[k]!=job[k] for k in ("attempts","state","prompt_id","input_hash")):
+                raise UnknownSubmission("对账期间任务已改变，请刷新。")
+            self.store.update(jid,"queued",prompt_id=pid)
+            if getattr(self,"on_submitted",None):
+                self.on_submitted(jid,pid)
+        return pid
 
     def upload(self, path: Path, jid: str):
         with path.open("rb") as f:
@@ -123,8 +178,8 @@ class ComfyClient:
         media = [(name, path) for name, path in (("first_frame",first_frame),("last_frame",last_frame),("source_video",source_video)) if path]
         media += [(f"reference_{i}", p) for i,p in enumerate(references,1)] + [(f"motion_{i}", p) for i,p in enumerate(videos,1)]
         job = self.store.get(jid)
-        pid = self.reconcile(jid)
         previous_audit = read_json(output_dir / "submission.json") if (output_dir / "submission.json").exists() else None
+        pid = self.reconcile(jid,audit=previous_audit)
         files = previous_audit.get("resolved_files",[]) if pid and previous_audit else actual_files(media) if not pid else []
         from .diagnostics import fail
         payload=job["payload"]
@@ -151,7 +206,7 @@ class ComfyClient:
         for item in files:
             if expected.get(item["semantic"]) and expected[item["semantic"]] != item["sha256"]:
                 fail("submitted_reference_mismatch", "实际输入文件或顺序与固定参考不符", category="execution_mapping", objects=[jid,item["semantic"]], evidence={"expected_sha256":expected[item["semantic"]],"actual_sha256":item["sha256"]})
-        if job["state"] in ("submitting", "unknown", "running", "queued") and not pid:
+        if job["state"] in ("submitting", "unknown", "running", "queued", "validating") and not pid:
             raise UnknownSubmission("提交结果无法判定；请检查 ComfyUI 后使用 --retry-unknown 显式重试")
         client_id = uuid.uuid4().hex
         ws = self.connect_ws(client_id)
@@ -172,11 +227,13 @@ class ComfyClient:
                 graph = workflow.build(values)
                 verify_uploaded_graph(workflow, graph, audit["uploads"])
                 write_json(output_dir / "workflow.json", graph)
-                audit.update(graph_sha256=digest(graph), values=values, submitted_graph=graph, client_id=client_id)
+                audit.update(graph_sha256=digest(graph), values=values, submitted_graph=graph, client_id=client_id,
+                             attempt=job["attempts"]+1,service=self.settings.base_url)
                 write_json(audit_path, audit)
                 self.store.begin(jid)
                 try:
-                    r = self.http.post("/prompt", json={"prompt": graph, "client_id": client_id, "extra_data": {"agent_job_id": jid}, "partial_execution_targets": [workflow.target]})
+                    r = self.http.post("/prompt", json={"prompt": graph, "client_id": client_id, "extra_data": {"agent_job_id": jid,
+                        "agent_attempt":audit["attempt"],"agent_input_hash":job["input_hash"],"agent_submission_id":client_id}, "partial_execution_targets": [workflow.target]})
                     if r.status_code >= 500:
                         raise UnknownSubmission("ComfyUI 服务错误，是否接受任务未知")
                     if r.status_code >= 400:
@@ -187,7 +244,7 @@ class ComfyClient:
                         raise UnknownSubmission("ComfyUI 响应没有 prompt_id")
                     pid = body["prompt_id"]
                 except httpx.TransportError as exc:
-                    pid = self.reconcile(jid)
+                    pid = self.reconcile(jid,audit=audit)
                     if not pid:
                         raise UnknownSubmission("ComfyUI 提交超时或断线；可能已入队") from exc
                 self.store.update(jid, "queued", prompt_id=pid)

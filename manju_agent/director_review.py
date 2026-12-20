@@ -1,7 +1,7 @@
 """Output-bound visual checks with original masters, keyframes and temporal coverage."""
 import json
 from pathlib import Path
-from PIL import Image
+from . import review_regions, repair_focus
 from .util import AgentError,UnknownSubmission,read_json,write_json,digest,file_hash
 from .diagnostics import fail
 from .references import review_references
@@ -22,7 +22,7 @@ PRIMARY_AUDITION={"version":"primary-audition-v1","purpose":"establish_first_vis
         "rule":"首张主身份候选按原始外观设定审查并建立基准，不与不存在的旧脸比较；看不清或外观不符仍不能通过。"}
 
 
-def response_schema(model,basis,frame_count,duration=None,*,primary_audition=False,text_requirements=()):
+def response_schema(model,basis,frame_count,duration=None,*,primary_audition=False,text_requirements=(),repair_windows=()):
     """Describe this shot's evidence, excluding offscreen continuity subjects."""
     from .planning import provider_schema
     schema=provider_schema(model)
@@ -30,6 +30,17 @@ def response_schema(model,basis,frame_count,duration=None,*,primary_audition=Fal
     subjects=schema["properties"]["subjects"]
     expected=[s["character_id"] for s in basis["subjects"]]
     subjects.update(minItems=len(expected),maxItems=len(expected))
+    item = subjects["items"]
+    extra = "additional_face_comparisons"
+    faces = [cid for w in repair_windows if w["target"]["code"]=="identity_mismatch"
+             for cid in w["target"].get("characters",())]
+    if len(faces) != len(set(faces)):
+        comparisons = item["properties"][extra]
+        comparisons["maxItems"] = min(comparisons["maxItems"], frame_count-1)
+        comparisons["items"]["properties"]["frame_index"]["enum"] = list(range(frame_count))
+    else:
+        item["properties"].pop(extra)
+        item["required"].remove(extra)
     if expected:
         subjects["items"]["properties"]["character_id"]["enum"]=expected
         comparison=subjects['items']['properties']['face_comparison']
@@ -60,11 +71,18 @@ def response_schema(model,basis,frame_count,duration=None,*,primary_audition=Fal
     return schema
 
 
+def evidence_limit(d, stage):
+    limit = d.budget.policy["max_evidence_reviews"]
+    if stage in {"video", "upscale", "clip", "export"}:
+        limit = min(limit, d.production_settings.quality.video_sampling.max_extra_reviews)
+    return limit
+
+
 def protocol_error(code):
     # Only malformed/contradictory review evidence. Never retry submissions,
     # changed files/references, genuine content failures or exhausted budgets.
     return code.startswith("visual_") or code in {
-        "director_review_invalid","director_review_insufficient","director_review_truncated",
+        "director_review_invalid","director_review_insufficient","director_review_truncated","repair_window_unchecked",
         "text_evidence_missing","text_frame_invalid","text_pass_without_evidence","text_required_undetermined"}
 
 
@@ -127,7 +145,7 @@ def review_inputs(d,p,plan,shot,jid,stage,*,supplement=0,refs_override=None,cont
             anchors["accepted_keyframe"]={"path":keyframe["path"],"sha256":output_sha(p.store,image_stage["job_id"]),"assessment":accepted["token"]}
         elif shot.characters:fail("review_keyframe_missing","人物视频或裁剪检查缺少当前已通过关键帧",category="review_inconclusive")
     for item in [*refs.values(),*anchors.values()]:
-        if not Path(item["path"]).is_file() or file_hash(Path(item["path"]))!=item["sha256"]:fail("reference_changed","视觉审查基准或关键帧已改变")
+        if not Path(item["path"]).is_file() or p.store.asset_hash(Path(item["path"]))!=item["sha256"]:fail("reference_changed","视觉审查基准或关键帧已改变")
     paths={k:Path(v["path"]) for k,v in {**refs,**anchors}.items()}
     context={"stage":stage,"requirements":requirements(plan,shot,stage),"style":plan.style,
              "references":{k:{x:v.get(x) for x in ("asset_id","version","sha256","purpose","description")} for k,v in refs.items()},
@@ -135,9 +153,16 @@ def review_inputs(d,p,plan,shot,jid,stage,*,supplement=0,refs_override=None,cont
              "visual_contract":basis,"identity_required":any(s["identity_required"] for s in basis["subjects"]),"state_required":any(s["state_required"] for s in basis["subjects"]),
              "supplement":supplement,"prior_issues":list(prior_issues),"original_basis_only":True,
              **(context_extra or {}),"motion_mode":motion_mode}
+    checks = repair_focus.review_targets(d, p.store, shot, job, stage)
+    if context.get("source_diagnosis"):
+        checks = checks + context["source_diagnosis"]["targets"]
+    if checks:
+        context["repair_checks"] = checks
     policy={"version":VERSION,"model":d.production_settings.quality.vision_model,"host":p.settings.aliyun.base_url,
             "supplement":supplement,"sampling":d.production_settings.quality.video_sampling.model_dump()}
     payload={"source_job":jid,"source_sha256":sha,"context":context,"policy":policy}
+    if supplement:
+        review_regions.bind(p.store, payload)
     return sha,job,paths,basis,anchors,context,policy,payload
 
 
@@ -148,8 +173,8 @@ def unresolved_review(p,plan,payload,rid):
     for row in rows:
         old=json.loads(row['payload'])
         if row['job_id']==rid or not row['attempts'] or old.get('source_job')!=payload['source_job'] or old.get('source_sha256')!=payload['source_sha256'] or old.get('context',{}).get('stage')!=payload['context']['stage']:continue
-        folder=p.root/'projects'/plan.project_id/'assets'/row['job_id']
-        if any(folder.glob('attempt-*/provider-result.json')) or any(folder.glob('attempt-*/raw-response.json')):continue
+        from .reconciliation import local_receipt
+        if local_receipt(p.root,p.store,p.store.get(row["job_id"])):continue
         raise UnknownSubmission('同素材尚有未知审片请求，先对账；修改检查契约不能重复派发')
 
 
@@ -161,16 +186,21 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
     rid=p.ensure(plan.project_id,d.report["snapshot_hash"][:20],"director_review",shot.shot_id+"_"+stage,payload,[jid])
     unresolved_review(p,plan,payload,rid)
     attach(p.store,rid,jid)
-    known=False
+    existing=p.store.get(rid)
+    latest=p.root/"projects"/plan.project_id/"assets"/rid/("attempt-"+str(existing["attempts"]))
+    known=(latest/"provider-result.json").is_file() or (latest/"raw-response.json").is_file()
+    from .reconciliation import UNCERTAIN, local_receipt
+    if existing["state"] in UNCERTAIN and not local_receipt(p.root,p.store,existing):
+        error=UnknownSubmission("本次视觉请求尚无可核实回执，不重复预留或提交。")
+        error.problem["evidence"]["job_id"]=rid
+        raise error
     if supplement:
         from .judgment import additional_review_count,export_window
         segment=context.get("segment")
         used=additional_review_count(p.store,plan.project_id,jid,sha,stage,segment=segment)
-        existing=p.store.get(rid)
-        folder=p.root/"projects"/plan.project_id/"assets"/rid
-        known=any(folder.glob("attempt-*/provider-result.json"))
-        if used>=d.budget.policy["max_evidence_reviews"] and not p.store.reusable(rid) and not known and existing["state"]!="unknown":
-            fail("evidence_review_limit","同素材的补证次数已用完；重启或改协议名不刷新次数",category="review_inconclusive",evidence={"used":used,"limit":d.budget.policy["max_evidence_reviews"]})
+        limit = evidence_limit(d, stage)
+        if used>=limit and not p.store.reusable(rid) and not known and existing["state"]!="unknown":
+            fail("evidence_review_limit","同素材的补证次数已用完；重启或改协议名不刷新次数",category="review_inconclusive",evidence={"used":used,"limit":limit})
         parent="evidence:"+stage+":"+jid+":"+str(supplement)
         if stage=="export":parent+=":"+digest(export_window(segment))
         if known or p.store.reusable(rid):
@@ -188,31 +218,26 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
             d.budget.reserve(parent,{"model":2},shot=shot.shot_id)
     def handler(directory):
         image=Path(job["result"]["path"])
+        origin = context.get("region_evidence")
         manifest=directory/"frames.json"
         if manifest.exists():
             data=read_json(manifest);frames=data["frames"];coverage=data["coverage"]
             if any(not Path(f["path"]).is_file() or file_hash(Path(f["path"]))!=f["sha256"] for f in frames):fail("review_frames_changed","保存的审片采样被修改",category="review_inconclusive")
         else:
             if image.suffix.lower() in {".mp4",".webm",".mov"}:
-                frames,coverage=extract(p.media,image,directory/"frames",d.production_settings.quality.video_sampling,
-                                        segment=(context_extra or {}).get("segment"),action=shot.action,issues=list(prior_issues)+list((context_extra or {}).get("sampling_issues",[])))
+                sampling = {}
+                if origin:
+                    sampling = {"retained": [f["relative_at"] for f in origin["frames"]],
+                                "reserve": len(origin["regions"])}
+                targets = [dict(t, repair=True) for t in context.get("repair_checks", [])]
+                frames,coverage=extract(p.media,image,directory/"frames",d.production_settings.quality.video_sampling,**sampling,
+                                        segment=(context_extra or {}).get("segment"),action=shot.action,issues=targets+list(prior_issues)+list((context_extra or {}).get("sampling_issues",[])))
             else:
                 if technical_review(image,plan.aspect_ratio):fail("invalid_visual_output","待检图片损坏或画幅错误",category="generation_content")
                 frames=[{"index":0,"at":None,"relative_at":None,"role":"result",**artifact(image)}]
                 coverage={"version":VERSION,"scope":"single_image","all_frames_checked":False,"duration":None}
-            if supplement:
-                capacity=d.production_settings.quality.video_sampling.max_frames
-                for item in list(frames):
-                    if len(frames)>=capacity:break
-                    with Image.open(item["path"]) as source:
-                        w,h=source.size
-                        subjects=(context_extra or {}).get("review_disagreement",{}).get("subjects",[])
-                        box=next((s['face_comparison']['face_bbox'] for s in subjects if s.get('face_comparison',{} ) and s['face_comparison'].get('face_bbox') and s['face_comparison']['frame_index']==item['index']),None)
-                        box=box or next((s["bbox"] for s in subjects if s.get("bbox") and item["index"] in s.get("frame_indices",[])),None)
-                        crop=source.crop((max(0,int((box[0]-.05)*w)),max(0,int((box[1]-.05)*h)),min(w,int((box[2]+.05)*w)),min(h,int((box[3]+.05)*h)))) if box else source.crop((int(w*.15),0,int(w*.85),int(h*.75)))
-                        crop_box=(max(0,int((box[0]-.05)*w)),max(0,int((box[1]-.05)*h)),min(w,int((box[2]+.05)*w)),min(h,int((box[3]+.05)*h))) if box else (int(w*.15),0,int(w*.85),int(h*.75))
-                        target=directory/f"crop-{item['index']}.jpg";crop.convert("RGB").save(target)
-                    frames.append({"index":len(frames),"at":item["at"],"relative_at":item["relative_at"],"role":"detail_crop","source_index":item["index"],"transform":{"kind":"crop","source_sha256":item["sha256"],"source_size":[w,h],"crop_pixels":list(crop_box),"output_encoding":"Pillow JPEG default"},**artifact(target)})
+            if supplement and not context.get("source_diagnosis"):
+                review_regions.add_crops(frames, directory, d.production_settings.quality.video_sampling.max_frames, origin)
             # Adjacent final shots are inspected against their actual end frame.
             previous=(context_extra or {}).get("previous_segment")
             if previous:
@@ -221,16 +246,32 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
                 p.media.run(["-v","error","-ss",str(instant),"-i",str(image),"-frames:v","1","-q:v","3",str(file)])
                 anchors["previous_shot_end"]={"path":str(file),"sha256":file_hash(file),"shot_id":previous["shot_id"]}
                 paths["previous_shot_end"]=file
+            if context.get("repair_checks"):
+                coverage["repair_windows"] = repair_focus.windows(coverage, context["repair_checks"])
             data={"frames":frames,"coverage":coverage,"anchors":anchors}
             write_json(manifest,data)
         if "previous_shot_end" in data.get("anchors",{}):
             previous=data["anchors"]["previous_shot_end"];file=Path(previous["path"])
             if not file.is_file() or file_hash(file)!=previous["sha256"]:fail("continuity_anchor_changed","前镜头采样已改变",category="review_inconclusive")
             paths["previous_shot_end"]=file
-        request_context={**context,"sample_coverage":coverage,"frame_catalog":[{k:f.get(k) for k in ("index","at","relative_at","role","source_index")} for f in frames]}
+        request_context={**context,"sample_coverage":coverage,"frame_catalog":review_regions.catalog(frames)}
         from .role_contracts import context as role_context
         role_context("director-review",request_context)
         saved=directory/"provider-result.json";marker=directory/"request.json"
+        raw=directory/"raw-response.json"
+        if saved.is_file() or raw.is_file():
+            request=read_json(marker) if marker.is_file() else {}
+            if request.get("context_hash")!=digest(request_context) or request.get("source_sha256")!=sha:
+                fail("review_receipt_changed","回执、采样或原始素材不符，不能继续。",category="review_inconclusive")
+            if not saved.exists():
+                response=read_json(raw)
+                if (response.get("finish_reason")!="stop" or response.get("request")!=request
+                        or response.get("job_id")!=rid or response.get("attempt")!=existing["attempts"]):
+                    fail("review_receipt_changed","缺少完整且可核实的视觉回执，保留原请求。",category="review_inconclusive")
+                try:value=json.loads(response["text"])
+                except (KeyError,ValueError,TypeError):
+                    fail("director_review_invalid","视觉审查原文无法解析，保留原回执。",category="review_inconclusive")
+                write_json(saved,{**response,"value":value})
         if not saved.exists():
             # A failed local contract check already has a known paid receipt.
             # Reparse it after recovery instead of paying to repeat that call.
@@ -256,7 +297,8 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
                 value=d.review_provider(request_context,[Path(f["path"]) for f in frames],paths)
                 d.budget.submitted(key,{"simulated":True});receipt={"value":value,"provider":"injected"}
             else:
-                schema=response_schema(VisualVerdict,basis,len(frames),coverage.get("duration"),primary_audition=primary,text_requirements=shot.text_requirements)
+                schema=response_schema(VisualVerdict,basis,len(frames),coverage.get("duration"),primary_audition=primary,text_requirements=shot.text_requirements,
+                                       repair_windows=coverage.get("repair_windows", ()))
                 content=[{"text":json.dumps(request_context,ensure_ascii=False)}]
                 for frame in frames:content.extend([{"text":f"结果帧 {frame['index']}，镜头内时间 {frame['relative_at']}，角色 {frame['role']}："},{"image":image_data(Path(frame["path"]))}])
                 for k,path in paths.items():content.extend([{"text":"原锁定基准/已通过关键帧/相邻镜头证据 "+k},{"image":image_data(path)}])
@@ -273,6 +315,15 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
                 system+="问题区间at_seconds/end_seconds使用本镜relative_at，不使用成片绝对at；仅用schema注册的issue.code，连续性问题按实际原因写wrong_state/wrong_scene_prop/other。motion_mode=static_comic_camera时，start/end场内人物或UI的动作变化属于未生成、未检查的盲区，核对代表性画面状态与实际首尾裁剪/切镜；不得把未生成动画记为动作通过，也不得因此判静态素材错误。不能自行要求剧本没有规定的纯色卡片、无缩略图等设计。"
                 system+="visual_contract.check_scopes明确每类检查的evaluation_scope：action=representative_pose时只判断代表性姿态与可见状态，continuity=camera_and_edit时核对实际首尾裁剪、可见性及切镜，不能用‘未完成连续操作’判失败或不确定。未生成的动画已作为motion_scope盲区记录。expected_visibility=partial与visibility_policy=face_optional_not_forbidden不禁止完整脸，实际脸清晰时identity必须对照原基准；手部/背面看不到脸时写not_applicable，不制造错人结论。真实服装、人数、姿态、道具及原剧情明确构图错误仍须报告。"
                 system+="风格检查独立于人数、身份和服装：无人或纯屏幕镜头也必须检查style_passed，不能填null；不能确认时style_passed=false且decision=uncertain并说明实际证据。身份match/mismatch必须提供face_comparison：observability=clear、实际输入frame_index、该帧归一化face_bbox，以及至少两种eyes/brows/nose/mouth/jaw特征的reference与result描述。低头、手/头发遮挡或角度不足以比较时写limited/unobservable和identity=uncertain，不能虚构可见的眼距/鼻梁。原图通过不是正确性的绝对基准，仍对照原锁定脸，并考虑角度、光照与裁剪差异。文件SHA256只证明文件绑定，不是同脸分数；不得据哈希不同判断换脸，也不得虚构未经测量的角度/比值/百分比。"
+                system+="若可确定道具，prop_id仅限requirements.props内的原始标识，不确定请留空。"
+                if context.get("repair_checks"):
+                    system+="按sample_coverage.repair_windows.required_indices逐项覆盖原问题和紧邻前后帧。continuity、相关道具/场景检查及对应人物在frame_indices中列出这些帧。独立复核全部原要求和新增问题。"
+                if any("region" in t for t in context.get("repair_checks", ())):
+                    system+="region是退回画面的归一化定位提示，请核对指定对象和对应区域，独立复核全画面，不能把定位当作通过或失败的证据。"
+                if "additional_face_comparisons" in schema["properties"]["subjects"]["items"]["properties"]:
+                    system+="每个人物仍只填一条。身份争议的每个时间窗都要有该人物清晰的面部比较，frame_index须在相应required_indices内。除主帧外，用additional_face_comparisons逐帧补足，不重复帧号。重叠窗口可共用证据。无额外比较填[]，证据不足不得判同脸。"
+                if origin:
+                    system+="旧帧号只用于追溯。按本次frame_catalog的character_id和source_index核对各角色，争议同脸结论须引用该人物局部或其对应原帧的新编号。看不清或角度不足须保留uncertain。"
                 from .role_contracts import request_evidence
                 request_evidence(directory,"director-review",request_context,system,schema,policy["model"],content=content,source_paths=[*[f["path"] for f in frames],*paths.values()])
                 token=CALL.set({**(CALL.get() or {}),"parent":parent})
@@ -280,7 +331,9 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
                 finally:CALL.reset(token)
                 choice=(response.get("output",{}).get("choices") or [{}])[0];body=choice.get("message",{}).get("content",[])
                 text=body if isinstance(body,str) else "".join(v.get("text","") for v in body)
-                receipt={"text":text,"request_id":response.get("request_id"),"usage":response.get("usage",{})}
+                receipt={"text":text,"request_id":response.get("request_id"),"usage":response.get("usage",{}),
+                         "finish_reason":choice.get("finish_reason"),"request":read_json(marker),"job_id":rid,
+                         "attempt":p.store.get(rid)["attempts"]}
                 write_json(directory/"raw-response.json",receipt)
                 if choice.get("finish_reason")=="length":fail("director_review_truncated","视觉审查输出被截断",category="review_inconclusive")
                 try:value=json.loads(text)
@@ -296,10 +349,17 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
         results=[f for f in frames if f["role"]=="result"]
         endpoints=[results[0]["index"],results[-1]["index"]]
         evidence=validate(verdict,basis,len(frames),duration=coverage.get("duration"),endpoints=endpoints)
+        for issue in verdict.issues:
+            if issue.prop_id is not None and (issue.prop_id not in shot.prop_ids or issue.code != "wrong_scene_prop"):
+                fail("visual_unknown_prop", "问题道具未绑定到本镜或与问题类别不符",category="review_inconclusive")
+            if issue.end_seconds is not None and issue.at_seconds is None:
+                fail("visual_issue_interval", "问题区间缺少起始时刻",category="review_inconclusive")
+        repair_focus.validate_coverage(verdict, coverage, context.get("repair_checks"))
         from .text_contracts import validate_evidence
         evidence["text"]=validate_evidence(verdict,shot.text_requirements,len(frames))
         from .review_contracts import dimensions
         dimensions(verdict,context)
+        review_regions.validate_regions(verdict, frames, origin)
         path=directory/"review.json"
         write_json(path,{"verdict":verdict.model_dump(),"context":request_context,"frames":frames,"coverage":coverage,"object_evidence":evidence,"source_sha256":sha})
         previous_files=[artifact(Path(data["anchors"]["previous_shot_end"]["path"]))] if "previous_shot_end" in data.get("anchors",{}) else []

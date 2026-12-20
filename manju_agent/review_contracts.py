@@ -10,7 +10,7 @@ SEMANTICS="independent-dimensions-face-evidence-v1"
 
 def scope_hash(payload):
     context=dict(payload.get('context',{}));policy=dict(payload.get('policy',{}))
-    for key in ('supplement','prior_issues','protocol_feedback','review_disagreement'):
+    for key in ('supplement','prior_issues','protocol_feedback','review_disagreement','supplement_source','region_evidence'):
         context.pop(key,None)
     policy.pop('supplement',None)
     return digest({**payload,'context':context,'policy':policy})
@@ -38,13 +38,14 @@ def identity_problems(verdict,basis,frame_count):
         comparison=subject.face_comparison
         invalid=[]
         if not expected[subject.character_id].get('identity_sha256'):invalid.append('missing_original_identity')
-        if not comparison or comparison.observability!='clear' or comparison.face_bbox is None:
-            invalid.append('face_not_observable')
-        if comparison:
-            if not 0<=comparison.frame_index<frame_count or comparison.frame_index not in subject.frame_indices:invalid.append('unprovided_face_frame')
-            if len({f.feature for f in comparison.features})<2:invalid.append('missing_comparable_features')
         texts=[subject.identity_evidence or '',subject.evidence]
-        if comparison:texts += [x for feature in comparison.features for x in (feature.reference,feature.result)]
+        for face in [comparison, *subject.additional_face_comparisons]:
+            if not face or face.observability!='clear' or face.face_bbox is None:
+                invalid.append('face_not_observable')
+                continue
+            if not 0<=face.frame_index<frame_count or face.frame_index not in subject.frame_indices:invalid.append('unprovided_face_frame')
+            if len({f.feature for f in face.features})<2:invalid.append('missing_comparable_features')
+            texts += [x for feature in face.features for x in (feature.reference,feature.result)]
         texts += [i.evidence for i in verdict.issues if i.code=='identity_mismatch' and i.character_id in {None,subject.character_id}]
         proof=' '.join(texts)
         if re.search(r'(?:sha.?256|hash|哈希).{0,20}(?:校验|验证|比对|比较|匹配).{0,12}(?:失败|不符|不匹配|相同|一致|成功)',proof,re.I):

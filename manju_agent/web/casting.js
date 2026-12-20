@@ -42,6 +42,7 @@ function buildCasting() {
   const layout=el("div",undefined,"character-layout casting-layout"), roster=el("div",undefined,"character-roster");
   for(const character of state.characters){const i=state.visual_identities.find(i=>i.visual_identity_id===character.visual_identity_id);const row=button("",()=>{sectionCharacter=character.character_id;sectionKey="";renderSection();},"roster-row");selectedRow(row,character.character_id===sectionCharacter);row.append(icon("person"),el("strong",character.name),el("small",i?.reference_lock?"身份版本已锁定":"身份待定妆"));roster.append(row);}
   const content=el("div",undefined,"casting-content");
+  if(state.casting_tasks?.length)renderCastingQueue(content);
   content.append(el("h2",c.name+" · 定妆确认"),el("p",c.appearance,"muted"));
   const lock=identity?.reference_lock, adopted=lock?libraryItem(refKey(lock.reference)):null;
   if(adopted){content.append(libraryPreview(adopted,"casting-portrait",`${c.name}已确认身份`),el("p",`${lock.actor==="agent"?"Agent 检查后锁定":"用户确认锁定"} ${adopted.asset_id} v${adopted.version} · ${lock.sha256.slice(0,12)}`,"casting-status"));}
@@ -80,8 +81,9 @@ function buildCasting() {
   const seed=castingField(generator,"随机种子（修改后生成新候选）",String(draft.seed));seed.type="number";seed.min="0";seed.max="9007199254740991";seed.oninput=()=>draft.seed=Number(seed.value);
   const route=choice(lock?[["reference","Qwen · 自动引用已确认身份"]]:[["text","Z-Image · 创建初始身份"]],"候选生成路线");generator.append(route);
   let outfitChoice;if(draft.kind==="outfit"){const label=el("label",undefined,"setting-field");outfitChoice=choice(c.outfits.map(o=>[o.outfit_id,o.outfit_id+" · "+(o.state||o.description)]),"选择要生成的服装状态");outfitChoice.value=draft.outfitId;outfitChoice.onchange=()=>draft.outfitId=outfitChoice.value;label.append(el("span","生成哪个服装状态"),outfitChoice);generator.append(label);}
-  const retryFailed=el("input"),retryUnknown=el("input");retryFailed.type=retryUnknown.type="checkbox";for(const [input,text]of [[retryFailed,"修复错误后重试失败任务"],[retryUnknown,"已对账，明确重试未知任务（可能重复生成）"]]){const label=el("label",undefined,"check");label.append(input,el("span",text));generator.append(label);}
-  const create=button(lock?"生成同人物变化候选":"生成初始人物候选",()=>{perform("generate-look",{character_id:c.character_id,kind:draft.kind,outfit_id:outfitChoice?.value||"",prompt:prompt.value,seed:Number(seed.value),reference:lock?.reference||null,retry_failed:retryFailed.checked,retry_unknown:retryUnknown.checked});});create.disabled=state.busy||(draft.kind==="outfit"&&(!lock||!c.outfits.length));generator.append(create);if(draft.kind==="outfit"&&!lock)generator.append(el("p","先确认人物身份，再生成服装状态，避免另外造出一张脸。","detail-note"));detail.append(generator);
+  const retryFailed=el("input"),retryLabel=el("label",undefined,"check");
+  retryFailed.type="checkbox";retryLabel.append(retryFailed,el("span","修复错误后重试失败任务"));generator.append(retryLabel);
+  const create=button(lock?"生成同人物变化候选":"生成初始人物候选",()=>{perform("generate-look",{character_id:c.character_id,kind:draft.kind,outfit_id:outfitChoice?.value||"",prompt:prompt.value,seed:Number(seed.value),reference:lock?.reference||null,retry_failed:retryFailed.checked});});create.disabled=state.busy||(draft.kind==="outfit"&&(!lock||!c.outfits.length));generator.append(create);if(draft.kind==="outfit"&&!lock)generator.append(el("p","先确认人物身份，再生成服装状态，避免另外造出一张脸。","detail-note"));detail.append(generator);
   for(const input of detail.querySelectorAll("input,textarea,select"))input.disabled=state.busy;
 }
 
@@ -107,4 +109,51 @@ function shotCastFields() {
   if(!state.character_lock_enabled)return {};
   const box=$("shot-cast-bindings");
   return {characters:[...box.querySelectorAll("input[data-cast]:checked")].map(input=>({...(shot()?.characters||[]).find(c=>c.character_id===input.dataset.cast),character_id:input.dataset.cast,outfit_id:[...box.querySelectorAll("select")].find(s=>s.dataset.character===input.dataset.cast)?.value||null}))};
+}
+
+function renderCastingQueue(content){
+  const rows=state.casting_tasks,checks=[],project_id=state.project_id;
+  const section=el("section",undefined,"casting-batch");
+  const blocked=Boolean(state.casting_blocker);
+  section.append(el("h2","本批定妆候选"),el("p","逐项核对人物与设定。尚未通过检查的候选只能查看，可在下方补充身份或服装基准。","muted"));
+  if(blocked)section.append(el("p",state.casting_blocker,"notice"));
+  const save=button("保存本批确认",async()=>{
+    if(save.disabled)return;
+    save.disabled=true;
+    const confirmations=checks.map(({id,box,shared})=>({confirmation_id:id,confirm:box.checked,confirm_shared:shared?.checked||false}));
+    if(!await perform("confirm-casting-batch",{project_id,confirmations},"定妆已保存，可继续下一步制作"))validate();
+  },"primary");
+  const validate=()=>{save.disabled=state.busy||blocked||!checks.length||checks.some(({box,shared})=>!box.checked||(shared&&!shared.checked));};
+  function checkbox(parent,text){
+    const label=el("label",undefined,"check recovery-confirm"),box=el("input");
+    box.type="checkbox";box.disabled=state.busy||blocked;box.onchange=validate;
+    label.append(box,el("span",text));parent.append(label);return box;
+  }
+  for(const task of rows){
+    const article=el("article",undefined,"casting-audition"),detail=el("div");
+    if(task.media){
+      const image=el("img");image.src=task.media;image.alt=task.name+"定妆候选";
+      const preview=button("",()=>{const body=recoveryPanel("portrait",image.alt),full=el("img");full.src=task.media;full.alt=image.alt;full.className="recovery-portrait";body.append(full,el("p",task.description));});
+      preview.className="audition-preview";preview.append(image);article.append(preview);
+    }
+    detail.append(el("strong",task.name+" · "+(task.outfit_id?"服装 "+task.outfit_id:"身份")),
+      el("p",task.description),el("p",task.message,task.can_confirm?"muted":"notice"));
+    for(const issue of task.issues||[]){
+      detail.append(el("p",[issue.expected,issue.evidence].filter(Boolean).join(" · "),"muted"));
+    }
+    if(task.can_confirm){
+      const box=checkbox(detail,"我确认采用此版本");
+      const shared=task.shared?checkbox(detail,"我确认以下角色共用同一张脸 "+task.members.map(m=>m.name+" ("+m.id+")").join("、")):null;
+      checks.push({id:task.confirmation_id,box,shared});
+    }else{
+      detail.append(button("定位角色并补充参考",()=>{
+        sectionCharacter=task.character_id;sectionKey="";renderSection();
+        document.querySelector(".casting-content > h2")?.scrollIntoView({block:"start"});
+      }));
+    }
+    article.append(detail);section.append(article);
+  }
+  validate();
+  if(checks.length)section.append(save);
+  content.append(section);
 }

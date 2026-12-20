@@ -96,6 +96,9 @@ class Shot(BaseModel):
     video_references: list[AssetRef] = Field(default_factory=list, max_length=8)
     end_frame: AssetRef | None = None
     end_frame_prompt: str = Field(default="", max_length=6000)
+    clip_crop_decision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    rework_decision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    tail_generation: int = Field(default=0, ge=0)
     video_generation: int = Field(default=0, ge=0)
     upscale_generation: int = Field(default=0, ge=0)
     native_audio: Literal["mute", "keep", "duck"] = "mute"
@@ -120,6 +123,9 @@ class Shot(BaseModel):
     def compatible_dump(self, handler):
         result=handler(self)
         if not self.text_requirements:result.pop("text_requirements",None)
+        if not self.tail_generation:result.pop("tail_generation",None)
+        if not self.clip_crop_decision:result.pop("clip_crop_decision",None)
+        if not self.rework_decision:result.pop("rework_decision",None)
         return result
 
 

@@ -130,11 +130,18 @@ class Media:
         self.run(["-v","error","-i",str(source),"-an","-vf","fps=24,scale=512:-2","-c:v","libwebp_anim","-lossless","0","-q:v","80","-loop","0",str(target)])
         return target
 
-    def make_clip(self, source: Path, target: Path, duration: float, is_video: bool, camera: str, native_audio="mute"):
+    def make_clip(self, source: Path, target: Path, duration: float, is_video: bool, camera: str, native_audio="mute", *, crop_position=None):
         s = self.settings
         frames = max(1, math.ceil(duration * s.fps - 1e-8))
         target.parent.mkdir(parents=True, exist_ok=True)
         scale = f"scale={s.width}:{s.height}:force_original_aspect_ratio=increase,crop={s.width}:{s.height},setsar=1"
+        if crop_position is not None:
+            if (not is_video or len(crop_position) != 2
+                    or not all(type(v) in (int,float) and 0 <= v <= 1 for v in crop_position)):
+                raise AgentError("裁剪位置无效")
+            x,y = crop_position
+            scale = (f"scale={s.width}:{s.height}:force_original_aspect_ratio=increase,"
+                     f"crop={s.width}:{s.height}:x=(iw-ow)*{x:.8f}:y=(ih-oh)*{y:.8f},setsar=1")
         if is_video:
             actual = self.probe_video(source)["duration"]
             if actual + 2 / s.fps < frames / s.fps:

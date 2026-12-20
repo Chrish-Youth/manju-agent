@@ -12,6 +12,12 @@ from .diagnostics import fail
 
 VERSION = "attempt-memory-v1"
 
+PROPOSAL_FILES = (
+    ("request.json",("proposal.json",)),
+    ("decision-request.json",("decision-response.json",)),
+    ("decision-correction-request.json",("decision-correction-proposal.json","decision-correction-response.json")),
+)
+
 
 def origin(value):
     return re.sub(r"(?:_p\d+)+$", "", value)
@@ -39,11 +45,7 @@ def pending_proposals(store, project, directory, observation):
         for folder in directory.parent.glob("*/decisions/" + did):
             if not folder.resolve().is_relative_to(directory.parent.resolve()):
                 continue
-            for marker,receipts in (
-                ("request.json",("proposal.json",)),
-                ("decision-request.json",("decision-response.json",)),
-                ("decision-correction-request.json",("decision-correction-proposal.json","decision-correction-response.json")),
-            ):
+            for marker,receipts in PROPOSAL_FILES:
                 if pending_marker(folder / marker) and not any((folder / name).is_file() for name in receipts):
                     raise UnknownSubmission("当前候选的导演决策响应未知，须先对账，不能从其他制作快照再次提交")
                 if any((folder / name).is_file() for name in receipts):
@@ -68,7 +70,70 @@ def material(value):
 
 def strategy_fingerprint(stage, problems, payload):
     # Reference list ordering and content SHA are intentionally significant.
+    if payload.get("repair_intent"):
+        # A registered correction is defined by its recipe, targets, frozen
+        # contract, media inputs and rendering settings. Prose is not a retry.
+        ignored = {"prompt", "compiled_prompt", "prompt_job", "keyframe_job", "first_frame_job",
+                   "repair_checks", "source_job", "clip_origin", "reference_prompt_version", "validator_version"}
+        payload = {k:v for k,v in payload.items() if k not in ignored}
+        for name in ("references","refs","reference_input_map"):
+            if payload.get(name):
+                # Identical bytes in the same slot and role remain the same
+                # guide after a library rename or a different description.
+                payload[name] = [{k:v for k,v in ref.items() if k != "description"}
+                                 if ref.get("sha256") else ref for ref in payload[name]]
+        return digest([stage, material(payload)])
     return digest([stage, sorted(set(problems)), material(payload)])
+
+
+def exhausted_recipes(d, observation):
+    """Offer alternatives before paying for a new proposal. Never change a saved decision."""
+    from .repair_focus import intent
+    from .director_actions import CAUSES
+    stage = observation["stage"]
+    sid = observation["target_id"]
+    if stage not in {"image", "video", "tail", "upscale"} or not observation.get("candidate_id"):
+        return set()
+    with d.store.lock:
+        rows = d.store.db.execute(
+            "SELECT r.detail,r.attempts,d.observation,d.proposal FROM repair_strategies r "
+            "JOIN director_decisions d ON d.project=r.project AND d.decision_id=r.owner "
+            "WHERE r.project=? AND r.shot=? AND r.state='ineffective' AND d.proposal IS NOT NULL",
+            (d.plan.project_id,origin(sid))).fetchall()
+    if not rows:
+        return set()
+    shot = next((s for s in d.plan.shots if s.shot_id==sid),None)
+    if shot is None:
+        return set()
+    verdict = observation["verdict"]
+    retry = d.random_retry_policy(verdict) if stage in {"image","tail"} else None
+    base = d.store.get(observation["candidate_id"])["payload"]
+    duration = base.get("duration") if stage == "video" else None
+    blocked = set()
+    for row in rows:
+        old = json.loads(row["observation"])
+        choice = json.loads(row["proposal"])
+        recipe = choice["recipe"]
+        if (old["stage"] != stage or choice["action"] != "repair_"+stage
+                or not any(i["code"] in CAUSES.get(recipe,()) for i in verdict["issues"])):
+            continue
+        prior = json.loads(row["detail"])["payload"]
+        if not prior.get("repair_intent"):
+            # Older compilers had no structured intent. Only use a complete
+            # recorded proposal and rejection on the same material.
+            if not old.get("verdict",{}).get("issues"):
+                continue
+            from .util import AgentError
+            try:
+                prior["repair_intent"] = intent(shot, old["verdict"], recipe, duration)
+            except AgentError:
+                continue
+        elif retry and row["attempts"] <= retry["max_retries"]:
+            continue
+        proposed = {**base, "repair_intent":intent(shot, verdict, recipe, duration)}
+        if strategy_fingerprint(stage, (), prior) == strategy_fingerprint(stage, (), proposed):
+            blocked.add(recipe)
+    return blocked
 
 
 def query(store, project, shot=None):

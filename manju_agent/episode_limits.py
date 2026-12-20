@@ -149,6 +149,13 @@ def possible_reuse(store, settings, plan, needed, simulated):
                     continue
             if row["state"]=="succeeded" and not store.reusable(row["job_id"], invalidate=False):
                 continue
+        elif kind == "end_frame_asset":
+            ref = shots[target].end_frame
+            if not ref or not any(r["asset_id"]==ref.asset_id and r["version"]==ref.version
+                                  for r in payload.get("reference", [])):
+                continue
+        elif kind == "end_frame" and payload.get("generation", 0) != shots[target].tail_generation:
+            continue
         elif kind == "video" and payload.get("generation") != shots[target].video_generation:
             continue
         elif kind == "upscale" and payload.get("generation") != shots[target].upscale_generation:
@@ -163,6 +170,17 @@ def possible_reuse(store, settings, plan, needed, simulated):
     for sid in shots:
         if not exports:
             possible.discard(("director_review",sid+"_export"))
+        if shots[sid].clip_crop_decision and not any(
+                row["kind"]=="clip" and row["logical_id"]==sid
+                and json.loads(row["payload"]).get("clip_crop_decision")==shots[sid].clip_crop_decision
+                for row in rows):
+            possible.discard(("clip",sid))
+            possible.discard(("director_review",sid+"_clip"))
+        if any((kind,sid) in needed and (kind,sid) not in possible for kind in ("end_frame", "end_frame_asset")):
+            for stage in ("tail", "video", "upscale", "clip", "export"):
+                possible.discard(("director_review", sid+"_"+stage))
+            for kind in ("video_prompt", "prompt_semantic_review", "video", "upscale"):
+                possible.discard((kind, sid))
         if ("image",sid) not in possible:
             for stage in ("image","clip","export","tail","video","upscale"):
                 possible.discard(("director_review",sid+"_"+stage))

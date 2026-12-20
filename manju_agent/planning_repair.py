@@ -53,12 +53,12 @@ def require_frozen(before,after):
         fail("planning_repair_scope","分镜修复改变了身份、剧情、对白、镜头顺序或运行字段，已拒绝",actions=["inspect_planning_candidate"])
 
 
-def corrections(directory,plan):
-    path=directory/"shot-plan-corrections.json"
+def corrections(directory,plan,*,stage="shot-plan"):
+    path=directory/(stage+"-corrections.json")
     if not path.is_file():return plan,None
     supplied=read_json(path)
     if (supplied.get("policy")!=POLICY or supplied.get("source_sha256")!=source_sha(plan.story_facts.source_text)
-            or supplied.get("response_sha256")!=file_hash(directory/"shot-plan-response.json")
+            or supplied.get("response_sha256")!=file_hash(directory/(stage+"-response.json"))
             or supplied.get("base_sha256")!=digest(plan.model_dump()) or supplied.get("actor") not in {"agent","user"}):
         fail("planning_correction_stale","分镜修正与当前原文/响应/候选不符，不能沿用",objects=[str(path)])
     result=plan.model_copy(deep=True);seen=set();changes=[]

@@ -94,7 +94,17 @@ class Production:
             uncertain = state in ("submitting", "running", "queued", "validating", "unknown")
             attempt_dir = self.root / "projects" / job["project_id"] / "assets" / jid / f"attempt-{max(1, job['attempts'])}"
             recover_tts = external == "tts" and uncertain and (attempt_dir / "provider-result.json").exists() and not self.retry_unknown
-            recover_vision = external == "vision" and uncertain and (attempt_dir / "provider-result.json").exists() and not self.retry_unknown
+            recover_vision = (external == "vision" and uncertain and not self.retry_unknown
+                              and ((attempt_dir/"provider-result.json").is_file()
+                                   or job["kind"]=="director_review" and (attempt_dir/"raw-response.json").is_file()))
+            if external=="vision" and uncertain and job["kind"]=="prompt_semantic_review":
+                from .reconciliation import local_receipt
+                recover_vision=local_receipt(self.root,self.store,job)
+            if recover_vision and job["kind"]=="director_review":
+                from .reconciliation import local_receipt
+                if not local_receipt(self.root,self.store,job):
+                    raise UnknownSubmission("无法核实当前视觉回执与采样的对应关系，保留原请求。")
+            recover_asr = external=="asr" and uncertain and (attempt_dir/"provider-result.json").is_file()
             recover_comfy = external == "comfy" and uncertain and not (self.retry_unknown and not job["prompt_id"])
             if state == "failed":
                 if not self.retry_failed:
@@ -111,12 +121,12 @@ class Production:
                         recover_comfy=True
                 else:
                     self.store.reset(jid, clear_prompt=True)
-            elif uncertain and not (recover_tts or recover_comfy or recover_vision):
+            elif uncertain and not (recover_tts or recover_comfy or recover_vision or recover_asr):
                 if external and not self.retry_unknown:
                     raise UnknownSubmission(f"{job['logical_id']} 结果未知；核对后使用 --retry-unknown")
                 self.store.reset(jid, clear_prompt=True)
             job = self.store.get(jid)
-            continuing = recover_tts or recover_comfy or recover_vision
+            continuing = recover_tts or recover_comfy or recover_vision or recover_asr
             if not continuing and job["attempts"] >= 1 + self.settings.limits.max_retries:
                 raise AgentError(f"{job['logical_id']} 已到重试上限；请修改台词或镜头后重做")
             budget_context = None
@@ -303,7 +313,10 @@ class Production:
         for shot in plan.shots:
             if shot.image_route=="reference" or s.quality.enabled: resolve(self.root,self.store,shot.image_references,media_type="image")
             if s.quality.enabled or (not static_only and not keyframes_only and shot.workflow_kind!="text_to_image" and shot.video_mode=="ref2va"): resolve(self.root,self.store,shot.video_references)
-            if not static_only and not keyframes_only and shot.workflow_kind!="text_to_image" and shot.video_mode=="first_last" and shot.end_frame: resolve(self.root,self.store,[shot.end_frame],media_type="image")
+            if not static_only and not keyframes_only and shot.workflow_kind!="text_to_image" and shot.video_mode=="first_last" and shot.end_frame:
+                from .human_review import check_tail_source
+                item = resolve(self.root,self.store,[shot.end_frame],media_type="image")[0]
+                check_tail_source(self.store, plan.project_id, shot.shot_id, item["sha256"])
             if not no_voice and shot.dialogue_ids and shot.native_audio!="mute" and not shot.allow_native_dialogue and not static_only and not keyframes_only and shot.workflow_kind!="text_to_image":
                 raise AgentError(f"镜头 {shot.shot_id} 有 CosyVoice 对白。H3 原声为不可分离混合音轨，请静音或明确允许混用；淡化也不能去除重复对白")
             if not requested["static_only"] and not requested["keyframes_only"] and shot.workflow_kind != "text_to_image" and shot.video_mode == "first_last" and not shot.end_frame:
@@ -481,9 +494,10 @@ class Production:
                         end_refs=[{"asset_id":"first_frame","version":1,"purpose":"composition","target_id":"","description":"Actual opening keyframe; apply only the permitted changes to the requested end state","media_type":"image",**artifact(Path(source["path"]))}]+end_items
                         if len(end_refs)>3:
                             raise AgentError("尾帧编辑最多3张参考，包括实际首帧；请减少绑定参考")
-                        ejid=self.ensure(plan.project_id,revision,"end_frame",shot.shot_id,{"prompt":end_prompt,"compiled_prompt":reference_prompt(plan,end_shot,end_prompt,end_refs),"refs":fingerprint(end_refs),"requirements":task_requirements(plan,shot,"end_frame"),"first_frame_job":images[shot.shot_id],"aspect_ratio":plan.aspect_ratio,"megapixels":s.comfyui.megapixels,"seed":shot.seed,"workflow_hash":ew.hash,"service":s.comfyui.base_url},[images[shot.shot_id]])
+                        tail_seed = (shot.seed+shot.tail_generation) % (2**63-1) if shot.tail_generation else shot.seed
+                        ejid=self.ensure(plan.project_id,revision,"end_frame",shot.shot_id,{"prompt":end_prompt,"compiled_prompt":reference_prompt(plan,end_shot,end_prompt,end_refs),"refs":fingerprint(end_refs),"requirements":task_requirements(plan,shot,"end_frame"),"first_frame_job":images[shot.shot_id],"aspect_ratio":plan.aspect_ratio,"megapixels":s.comfyui.megapixels,"seed":tail_seed,**({"generation":shot.tail_generation} if shot.tail_generation else {}),"workflow_hash":ew.hash,"service":s.comfyui.base_url},[images[shot.shot_id]])
                         attach(self.store,ejid,images[shot.shot_id],editorial.get(shot.shot_id,{}).get("assessment"))
-                        last=await self.execute(ejid,lambda directory,shot=end_shot,ejid=ejid,ew=ew,end_refs=end_refs,end_prompt=end_prompt:self.render_image(plan,shot,ejid,ew,end_prompt,shot.seed,directory,refs=end_refs),self.gpu_slot,external="comfy")
+                        last=await self.execute(ejid,lambda directory,shot=end_shot,ejid=ejid,ew=ew,end_refs=end_refs,end_prompt=end_prompt,seed=tail_seed:self.render_image(plan,shot,ejid,ew,end_prompt,seed,directory,refs=end_refs),self.gpu_slot,external="comfy")
                         deps.append(ejid)
                         last={"media_type":"image","description":shot.end_frame_prompt,**last}
                     else:
@@ -577,14 +591,18 @@ class Production:
             payload = {"source_sha256": source["files"][0]["sha256"], "duration": durations[shot.shot_id], "is_video": is_video, "camera": shot.camera, "media": {"width": s.media.width, "height": s.media.height, "fps": s.media.fps, "renderer_version": 2}, "simulated": self.simulated,"native_audio":shot.native_audio}
             if is_video:
                 payload.update(source_job=source_jid, upscale=upscale_policy(s), upscale_generation=shot.upscale_generation)
+                if self.director:
+                    from .clip_repair import replay
+                    payload = replay(self.director, shot, payload)
             acceptance = video_acceptance.get(shot.shot_id) if is_video else editorial.get(shot.shot_id,{}).get("assessment")
             if not is_video and not acceptance and s.quality.enabled:
                 acceptance=self.store.quality_reports(plan.project_id,revision).get(shot.shot_id,{}).get("assessment")
             jid = register(plan.project_id, revision, "clip", shot.shot_id, payload, [source_jid])
             attach(self.store,jid,source_jid,acceptance)
             clip_jobs[shot.shot_id] = jid
-            def clip_handler(directory, source=source, duration=durations[shot.shot_id], is_video=is_video, camera=shot.camera,native_audio=shot.native_audio):
-                return self.media.make_clip(Path(source["path"]), directory / "clip.mp4", duration, is_video, camera,native_audio)
+            def clip_handler(directory, source=source, duration=durations[shot.shot_id], is_video=is_video, camera=shot.camera,native_audio=shot.native_audio, crop=payload.get("crop_position")):
+                options = {"crop_position":crop} if crop else {}
+                return self.media.make_clip(Path(source["path"]), directory / "clip.mp4", duration, is_video, camera,native_audio,**options)
             requests.append(self.execute(jid, clip_handler, self.edit_slot))
         await self.batch(requests)
         clip_acceptance={}
@@ -600,7 +618,9 @@ class Production:
         if self.director:
             for shot in plan.shots:
                 try:
-                    _,clip_acceptance[shot.shot_id]=await self.director.check_stage(self,plan,shot,clip_jobs[shot.shot_id],"clip",context_extra={"rendered_media":s.media.model_dump(),"crop":"center_fill; sampled_subject_visibility_checked_after_crop"})
+                    position = self.store.get(clip_jobs[shot.shot_id])["payload"].get("crop_position")
+                    crop = {"mode":"source_fill", "position":position} if position else "center_fill; sampled_subject_visibility_checked_after_crop"
+                    _,clip_acceptance[shot.shot_id]=await self.director.check_stage(self,plan,shot,clip_jobs[shot.shot_id],"clip",context_extra={"rendered_media":s.media.model_dump(),"crop":crop})
                 except AgentError as exc:
                     detail=exc.problem
                     if detail["code"]!="director_visual_blocked" or detail["evidence"].get("verdict",{}).get("decision")!="rework":raise

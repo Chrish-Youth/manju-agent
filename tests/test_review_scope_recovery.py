@@ -1,6 +1,7 @@
 """Text protocol recovery and mode-specific inspection; no real inference."""
 import asyncio
 import copy
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -276,6 +277,53 @@ class ClipRepairTests(unittest.TestCase):
                 self.assertEqual(sum(o.get('origin_stage')=='clip' for o in h.decisions),1)
                 self.assertEqual(sum(s=='s1' for s,p in h.generations),2)
             finally:h.close()
+
+    def test_pause_drains_in_flight_review_before_closing_the_other_shot(self):
+        root=Path(self.enterContext(temporary_workspace()))
+        h,review,decide=self.fixture(root)
+        self.addCleanup(h.close)
+        marker=root/"projects"/h.plan.project_id/"cancel.request"
+        started,release=threading.Event(),threading.Event()
+        calls=[]
+        def delayed(ctx,frames,refs):
+            if ctx["stage"]=="clip" and ctx["requirements"]["shot_id"]=="s2":
+                calls.append("s2")
+                started.set()
+                self.assertTrue(release.wait(30))
+            return review(ctx,frames,refs)
+        async def interrupted():
+            paused=asyncio.Event()
+            async def pause(*args):
+                self.assertTrue(await asyncio.to_thread(started.wait,30))
+                marker.write_text("pause",encoding="utf8")
+                paused.set()
+                h.d.stop_check()
+            h.d.finish_final_repair=pause
+            h.d.review_provider=delayed
+            run=asyncio.create_task(h.d.run(h.plan,no_voice=True,static_only=True))
+            try:
+                await asyncio.wait_for(paused.wait(),60)
+                # The parent must still own the worker while the response is outstanding.
+                done,_=await asyncio.wait([run],timeout=.1)
+            finally:
+                release.set()
+            with self.assertRaises(AgentError) as stopped:
+                await run
+            self.assertEqual(stopped.exception.problem["code"],"director_stopped")
+            self.assertFalse(done)
+        asyncio.run(interrupted())
+        self.assertEqual(h.d.report["result_state"],"paused")
+        db=h.p.store.db
+        def second():
+            return tuple(db.execute("SELECT state,attempts FROM jobs WHERE kind='director_review' AND logical_id='s2_clip'").fetchone())
+        self.assertEqual(second(),("succeeded",1))
+        self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE kind IN ('export','image_candidate')").fetchone())
+        marker.unlink()
+        h.d=Director(h.p,decide_provider=decide,review_provider=delayed)
+        self.assertEqual(h.run(retry_failed=True)["result_state"],"delivered")
+        self.assertEqual(second(),("succeeded",1))
+        self.assertEqual(calls,["s2"])
+        self.assertEqual(sum(o.get("origin_stage")=="clip" for o in h.decisions),1)
 
     def test_clip_repair_budget_is_not_bypassed(self):
         with temporary_workspace() as f:

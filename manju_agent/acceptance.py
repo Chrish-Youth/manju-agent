@@ -1,18 +1,17 @@
 """Unified output-bound checks/adoption and immutable downstream gates."""
-from pathlib import Path
 import time
-from .util import digest, file_hash, AgentError
+from .util import digest, AgentError
 from .diagnostics import fail
 
 ACCEPTED = {"passed", "accepted_manual", "accepted_agent", "technical_passed", "accepted_defective"}
 
 
 def output_sha(store, jid):
-    if not store.reusable(jid):
+    job = store.verified_job(jid)
+    if not job:
         fail("output_changed", "任务输出缺失或被修改", objects=[jid], actions=["restore_or_regenerate"])
-    job = store.get(jid)
-    path = Path(job["result"]["files"][0]["path"])
-    return file_hash(path)  # Never accept a provider/LLM claimed digest.
+    # verified_job compared every saved digest to the actual file bytes.
+    return job["result"]["files"][0]["sha256"]
 
 
 def binding(store, jid, requirements, policy, *, scope):
@@ -45,9 +44,7 @@ def current(store, report):
     b = report["binding"]
     try:
         if store.get(b["job_id"])["kind"]=="review_preview":return False
-        if report.get("evidence",{}).get("human_review"):
-            from .human_review import valid_report
-            if not valid_report(report):return False
+        # validate_adoption also verifies every bound human-review file.
         from .judgment import validate_adoption
         validate_adoption(report)
         # Old quality assessments did not embed their verdict. Reparse their

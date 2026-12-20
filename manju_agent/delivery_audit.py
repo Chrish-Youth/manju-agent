@@ -12,19 +12,28 @@ VERSION="delivery-audit-v1"
 
 def approved_export(store, settings, plan, director):
     """Resolve the approved artifact, never a loose historical delivery path."""
+    return delivery_status(store,settings,plan,director)[1]
+
+
+def delivery_status(store, settings, plan, director, *, inputs=None):
+    """Check the live snapshot once for both workbench status and delivery."""
     from .director import matches_snapshot
+    if not matches_snapshot(store,settings,plan,director,inputs=inputs):
+        return False, None
+    if director.get("result_state") not in {"delivered","delivered_with_defects"}:
+        return True, None
+    return True, _check_export(store,settings,plan,director)
+
+
+def _check_export(store, settings, plan, director):
     from .episode_limits import check_duration
     from .judgment import validate_adoption
     from .speech_audit import verified_delivery
-    if (not matches_snapshot(store,settings,plan,director)
-            or director.get("result_state") not in {"delivered","delivered_with_defects"}):
-        return None
     try:
         jid=director["delivery_job"]
-        export=store.get(jid)
-        if (export["kind"]!="export" or export["project_id"]!=plan.project_id
-                or export["payload"]["snapshot_hash"]!=director["snapshot_hash"]
-                or not store.reusable(jid,invalidate=False)):
+        export=store.verified_job(jid,invalidate=False)
+        if (not export or export["kind"]!="export" or export["project_id"]!=plan.project_id
+                or export["payload"]["snapshot_hash"]!=director["snapshot_hash"]):
             return None
         result=export["result"]
         sha=result["files"][0]["sha256"]

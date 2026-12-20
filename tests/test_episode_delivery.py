@@ -276,3 +276,94 @@ class EpisodeDeliveryTests(unittest.TestCase):
                 app.command("regenerate-voice", {"line_id": lid, "listening_source": jid})
         self.assertFalse(app.busy)
         self.assertEqual(len(self.calls), 2)
+
+    def test_listening_survives_scheduling_and_quota_only_with_original_receipt(self):
+        h = self.h
+        self.enable_recognition()
+        settings = h.d.production_settings
+        write_json(h.root / "config.json", settings.model_dump())
+        with self.assertRaises(AgentError):
+            self.run_episode()
+        app = Workbench(h.root)
+        initial = app.command("listening-review", {})
+        self.assertEqual(initial["remaining"], 0)
+        before = h.d.budget.rows()
+        with patch.object(app, "check_connection"):
+            app.command("settings", {"quality": {"asr_max_calls": 2}})
+        for extra in (False, True):
+            if extra:
+                app.settings.aliyun.timeout_seconds += 1
+                write_json(h.root / "config.json", app.settings.model_dump())
+            app = Workbench(h.root)
+            state = app.snapshot()
+            self.assertFalse(state["director_current"] or state["output"])
+            self.assertIn("listening-review", [t["action"] for t in state["recovery_tasks"]])
+            review = app.command("listening-review", {})
+            self.assertEqual(review["speech"], initial["speech"])
+            self.assertEqual(review["remaining"], 1)
+        self.assertEqual(h.d.budget.rows(), before)
+        self.assertEqual(len(self.recognitions), 1)
+        self.assertEqual(len(self.calls), 2)
+        speech = initial["speech"]
+        request = {"line_id": "line1", "listening_source": speech["source_job"]}
+        # Operational edits never make a changed model, mix or receipt current.
+        for group, field, value in (("quality", "asr_model", "different"),
+                                    ("media", "ambience_gain", .37)):
+            changed = app.settings.model_copy(deep=True)
+            setattr(getattr(changed, group), field, value)
+            write_json(h.root / "config.json", changed.model_dump())
+            with self.assertRaises(AgentError):
+                app.command("listening-review", {})
+            with self.assertRaises(AgentError):
+                app.command("regenerate-voice", request)
+        write_json(h.root / "config.json", app.settings.model_dump())
+        marker = Path(h.p.store.get(speech["audit_job"])["result"]["path"]).with_name("request.json")
+        write_json(marker, {"state": "cached_response"})
+        with self.assertRaises(AgentError):
+            app.command("regenerate-voice", request)
+        self.assertFalse(app.busy)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_listening_quota_change_neither_resends_unknown_nor_allows_delivery(self):
+        self.enable_recognition(lost=True)
+        h = self.h
+        with self.assertRaises(UnknownSubmission):
+            self.run_episode()
+        cfg = h.d.production_settings.model_copy(deep=True)
+        cfg.quality.asr_max_calls += 1
+        write_json(h.root / "config.json", cfg.model_dump())
+        app = Workbench(h.root)
+        reply = app.command("listening-review", {})
+        self.assertEqual(reply["speech"]["reason"], "submission_unknown")
+        with self.assertRaises(AgentError):
+            app.command("regenerate-voice", {"line_id":"line1","listening_source":reply["speech"]["source_job"]})
+        self.assertFalse(app.busy or app.snapshot()["output"])
+        self.assertEqual(len(self.recognitions), 1)
+
+    def test_listening_after_quota_edit_dispatches_only_the_selected_line(self):
+        from manju_agent.desktop import DesktopWorker
+        self.enable_recognition()
+        h = self.h
+        write_json(h.root/"config.json", h.d.production_settings.model_dump())
+        with self.assertRaises(AgentError):
+            self.run_episode()
+        app = Workbench(h.root)
+        before = app._plan()
+        source = app.command("listening-review",{})["speech"]["source_job"]
+        request = {"listening_source":source,"line_id":"line1"}
+        with patch.object(DesktopWorker,"run",autospec=True) as worker:
+            with self.assertRaises(AgentError):
+                app.command("regenerate-voice",request)
+            worker.assert_not_called()
+            with patch.object(app,"check_connection"):
+                app.command("settings",{"quality":{"asr_max_calls":2}})
+            app = Workbench(h.root)
+            app.command("regenerate-voice",request)
+            app.thread.join()
+            worker.assert_called_once()
+            self.assertFalse(app.worker.retry_unknown)
+        after = app._plan()
+        self.assertEqual(after.shots,before.shots)
+        self.assertEqual([b.generation-a.generation for a,b in zip(before.dialogue,after.dialogue)],[1,0])
+        self.assertEqual(len(self.recognitions),1)
+        self.assertFalse(app.snapshot()["output"])

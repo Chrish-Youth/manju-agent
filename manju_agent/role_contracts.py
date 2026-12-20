@@ -9,6 +9,7 @@ from .diagnostics import fail
 ROLES = {
     "story-facts": ("writer.facts", ()),
     "shot-plan": ("writer.shots", ("entities",)),
+    "shot-plan-complete": ("writer.shots_complete", ("entities",)),
     "shot-plan-repair": ("writer.continuity_repair", ("source","facts","plan","issues")),
     "semantic-review-v2": ("review.story", ("source","plan","render_projection")),
     "semantic-recheck-v2": ("review.story_recheck", ("source","plan","render_projection")),

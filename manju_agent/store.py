@@ -10,7 +10,7 @@ from .util import AgentError, canonical, digest, file_hash
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, preview=False):
         self.path=Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
@@ -84,8 +84,25 @@ class Store:
                 );
             """)
 
+        # The workbench owns this connection for exactly one read transaction.
+        self._preview_jobs = {} if preview else None
+        self._preview_hashes = {} if preview else None
+        if preview:
+            self.db.execute("PRAGMA query_only=ON")
+            self.db.execute("BEGIN")
+
     def close(self):
         self.db.close()
+
+    def asset_hash(self, path):
+        """Read the bytes on every new snapshot and on every production check."""
+        if self._preview_hashes is None:
+            return file_hash(path)
+        info = path.stat()
+        key = (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if key not in self._preview_hashes:
+            self._preview_hashes[key] = file_hash(path)
+        return self._preview_hashes[key]
 
     def attempt_history(self, project_id, original_shot_id=None):
         from .director_memory import query
@@ -196,7 +213,7 @@ class Store:
                 job = self.get(bound["job_id"])
                 files = (job["result"] or {}).get("files", [])
                 path = Path(files[0]["path"]) if files else None
-                matches = bool(path and path.is_file() and file_hash(path)==bound["output_sha256"]
+                matches = bool(path and path.is_file() and self.asset_hash(path)==bound["output_sha256"]
                                and job["input_hash"]==bound["input_hash"] and digest(bound)==report["token"])
                 pending.append({**report, "output_path":str(path) if path else None,
                                 "output_matches_binding":matches})
@@ -206,40 +223,50 @@ class Store:
         with self.lock, self.db:
             self.db.execute("INSERT INTO dependency_gates VALUES(?,?,?,?) ON CONFLICT(job_id,dependency) DO UPDATE SET sha256=excluded.sha256,token=excluded.token", (jid,dependency,sha256,token))
 
-    def reusable(self, jid: str, _seen=None, *, invalidate=True) -> bool:
-        with self.lock:
-            return self._reusable_locked(jid,_seen,invalidate=invalidate)
+    def reusable(self, jid: str, *, invalidate=True) -> bool:
+        return self.verified_job(jid,invalidate=invalidate) is not None
 
-    def _reusable_locked(self,jid,_seen=None,*,invalidate=True):
-        seen = set() if _seen is None else set(_seen)
+    def verified_job(self, jid: str, *, invalidate=True):
+        """Only share completed checks within a walk or one read-only snapshot."""
+        with self.lock:
+            if self._preview_jobs is not None:
+                return self._reusable_locked(jid,set(),self._preview_jobs,False)
+            return self._reusable_locked(jid,set(),{},invalidate)
+
+    def _reusable_locked(self,jid,seen,verified,invalidate):
         if jid in seen:
             raise AgentError("任务依赖存在循环",code="dependency_cycle",category="input_constraint")
-        seen.add(jid)
+        if jid in verified:
+            return verified[jid]
+        seen = seen | {jid}
         job = self.get(jid)
         if job["state"] != "succeeded" or not job["result"]:
-            return False
+            return None
         for asset in job["result"].get("files", []):
             path = Path(asset["path"])
-            if not path.is_file() or file_hash(path) != asset["sha256"]:
+            if not path.is_file() or self.asset_hash(path) != asset["sha256"]:
                 if invalidate:self.update(jid, "planned", error="素材缺失或哈希改变，将重建")
-                return False
+                return None
         for row in self.db.execute("SELECT dependency FROM dependencies WHERE job_id=?", (jid,)).fetchall():
-            if not self.reusable(row[0], seen, invalidate=invalidate):
+            if not self._reusable_locked(row[0],seen,verified,invalidate):
                 if invalidate:self.update(jid,"planned",error="上游文件或要求改变，将重建")
-                return False
+                return None
         for row in self.db.execute("SELECT * FROM dependency_gates WHERE job_id=?", (jid,)).fetchall():
-            dep = self.get(row["dependency"])
+            dep = verified.get(row["dependency"]) or self.get(row["dependency"])
             assessment = self.assessment(row["token"]) if row["token"] else None
             if assessment and assessment.get('evidence',{}).get('human_review'):
                 from .human_review import valid_report
                 if not valid_report(assessment):
                     if invalidate:self.update(jid,'planned',error='人工审核对应的文件或基准已经改变')
-                    return False
+                    return None
             if (dep["result"]["files"][0]["sha256"] != row["sha256"]
                     or row["token"] and (not assessment or assessment["status"] not in {"passed","accepted_manual","accepted_agent","technical_passed","accepted_defective"} or assessment["binding"]["output_sha256"] != row["sha256"] or assessment["binding"]["job_id"]!=row["dependency"] or assessment["binding"]["input_hash"]!=dep["input_hash"] or digest(assessment["binding"])!=row["token"])):
                 if invalidate:self.update(jid,"planned",error="上游检查/采用失效，将重建")
-                return False
-        return bool(job["result"].get("files"))
+                return None
+        if not job["result"].get("files"):
+            return None
+        verified[jid] = job
+        return job
 
     def reusable_payload(self, kind, payload, *, exclude=None, invalidate=True):
         """Share immutable results between canvas and Agent identities."""

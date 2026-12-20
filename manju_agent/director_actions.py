@@ -134,7 +134,7 @@ def correction_prompt(plan,shot,base,choice,verdict,*,legacy=False,focus=()):
     return prompt
 
 
-def video_correction(payload, recipe, *, legacy=False):
+def video_correction(payload, recipe, *, legacy=False, guidance=""):
     """Recompile only the visual section. Preserve timing, references and sound fields."""
     from .h3 import BASE_FIELDS, REF_FIELDS, assemble
     keys = REF_FIELDS if payload["mode"] == "ref2va" else BASE_FIELDS
@@ -154,5 +154,7 @@ def video_correction(payload, recipe, *, legacy=False):
             "restore_scene_prop": "Lock the setting and spatial layout. Track each required prop's shape, position and contact with its owner across frames, including the specified transfers.",
             "restore_geometry": "Stabilize anatomy and object geometry across frames. Keep joint articulation, hand contact, perspective and silhouette continuous without warping.",
         }[recipe]
-    fields[key] += " " + instruction
+    if guidance and assemble(payload["mode"],payload["duration"],fields,payload["references"]) != payload["prompt"]:
+        fail("director_h3_structure", "原视频首尾定位或字段结构已改变，不能直接修正")
+    fields[key] += " " + instruction + guidance
     return assemble(payload["mode"],payload["duration"],fields,payload["references"])
