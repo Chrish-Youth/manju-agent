@@ -283,7 +283,13 @@ function renderAuditStatus(body,d){
     group.append(details);
   }
   if(d.delivery_audit)group.append(el("p",`成片技术检查：${({technical_passed:"通过",failed:"失败",needs_review:"有黑帧区间需核对剧情"})[d.delivery_audit.status]||d.delivery_audit.status}；镜头顺序仅核对首帧与中间帧。`));
-  group.append(el("p",`音频内容：${d.speech_audit?.status==="matched"?"识别文本与时间线匹配 · 尚未独立听审":"未检查或待听审"}；口型同步未检查。`,"muted"));
+  const speech=d.speech_audit;
+  const reasons={model_not_configured:"未配置语音识别",no_external_dialogue:"没有外部配音",
+    no_recognition_budget:"未授权语音识别次数",project_recognition_cap_reached:"识别次数已用完，音频待核验",
+    submission_unknown:"识别请求结果未知，需先对账",unresolved_prior_review:"上次听审问题仍未解决",
+    simulation_provider_not_configured:"模拟环境没有识别回执"};
+  const audioStatus=reasons[speech?.reason]||({matched:"识别文本与时间线匹配，尚未独立听审",needs_review:"发现待听审内容"})[speech?.status]||"未检查";
+  group.append(el("p",`音频内容 · ${audioStatus}。口型同步未检查。`,speech?.status==="needs_review"?"notice":"muted"));
   if(d.validation_budget){const b=d.validation_budget;group.append(el("h4","本轮隔离验收预算"),el("p",`云端尝试 ${b.cloud_request_attempts}/${b.limits.cloud_calls} · 图片 ${b.reserved.image_tasks}/${b.limits.image_tasks} · 视频 ${b.reserved.video_tasks}/${b.limits.video_tasks} · 放大 ${b.reserved.upscale_tasks}/${b.limits.upscale_tasks}`),el("p",`GPU占用 ${Math.ceil(b.reserved.gpu_seconds)}/${b.limits.gpu_seconds}秒；包含失败与未知提交，重启不清零。`,"muted"));}
   body.insertBefore(group,body.querySelector(".task-table")||null);
 }
@@ -363,9 +369,155 @@ function renderRepairSummary(body,d){
   group.append(el("p",`项目累计人工决定 ${(m.pass||0)+(m.reject||0)} 项，包含通过 ${m.pass||0} 项，退回 ${m.reject||0} 项。`,"muted"));
   body.append(group);
 }
+const budgetLabels={max_jobs:"本版任务数",max_model_calls:"项目模型调用",max_gpu_tasks:"项目 GPU 任务",max_runtime_seconds:"累计运行秒数"};
+function budgetGaps(report,increases={}){
+  const {estimate:e,budget:b}=report;
+  const gaps={max_jobs:e.shortfall,max_model_calls:e.model_shortfall,max_gpu_tasks:e.gpu_shortfall,
+    max_runtime_seconds:Math.ceil(b.elapsed_seconds)-b.limits.max_runtime_seconds};
+  const remaining=Object.entries(gaps).map(([key,gap])=>[key,gap-(increases[key]||0)]).filter(([,n])=>n>0);
+  const items=remaining.map(([key,n])=>budgetLabels[key]+"缺 "+n);
+  if(e.tts_shortfall)items.push("配音字数缺 "+e.tts_shortfall);
+  if(e.minimum_seconds>e.seconds_limit)items.push("时间线超过时长上限");
+  return items;
+}
+function budgetFacts(report){
+  const {estimate:e,budget:b}=report;
+  const rows=[
+    ["版本任务",e.estimated_jobs,e.max_jobs,e.shortfall],
+    ["新增模型调用",e.model_calls,e.remaining.model,e.model_shortfall],
+    ["新增 GPU 任务",e.gpu_tasks,e.remaining.gpu,e.gpu_shortfall],
+    ["本轮配音字数",e.tts_characters+e.tts_used,e.tts_limit,e.tts_shortfall]
+  ];
+  const section=el("section",undefined,"director-status");
+  section.append(el("h3","本集制作预检"));
+  const gaps=budgetGaps(report);
+  if(gaps.length)section.append(el("p","当前缺口 · "+gaps.join("，"),"notice"));
+  const table=el("table",undefined,"task-table"),head=el("tr");
+  for(const title of ["项目","预计需求","可用额度","缺口"])head.append(el("th",title));
+  table.append(head);
+  for(const [label,count,limit,gap] of rows){
+    const tr=el("tr");
+    tr.append(el("td",label),el("td",String(count)),el("td",String(limit)),el("td",gap?String(gap):"—",gap?"notice":""));
+    table.append(tr);
+  }
+  const m=e.model_breakdown;
+  if(Number.isFinite(e.minimum_seconds))
+    section.append(el("p",`时间线至少 ${e.minimum_seconds.toFixed(2)} / ${e.seconds_limit} 秒，已计入可复用配音和帧网格。待生成对白按实际时长复核。`));
+  if(e.tts_unknown?.length)
+    section.append(el("p","配音请求待对账 · "+e.tts_unknown.join("、"),"notice"));
+  if(report.recognition?.enabled){
+    const r=report.recognition;
+    section.append(el("p",`语音识别已占用 ${r.attempts} 次，剩余 ${r.remaining} 次。`+
+      (r.remaining?"":"只有符合条件的既有回执可供核对，新的音频无法完成交付校验。"),r.remaining?"muted":"notice"));
+  }
+  section.append(table,el("p",`模型调用预计含定妆 ${m.casting}、画面复审 ${m.visual}、提示词与语义核对 ${m.writing}、配音 ${m.tts}、声音核对 ${m.asr}。`),
+    el("p",`待定妆 ${e.pending_casting} 项。配音可复用 ${e.tts_reused.length} 句，待恢复回执 ${e.tts_receipts.length} 句。运行时逐项核对素材与审核记录，补审、返工和拆镜另计。`,"muted"),
+    el("h3","累计使用"),
+    el("p",`模型总预留 ${b.gross_reserved.model}，已核销未用名额 ${b.released_model}，已提交 ${b.submitted.model}，仍占用待结算 ${b.held.model}。`),
+    el("p",`GPU 已提交 ${b.submitted.gpu}，仍占用 ${b.held.gpu}。返工剩余 ${b.remaining.repair} 次，累计运行 ${Math.ceil(b.elapsed_seconds)} / ${b.limits.max_runtime_seconds} 秒。`),
+    el("p","未知请求继续占用额度。预留与提交仅用于预算控制，实际费用以供应商账单为准。","muted"));
+  return section;
+}
+function budgetChanges(offer){
+  return Object.entries(offer.approved).map(([key,cap])=>
+    `${budgetLabels[key]} ${offer.previous[key]} → ${cap}（增加 ${offer.increase[key]}）`);
+}
+async function openProjectBudget(){
+  const body=$("panel-body");panelType="budget";$("panel-title").textContent="项目预算";
+  body.replaceChildren(button("返回任务详情",()=>showPanel("tasks")),el("p","正在核对本版需求…"));
+  try{
+    const report=await api("episode-budget",{});
+    if(panelType!=="budget"||report.project!==state.project_id)return;
+    const back=button("返回任务详情",()=>showPanel("tasks"));
+    body.replaceChildren(back,budgetFacts(report));
+    if(report.grants.length){
+      const history=el("details");history.append(el("summary","查看本项目额度变更"));
+      for(const g of report.grants)history.append(el("p",new Date(g.at*1000).toLocaleString()+" · "+budgetChanges(g).join("，")));
+      body.append(history);
+    }
+    if(!report.frozen){body.append(el("p","本项目还未建立冻结预算。预检不会改变额度。"));return;}
+    if(dirty||formDirty){body.append(el("p","以上按已保存的分镜估算。请先保存修改，再调整额度。","notice"));return;}
+    const edit=el("details",undefined,"director-status"),inputs={},approval=el("div");
+    let revision=0;
+    edit.append(el("summary","调整本项目上限"),el("p","只填写需要增加的新上限。下一步会显示变更明细，确认前不生效。"));
+    for(const [key,label] of Object.entries(budgetLabels)){
+      const row=el("label",undefined,"budget-field"),input=el("input");
+      input.type="number";input.min=String(report.limits[key]+1);input.step="1";input.placeholder="保持不变";
+      input.oninput=()=>{revision++;approval.replaceChildren();};inputs[key]=input;
+      row.append(el("span",label+" · 当前 "+report.limits[key]),input);edit.append(row);
+    }
+    const preview=button("预览变更",async()=>{
+      preview.disabled=true;approval.replaceChildren();
+      const requested=revision;
+      const targets=Object.fromEntries(Object.entries(inputs).filter(([,i])=>i.value!=="").map(([k,i])=>[k,Number(i.value)]));
+      try{
+        const offer=await api("prepare-budget-increase",{scope:report.scope,targets});
+        if(requested!==revision||panelType!=="budget"||offer.project!==state.project_id)return;
+        const text=el("label",undefined,"check"),agree=el("input");agree.type="checkbox";
+        text.append(agree,el("span","我确认仅为本项目增加以上额度，后续制作可能产生额外费用。"));
+        const apply=button("确认调整，不启动制作",async()=>{
+          if(!agree.checked||requested!==revision||offer.project!==state.project_id||state.busy)return;
+          apply.disabled=true;agree.disabled=true;
+          preview.disabled=true;for(const input of Object.values(inputs))input.disabled=true;
+          try{
+            await api("confirm-budget-increase",{confirmation_id:offer.confirmation_id,confirmed:true});
+            toast("本项目额度已更新，尚未启动制作");await refresh();
+            if(panelType==="budget"&&offer.project===state.project_id)await openProjectBudget();
+          }catch(e){approval.replaceChildren(el("p",e.message,"notice"));}
+          finally{preview.disabled=false;for(const input of Object.values(inputs))input.disabled=false;}
+        },"primary");
+        apply.disabled=true;agree.onchange=()=>{apply.disabled=!agree.checked;};
+        const gaps=budgetGaps(report,offer.increase);
+        approval.append(el("h4","项目 "+offer.project),...budgetChanges(offer).map(line=>el("p",line)),
+          el("p",gaps.length?"调整后仍有缺口 · "+gaps.join("，"):"仍须按实际工作量逐项预留和审核。",gaps.length?"notice":"muted"),text,apply);
+      }catch(e){approval.replaceChildren(el("p",e.message,"notice"));}
+      finally{preview.disabled=false;}
+    });
+    edit.append(preview,approval);body.append(edit);
+  }catch(e){body.append(el("p",e.message,"notice"));}
+}
+async function openListeningReview(){
+  const body=$("panel-body");panelType="listening";$("panel-title").textContent="成片听审";
+  const back=button("返回任务详情",()=>{body.querySelector("audio")?.pause();showPanel("tasks");});
+  body.replaceChildren(back);
+  try{
+    const reply=await api("listening-review",{});
+    if(panelType!=="listening"||reply.project!==state.project_id)return;
+    const s=reply.speech,audio=el("audio");audio.controls=true;audio.preload="metadata";audio.src=reply.media;
+    body.append(el("p","待核对版本 · 未正式交付。播放成片混音，定位问题前一秒。"),audio);
+    const seek=at=>{audio.currentTime=Math.max(0,at-1);audio.play().catch(e=>toast(e.message));};
+    const labels={missing:"可能漏句",repeated:"可能重复",different_or_alignment_uncertain:"内容或时间待核对",alignment_uncertain:"时间对齐不确定",unverified:"未核验"};
+    const unresolved=s.reason==="submission_unknown";
+    body.append(el("p",unresolved?"请求结果未知，请先对账，不会自动重发。":`剩余识别额度 ${reply.remaining} 次。重做配音后会重新混音、核对和复审。`,"muted"));
+    if(!reply.remaining)body.append(el("p","识别额度不足时保留问题，请先检查声音核对设置。","notice"));
+    for(const line of s.lines.filter(l=>l.status!=="matched")){
+      const row=el("section",undefined,"director-status");
+      row.append(el("h3",`${line.line_id} · ${labels[line.status]||"待核对"}`),el("p",line.expected));
+      if(line.observed)row.append(el("p","识别结果 · "+line.observed,"muted"));
+      const actions=el("div",undefined,"panel-actions");
+      if(Number.isFinite(line.start))actions.append(button("试听 "+time(line.start),()=>seek(line.start)));
+      const redo=button("重做这句配音",async()=>{
+        if(state.busy||reply.project!==state.project_id)return;
+        audio.pause();closePanel();
+        await perform("regenerate-voice",{line_id:line.line_id,listening_source:s.source_job});
+      });
+      redo.disabled=unresolved||!reply.remaining||!!s.reason||dirty||formDirty;
+      actions.append(redo);row.append(actions);body.append(row);
+    }
+    for(const extra of s.unassigned_sentences||[])body.append(button("试听未对齐内容 "+time(extra.start),()=>seek(extra.start)));
+  }catch(e){body.append(el("p",e.message,"notice"));}
+}
+
 function renderTasks(){
   const body=$("panel-body");const retryFailed=body.querySelector("#retry-failed")?.checked||false,retryUnknown=body.querySelector("#retry-unknown")?.checked||false;body.replaceChildren();body.append(el("p",state.phase,"muted"));
   if(state.error)body.append(el("p",displayError(state.error),"notice"));
+  if(state.project_id&&!state.busy&&state.shots?.length&&state.production_strategy!=="manual"){
+    const actions=el("div",undefined,"panel-actions");
+    actions.append(button("查看本集预算",openProjectBudget));
+    if(state.director_current&&state.director?.speech_audit?.status==="needs_review"&&state.director.speech_audit.source_job)
+      actions.append(button("定位听审问题",openListeningReview));
+    body.append(actions);
+  }
   if(state.jobs.length){const table=el("table",undefined,"task-table"),head=el("tr");for(const text of ["任务","编号","状态","次数"])head.append(el("th",text));table.append(head);for(const j of state.jobs){const row=el("tr");const status=el("td",(j.previous?"上版 · ":"")+(states[j.state]||j.state));status.dataset.state=j.state;row.append(el("td",kinds[j.kind]||j.kind),el("td",j.id),status,el("td",String(j.attempts)));if(j.error)row.title=j.error;table.append(row);}body.append(table);}
   if(state.director){const d=state.director,b=d.budget;const block=el("section",undefined,"director-status");block.append(el("h3","Agent 当前制作"),el("p",`阶段：${directorStages[d.stage]||kinds[d.stage]||d.stage||"准备"} · 对象：${d.current_target||"整集"}`),el("p",d.current_decision?.reason||"等待下一项有效证据"));if(b)block.append(el("p",`预算已预留：模型 ${b.reserved.model}/${b.limits.max_model_calls} · GPU ${b.reserved.gpu}/${b.limits.max_gpu_tasks} · 返工 ${b.reserved.repair}/${b.limits.max_episode_repairs}`),el("p",`已提交：模型 ${b.submitted.model} · GPU ${b.submitted.gpu}。${b.estimated_cost===null?"未配置费用估算；实际费用以供应商账单为准。":`估算 ${b.estimated_cost}；实际计费尚未对账。`}`,"muted"));for(const p of d.remaining_problems||[])block.append(el("p",`${(p.objects||[]).join("、")}：${p.message}`));for(const p of d.exceptions||[])block.append(el("p",`${p.shot_id} · ${p.resolution||"残余异常"}`));body.insertBefore(block,body.children[1]||null);}
   if(state.director){if(state.director_current||state.human_reviews?.length)renderPendingQueue(body,state.director);renderDirectorProblem(body,state.director);renderRepairSummary(body,state.director);renderAuditStatus(body,state.director);}
@@ -401,7 +553,9 @@ $("timeline-ruler").onpointercancel=()=>{scrubTime=null;updateTimelineCursor();}
 $("timeline-ruler").onkeydown=event=>{let target=timelineTime(),step=event.shiftKey?1:.1;if(event.key==="ArrowLeft")target-=step;else if(event.key==="ArrowRight")target+=step;else if(event.key==="Home")target=0;else if(event.key==="End")target=timelineLayout.total;else return;event.preventDefault();seekTimeline(target).catch(e=>error(e.message));};
 $("empty-script").onclick=()=>state.shots.length?start():changeView("script");$("details").onclick=()=>showPanel("tasks");$("stop").onclick=()=>perform("stop",{},"已请求停止；正在执行的任务会保存结果");
 $("pause").onclick=()=>perform("pause",{},"已请求暂停；已提交任务会保存，继续制作时恢复");
-$("close-panel").onclick=closePanel;$("panel").addEventListener("close",()=>panelType="");
+$("close-panel").onclick=closePanel;$("panel").addEventListener("close",()=>{
+  $("panel-body").querySelector("audio")?.pause();panelType="";
+});
 $("dismiss-error").onclick=()=>{dismissedError=state?.error||"";$("error-banner").hidden=true;};
 $("error-details").onclick=()=>showPanel("tasks");
 $("open-output").onclick=()=>perform("open",{target:"output"});$("open-folder").onclick=()=>perform("open",{target:"folder"});
@@ -413,7 +567,7 @@ $("import").onclick=()=>$("file-input").click();$("file-input").onchange=async()
   if($("story-text").value.trim()&&!window.confirm("导入文件将替换当前剧本正文，继续吗？"))return;
   try{const content=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(",")[1]);reader.onerror=reject;reader.readAsDataURL(file);});const result=await api("import",{name:file.name,content});$("story-text").value=result.story;changedForm();toast("已导入 "+file.name);}catch(e){error(e.message);}finally{$("file-input").value="";}
 };
-document.addEventListener("keydown",e=>{if(e.ctrlKey&&e.key==="Enter"){e.preventDefault();start();}if(e.ctrlKey&&e.key.toLowerCase()==="o"){e.preventDefault();changeView("script");$("file-input").click();}});
+document.addEventListener("keydown",e=>{if($("panel").open)return;if(e.ctrlKey&&e.key==="Enter"){e.preventDefault();start();}if(e.ctrlKey&&e.key.toLowerCase()==="o"){e.preventDefault();changeView("script");$("file-input").click();}});
 let polling=false;
 async function poll(){if(polling)return;polling=true;try{await refresh();}catch(e){error("工作台连接中断，请重新打开窗口。未保存的文本仍保留在当前窗口。");}finally{polling=false;}}
 poll();setInterval(poll,1200);

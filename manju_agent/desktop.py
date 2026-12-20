@@ -280,7 +280,10 @@ class DesktopWorker:
                 return
             if self.action == "make":
                 self.phase("正在检查制作环境")
-                code, report = self.command(["doctor"], check=True)
+                check = ["doctor", "--for-production", "--strategy", self.project.production_strategy]
+                if self.project.plan_path:check.extend(["--plan",self.project.plan_path])
+                if self.project.static_only:check.append("--static-only")
+                code, report = self.command(check, check=True)
                 self.emit("checked", {"ok": code == 0, "report": report})
                 if code:
                     raise AgentError("制作环境尚未就绪，请按环境检查结果处理后再开始")

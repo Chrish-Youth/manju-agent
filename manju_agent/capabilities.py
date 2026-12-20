@@ -314,16 +314,8 @@ def precheck(d,*,static_only=False,keyframes_only=False):
     """
     p=d.p
     if p.simulated or p.validation_budget is not None:return
-    from .routes import paths
-    wanted=set()
-    casting=any(not i.reference_lock for i in d.plan.visual_identities)
-    if casting:wanted.add("text")
-    for shot in d.plan.shots:
-        wanted.add("reference" if shot.characters or shot.image_route=="reference" else "text")
-        if not static_only and not keyframes_only and shot.workflow_kind!="text_to_image":
-            wanted.add(shot.video_mode+("_fine" if d.production_settings.media.export_profile=="fine" else ""))
-            if shot.video_mode=="first_last":wanted.add("reference")
-            if d.production_settings.upscale.enabled:wanted.add("upscale")
+    from .routes import paths, required
+    wanted=required(d.plan,d.production_settings,static_only=static_only,keyframes_only=keyframes_only)
     registered=paths(d.production_settings);catalog=Catalog(p.root)
     for name in sorted(wanted):
         if name not in registered:fail("capability_workflow_missing","路线未登记",objects=[name])

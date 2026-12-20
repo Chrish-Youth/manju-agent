@@ -206,11 +206,11 @@ class Store:
         with self.lock, self.db:
             self.db.execute("INSERT INTO dependency_gates VALUES(?,?,?,?) ON CONFLICT(job_id,dependency) DO UPDATE SET sha256=excluded.sha256,token=excluded.token", (jid,dependency,sha256,token))
 
-    def reusable(self, jid: str, _seen=None) -> bool:
+    def reusable(self, jid: str, _seen=None, *, invalidate=True) -> bool:
         with self.lock:
-            return self._reusable_locked(jid,_seen)
+            return self._reusable_locked(jid,_seen,invalidate=invalidate)
 
-    def _reusable_locked(self,jid,_seen=None):
+    def _reusable_locked(self,jid,_seen=None,*,invalidate=True):
         seen = set() if _seen is None else set(_seen)
         if jid in seen:
             raise AgentError("任务依赖存在循环",code="dependency_cycle",category="input_constraint")
@@ -221,11 +221,11 @@ class Store:
         for asset in job["result"].get("files", []):
             path = Path(asset["path"])
             if not path.is_file() or file_hash(path) != asset["sha256"]:
-                self.update(jid, "planned", error="素材缺失或哈希改变，将重建")
+                if invalidate:self.update(jid, "planned", error="素材缺失或哈希改变，将重建")
                 return False
         for row in self.db.execute("SELECT dependency FROM dependencies WHERE job_id=?", (jid,)).fetchall():
-            if not self.reusable(row[0], seen):
-                self.update(jid,"planned",error="上游文件或要求改变，将重建")
+            if not self.reusable(row[0], seen, invalidate=invalidate):
+                if invalidate:self.update(jid,"planned",error="上游文件或要求改变，将重建")
                 return False
         for row in self.db.execute("SELECT * FROM dependency_gates WHERE job_id=?", (jid,)).fetchall():
             dep = self.get(row["dependency"])
@@ -233,20 +233,20 @@ class Store:
             if assessment and assessment.get('evidence',{}).get('human_review'):
                 from .human_review import valid_report
                 if not valid_report(assessment):
-                    self.update(jid,'planned',error='人工审核对应的文件或基准已经改变')
+                    if invalidate:self.update(jid,'planned',error='人工审核对应的文件或基准已经改变')
                     return False
             if (dep["result"]["files"][0]["sha256"] != row["sha256"]
                     or row["token"] and (not assessment or assessment["status"] not in {"passed","accepted_manual","accepted_agent","technical_passed","accepted_defective"} or assessment["binding"]["output_sha256"] != row["sha256"] or assessment["binding"]["job_id"]!=row["dependency"] or assessment["binding"]["input_hash"]!=dep["input_hash"] or digest(assessment["binding"])!=row["token"])):
-                self.update(jid,"planned",error="上游检查/采用失效，将重建")
+                if invalidate:self.update(jid,"planned",error="上游检查/采用失效，将重建")
                 return False
         return bool(job["result"].get("files"))
 
-    def reusable_payload(self, kind, payload, *, exclude=None):
+    def reusable_payload(self, kind, payload, *, exclude=None, invalidate=True):
         """Share immutable results between canvas and Agent identities."""
         with self.lock:
             rows = self.db.execute("SELECT job_id FROM jobs WHERE kind=? AND input_hash=? AND state='succeeded' ORDER BY updated DESC", (kind, digest(payload))).fetchall()
             for row in rows:
-                if row[0] != exclude and self.reusable(row[0]):
+                if row[0] != exclude and self.reusable(row[0], invalidate=invalidate):
                     return self.get(row[0])
         return None
 

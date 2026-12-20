@@ -59,23 +59,56 @@ def init(root: Path, import_local: bool):
     emit({"root": str(root), "config": str(root / "config.json"), "credentials": "API 地址、模型、密钥和音色留空，由用户填写"})
 
 
-def doctor(root, settings):
+def doctor(root, settings, *, for_production=False, plan=None, static_only=False, strategy=None):
     report = {"workspace": str(root), "aliyun": {"api_key_present": bool(os.environ.get(settings.aliyun.api_key_env)), "base_url_configured": bool(settings.aliyun.base_url), "llm_model_configured": bool(settings.aliyun.llm_model), "tts_model_configured": bool(settings.aliyun.tts_model), "voices_configured": bool(settings.aliyun.voices)}, "workflows": {}, "comfyui": {}}
     errors = []
     client = AliyunClient(settings.aliyun)
-    for task in ("story", "tts"):
+    planning=for_production and plan is None
+    strategy=strategy or (plan.production_strategy if plan else settings.autonomy.default_strategy)
+    if plan and plan.production_strategy!=strategy:
+        plan=plan.model_copy(update={"production_strategy":strategy})
+    keyframes_only=bool(plan and plan.character_lock_enabled and strategy=="manual")
+    dynamic=plan and not static_only and not keyframes_only and any(s.workflow_kind!="text_to_image" for s in plan.shots)
+    tasks=[]
+    if not for_production or planning or strategy!="manual" or dynamic:tasks.append("story")
+    if not for_production or (plan and plan.dialogue and not keyframes_only):tasks.append("tts")
+    if for_production and (strategy!="manual" or (plan and (settings.quality.enabled or settings.quality.video_enabled))):
+        tasks.append("quality")
+    if for_production and strategy!="manual" and plan and plan.dialogue and settings.quality.asr_model:
+        tasks.append("asr")
+    report["scope"]="planning" if planning else "active_routes" if for_production else "full"
+    report["required_services"]=tasks
+    for task in tasks:
         try:
-            client.ready(task)
+            if task=="quality":
+                if not settings.quality.vision_model:raise AgentError("当前制作路线缺少视觉模型")
+                client.ready(task,settings.quality.vision_model)
+            elif task=="asr":
+                client.ready("quality",settings.quality.asr_model)
+                client.websocket_base()
+            else:
+                client.ready(task)
+            if task=="tts" and plan:
+                from .tts import voice_for
+                if any(not voice_for(settings,plan,line) for line in plan.dialogue):
+                    raise AgentError("有对白角色尚未配置音色")
         except Exception as exc:
             errors.append(safe_error(exc))
     report["aliyun"]["configuration_valid"] = not errors
     report["aliyun"]["errors"] = list(dict.fromkeys(errors))
     report["aliyun"]["api_access_check"] = "not_performed_by_doctor"
+    if planning:
+        # The plan determines voice, image, video and finishing requirements.
+        # Production validates these again before casting or rendering.
+        emit(report)
+        return 2 if errors else 0
     comfy = ComfyClient(settings.comfyui, None)
-    from .routes import status as route_status
-    report["routes"]=route_status(root,settings,comfy)
+    from .routes import status as route_status, required
+    wanted=required(plan,settings,static_only=static_only,keyframes_only=keyframes_only) if for_production else None
+    report["routes"]=route_status(root,settings,comfy,required_routes=wanted)
     report["upscale"]={"enabled":settings.upscale.enabled, **report["routes"]["upscale"], "multiplier":settings.upscale.multiplier}
     for name, filename in (("image", settings.comfyui.image_workflow), ("video", settings.comfyui.video_workflow)):
+        if wanted is not None and ("text" if name=="image" else "first_frame") not in wanted:continue
         try:
             workflow = Workflow(settings.local_path(root, filename))
             report["workflows"][name] = {"registered": True, "nodes": len(workflow.graph), "hash": workflow.hash}
@@ -85,6 +118,11 @@ def doctor(root, settings):
         except Exception as exc:
             report["workflows"].setdefault(name, {"registered": False})
             report["workflows"][name].update(compatible=False, error=safe_error(exc))
+    if wanted is not None:
+        report["required_routes"]=sorted(wanted)
+        for route in wanted-{"text","first_frame"}:
+            info=report["routes"][route]
+            report["workflows"][route]={**info,"compatible":info["available"]}
     comfy.close()
     try:
         response = httpx.get(settings.comfyui.base_url.rstrip("/") + "/system_stats", timeout=3)
@@ -96,6 +134,7 @@ def doctor(root, settings):
     report["dashscope_version"] = importlib.metadata.version("dashscope")
     emit(report)
     aliyun_ok = all(report["aliyun"].get(k) for k in ("api_key_present", "base_url_configured", "llm_model_configured", "tts_model_configured", "voices_configured", "configuration_valid"))
+    if for_production:aliyun_ok=not errors
     return 0 if report["comfyui"].get("reachable") and aliyun_ok and all(w.get("compatible") for w in report["workflows"].values()) and all(report["media"].get(k) for k in ("subtitle_filter", "h264_encoder", "font_file_exists")) else 2
 
 
@@ -243,6 +282,35 @@ def export_existing(root, settings, args):
     store = Store(root / "data/state.db")
     try:
         revision = store.current(args.project)
+        plan=Plan.model_validate(read_json(Path(revision["path"])))
+        if plan.project_id!=args.project:
+            raise AgentError("导出版本和项目不匹配")
+        if plan.production_strategy!="manual":
+            from .character_lock import bind
+            from .delivery_audit import approved_export
+            from .director import status
+            report=status(store,args.project)
+            export=approved_export(store,settings,plan,report)
+            if not export:
+                raise AgentError("当前版本未通过交付校验，请先恢复制作并核对原有问题",
+                                 code="delivery_evidence_invalid",actions=["resume"])
+            bind(root,store,plan,strict=True)
+            # Re-encoding an adopted film could change its audio or pixels.
+            # Copy the exact verified export, including the original mix and sidecars.
+            destination=root/"projects"/args.project/"exports"/str(time.time_ns())
+            destination.mkdir(parents=True)
+            files=[]
+            for saved in export["result"]["files"]:
+                source=Path(saved["path"])
+                path=destination/source.name
+                shutil.copyfile(source,path)
+                copied=artifact(path)
+                if copied["sha256"]!=saved["sha256"]:
+                    raise AgentError("导出时素材发生变化，请重新核对",code="delivery_evidence_invalid")
+                files.append(copied)
+            emit({**export["result"],"path":files[0]["path"],"files":files,"source_job":export["job_id"],
+                  "result_state":report["result_state"],"speech_audit":report["speech_audit"]})
+            return
     finally:
         store.close()
     delivery = read_json(Path(revision["path"]).parent / "delivery.json")
@@ -255,7 +323,7 @@ def export_existing(root, settings, args):
     if (timeline["width"], timeline["height"], timeline["fps"]) != (s.width, s.height, s.fps):
         raise AgentError("尺寸或帧率改变，需要 render 重建规范化镜头")
     destination = root / "projects" / args.project / "exports" / str(time.time_ns())
-    emit(Media(s).export(timeline["clips"], timeline["dialogue"], destination, timeline["title"], preview=timeline["preview"], simulated=timeline["simulated"]))
+    emit(Media(s).export(timeline["clips"], timeline["dialogue"], destination, timeline["title"], preview=timeline["preview"], simulated=timeline["simulated"], max_seconds=settings.limits.max_project_seconds))
 
 
 def parser():
@@ -264,7 +332,11 @@ def parser():
     sub = p.add_subparsers(dest="command", required=True)
     cmd = sub.add_parser("init", help="创建空 API 配置，不覆盖已有配置")
     cmd.add_argument("--import-local", action="store_true", help="从已核对的本机 PNG 导入工作流")
-    sub.add_parser("doctor", help="只读诊断；不调用付费模型")
+    cmd=sub.add_parser("doctor", help="只读诊断；不调用付费模型")
+    cmd.add_argument("--for-production",action="store_true",help="按制作阶段检查实际使用的路线")
+    cmd.add_argument("--plan",type=Path)
+    cmd.add_argument("--static-only",action="store_true")
+    cmd.add_argument("--strategy",choices=("manual","casting_confirm","autonomous"))
     sub.add_parser("gui", help="打开中文桌面制作窗口")
     cmd = sub.add_parser("import-workflow", help="从已展开的 PNG 元数据登记工作流")
     cmd.add_argument("--png", type=Path, default=DEFAULT_PNG)
@@ -353,7 +425,9 @@ def main(argv=None):
             if args.width is not None:
                 settings.media = type(settings.media).model_validate(settings.media.model_dump() | {"width": args.width, "height": args.height})
         if args.command == "doctor":
-            return doctor(root, settings)
+            return doctor(root,settings,for_production=args.for_production,
+                          plan=Plan.model_validate(read_json(args.plan)) if args.plan else None,
+                          static_only=args.static_only,strategy=args.strategy)
         if args.command in ("status", "cancel"):
             store = Store(root / "data/state.db")
             try:

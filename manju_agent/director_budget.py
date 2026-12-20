@@ -3,12 +3,14 @@ import json
 import time
 import re
 from collections import Counter
-from .util import AgentError, canonical, digest
+from .util import AgentError, canonical, digest, read_json
 from .diagnostics import fail
+from .episode_limits import resource_estimate, enforce_resources
 
 
 def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_only=False,
-                       no_voice=False, simulated=False):
+                       no_voice=False, simulated=False, funding=None, voice_used=0, max_jobs=None,
+                       enforce=True):
     """Estimate this revision's base job slots, not paid calls or review outcomes.
 
     A retry of an existing job doesn't need a second slot. A changed input
@@ -37,8 +39,8 @@ def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_on
             needed.update({("upscale",sid), ("director_review",sid+"_upscale")})
     if not keyframes_only:
         needed.update({("export","film"), ("delivery_audit","film")})
-        if (not simulated and not no_voice and plan.dialogue and settings.quality.asr_model
-                and settings.quality.asr_max_calls):
+        # A local alignment or an unresolved check still needs a registry slot.
+        if not simulated and not no_voice and plan.dialogue and settings.quality.asr_model:
             needed.add(("speech_audit","film"))
 
     with store.lock:
@@ -70,7 +72,7 @@ def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_on
     possible.intersection_update(missing)
     missing.difference_update(possible)
     total = len(rows)+len(missing)
-    limit = settings.limits.max_jobs
+    limit = settings.limits.max_jobs if max_jobs is None else max_jobs
     kinds = Counter(kind for kind,_ in missing)
     estimate = {"revision":revision, "shots":len(plan.shots), "base_jobs":len(needed),
                 "registered":len(rows), "possible_review_reuse":len(possible), "additional_jobs":len(missing),
@@ -78,19 +80,36 @@ def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_on
                 "generation_tasks":sum(kinds[k] for k in ("image","end_frame","video","upscale")),
                 "visual_reviews":kinds["director_review"],
                 "estimated_jobs":total, "max_jobs":limit, "shortfall":max(0,total-limit)}
-    if missing and total>limit:
+    if funding is not None:
+        estimate.update(resource_estimate(store, settings, plan, needed - possible, funding,
+                        simulated=simulated, with_voice=not (no_voice or keyframes_only), voice_used=voice_used,
+                        static_only=static_only, keyframes_only=keyframes_only))
+    if enforce and missing and total>limit:
         fail("director_job_budget",
              f"本版 {len(plan.shots)} 镜预计需要 {total} 个任务（已登记 {len(rows)}，"
              f"预计新增 {len(missing)}），超过 limits.max_jobs 上限 {limit}，缺少 {total-limit} 个名额。"
              "请调整任务预算或分镜；额外补查和返工另计。",
              actions=["inspect_budget","edit_plan"], objects=[plan.project_id], evidence=estimate)
+    if enforce and funding is not None:
+        enforce_resources(estimate)
     return estimate
 
 
 class Budget:
-    def __init__(self, store, project, policy):
+    GRANT_SCHEMA = """CREATE TABLE IF NOT EXISTS director_budget_grants(
+        project TEXT, grant_id TEXT, record TEXT, at REAL, PRIMARY KEY(project,grant_id))"""
+
+    def __init__(self, store, project, policy, *, preview=False):
         self.store,self.project=store,project
         self.episode = None
+        self.preview = preview
+        if preview:
+            self.tables={r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            row=(store.db.execute("SELECT * FROM director_budgets WHERE project=?", (project,)).fetchone()
+                 if "director_budgets" in self.tables else None)
+            self.policy=json.loads(row["policy"]) if row else policy.model_dump()
+            self.started=row["started"] if row else None
+            return
         with store.lock,store.db:
             store.db.executescript("""
                 CREATE TABLE IF NOT EXISTS director_budgets(project TEXT PRIMARY KEY, policy TEXT, started REAL);
@@ -99,10 +118,14 @@ class Budget:
                     state TEXT, evidence TEXT, PRIMARY KEY(project,key));
                 CREATE TABLE IF NOT EXISTS director_runs(project TEXT PRIMARY KEY, report TEXT);
                 CREATE TABLE IF NOT EXISTS director_runtime(project TEXT PRIMARY KEY, elapsed REAL);
+                CREATE TABLE IF NOT EXISTS director_settlements(
+                    project TEXT, parent TEXT, decision TEXT, evidence TEXT, at REAL,
+                    PRIMARY KEY(project,parent), UNIQUE(project,decision));
                 CREATE TABLE IF NOT EXISTS director_decisions(
                     decision_id TEXT PRIMARY KEY, project TEXT, observation TEXT, proposal TEXT,
                     state TEXT, result TEXT, updated REAL);
             """)
+            store.db.execute(self.GRANT_SCHEMA)
             store.db.execute("INSERT OR IGNORE INTO director_budgets VALUES(?,?,?)",(project,canonical(policy.model_dump()),time.time()))
             store.db.execute("INSERT OR IGNORE INTO director_runtime VALUES(?,0)",(project,))
         row=store.db.execute("SELECT * FROM director_budgets WHERE project=?",(project,)).fetchone()
@@ -110,14 +133,92 @@ class Budget:
         self.tick=time.monotonic()
 
     def runtime(self):
+        if self.preview:
+            row=(self.store.db.execute("SELECT elapsed FROM director_runtime WHERE project=?",(self.project,)).fetchone()
+                 if "director_runtime" in self.tables else None)
+            return row[0] if row else 0
         with self.store.lock,self.store.db:
             now=time.monotonic();delta=max(0,now-self.tick);self.tick=now
             self.store.db.execute("UPDATE director_runtime SET elapsed=elapsed+? WHERE project=?",(delta,self.project))
             return self.store.db.execute("SELECT elapsed FROM director_runtime WHERE project=?",(self.project,)).fetchone()[0]
 
     def rows(self):
+        if self.preview and "director_reservations" not in self.tables:return []
         with self.store.lock:
             return [dict(r) for r in self.store.db.execute("SELECT * FROM director_reservations WHERE project=?",(self.project,))]
+
+    def grants(self):
+        if self.preview and "director_budget_grants" not in self.tables:return []
+        with self.store.lock:
+            rows=self.store.db.execute("SELECT record FROM director_budget_grants WHERE project=? ORDER BY rowid",
+                                       (self.project,)).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def effective_caps(self):
+        # Preserve the original policy used to identify decisions and their receipts.
+        caps=dict(self.policy)
+        for grant in self.grants():
+            caps.update(grant["approved"])
+        return caps
+
+    def job_limit(self, settings):
+        return self.effective_caps().get("max_jobs",settings.limits.max_jobs)
+
+    def settled(self):
+        if self.preview and "director_settlements" not in self.tables:return set()
+        with self.store.lock:
+            return {r[0] for r in self.store.db.execute(
+                """SELECT s.parent FROM director_settlements s
+                   JOIN director_reservations b ON b.project=s.project AND b.key=s.parent
+                   JOIN director_reservations c ON c.project=s.project AND c.parent=s.parent
+                      AND c.key=json_extract(s.evidence,'$.submitted')
+                   JOIN director_decisions d ON d.project=s.project AND d.decision_id=s.decision
+                   WHERE s.project=? AND b.parent IS NULL AND json_extract(b.costs,'$.model')=2
+                     AND c.state='submitted' AND json_extract(c.costs,'$.model')=1
+                     AND d.state='done' AND json_extract(d.proposal,'$.action')='adopt'
+                     AND json_extract(d.result,'$.assessment.token')=json_extract(s.evidence,'$.assessment')
+                     AND json_extract(s.evidence,'$.released_model')=1""", (self.project,))}
+
+    def settle_adoption(self, parent, decision, adopted, folder):
+        """Release only the unused decision of a completed two-call bundle."""
+        if not parent or self.preview:return
+        proof=folder/"program-decision.json"
+        if not proof.is_file():return
+        fixed=read_json(proof)
+        if (fixed.get("policy")!="validated-adoption-v1" or fixed.get("new_model_calls")!=0
+                or fixed.get("assessment")!=adopted["token"] or adopted["status"]!="accepted_agent"):
+            return
+        rid=adopted["evidence"]["review_job"]
+        with self.store.lock,self.store.db:
+            self.store.db.execute("BEGIN IMMEDIATE")
+            if parent in self.settled():return
+            row=self.store.db.execute("SELECT state,proposal,result FROM director_decisions WHERE project=? AND decision_id=?",
+                                      (self.project,decision)).fetchone()
+            if (not row or row["state"]!="done" or json.loads(row["proposal"])!=fixed["proposal"]
+                    or fixed["proposal"]["action"]!="adopt" or json.loads(row["result"]).get("assessment")!=adopted):
+                return
+            review=self.store.get(rid)
+            if (review["project_id"]!=self.project or review["kind"]!="director_review"
+                    or review["state"]!="succeeded" or review["payload"]["source_job"]!=adopted["binding"]["job_id"]
+                    or review["result"]["verdict"]["decision"]!="pass"):
+                return
+            rows=self.rows()
+            owner=next((r for r in rows if r["key"]==parent and r["parent"] is None),None)
+            children=[r for r in rows if r["parent"]==parent]
+            if (not owner or not parent.startswith("bundle:") or
+                    any(r["state"]!="submitted" for r in children)):return
+            model=[r for r in children if json.loads(r["costs"]).get("model")]
+            gpu=[r for r in children if json.loads(r["costs"]).get("gpu")]
+            if (json.loads(owner["costs"]) not in (self.bundle_costs(False),self.bundle_costs(True))
+                    or len(gpu)!=1 or not gpu[0]["key"].startswith("job:"+adopted["binding"]["job_id"]+":")
+                    or len(model)!=1
+                    or json.loads(model[0]["costs"])!={"model":1}
+                    or not model[0]["key"].startswith(f"job:{rid}:{review['attempts']}:")):
+                return
+            evidence={"review":rid,"submitted":model[0]["key"],"assessment":adopted["token"],
+                      "policy":fixed["policy"],"released_model":1,"operation_hash":digest(fixed)}
+            self.store.db.execute("INSERT INTO director_settlements VALUES(?,?,?,?,?)",
+                                  (self.project,parent,decision,canonical(evidence),time.time()))
 
     def snapshot(self):
         with self.store.lock:
@@ -126,14 +227,24 @@ class Budget:
     def _snapshot(self, rows, elapsed):
         roots=[r for r in rows if r["parent"] is None]
         used={k:sum(json.loads(r["costs"]).get(k,0) for r in roots) for k in ("model","gpu","repair")}
-        submitted={k:sum(json.loads(r["costs"]).get(k,0) for r in rows if r["state"]=="submitted" and (r["parent"] is not None or not any(c["parent"]==r["key"] for c in rows))) for k in ("model","gpu")}
+        gross=used.copy()
+        released=len(self.settled())
+        used["model"]-=released
+        limits=self.effective_caps()
+        parents={r["parent"] for r in rows if r["parent"] is not None}
+        submitted={k:sum(json.loads(r["costs"]).get(k,0) for r in rows if r["state"]=="submitted" and r["key"] not in parents) for k in ("model","gpu")}
         rate=self.policy.get("estimated_model_call_cost")
-        return {"reserved":used,"submitted":submitted,"limits":self.policy,
+        return {"reserved":used,"submitted":submitted,"limits":limits,
+                "gross_reserved":gross,"released_model":released,
+                "held":{k:used[k]-submitted[k] for k in submitted},
+                "remaining":{k:max(0,limits[cap]-used[k]) for k,cap in
+                             (("model","max_model_calls"),("gpu","max_gpu_tasks"),("repair","max_episode_repairs"))},
                 "elapsed_seconds":round(elapsed,2),
                 "estimated_cost":None if rate is None else round(used["model"]*rate,4),
                 "actual_supplier_cost":None,"billing":"supplier billing is not inferred from reservations"}
 
     def reserve(self,key,costs,*,parent=None,shot="",problem=""):
+        if self.preview:raise AgentError("预算预览不能派发请求")
         with self.store.lock,self.store.db:
             elapsed = self.runtime()
             self.store.db.execute("BEGIN IMMEDIATE")
@@ -142,7 +253,7 @@ class Budget:
     def _reserve_locked(self,key,costs,elapsed,*,parent=None,shot="",problem=""):
         """Called inside the reservation or strategy claim transaction. Never commit here."""
         shot=self.origin(shot)
-        if elapsed>self.policy["max_runtime_seconds"]:
+        if elapsed>self.effective_caps()["max_runtime_seconds"]:
             fail("director_runtime_budget","累计执行时间达到预算；暂停和关闭时间不计入",actions=["inspect_budget"],objects=[self.project])
         old=self.store.db.execute("SELECT * FROM director_reservations WHERE project=? AND key=?",(self.project,key)).fetchone()
         if old:
@@ -154,13 +265,14 @@ class Budget:
             owner=next((r for r in rows if r["key"]==parent),None)
             if not owner:fail("budget_parent_missing","缺少生成及复查的预留预算")
             allocated=json.loads(owner["costs"])
+            if parent in self.settled():allocated["model"]-=1
             consumed={k:sum(json.loads(r["costs"]).get(k,0) for r in rows if r["parent"]==parent) for k in costs}
             if any(consumed[k]+v>allocated.get(k,0) for k,v in costs.items()):
                 fail("budget_bundle_exhausted","预留的候选复查预算已用尽",objects=[shot],evidence={"key":key,"parent":parent,"allocated":allocated,"consumed":consumed})
         else:
             snapshot=self._snapshot(rows,elapsed)
             used=snapshot["reserved"]
-            caps={"model":self.policy["max_model_calls"],"gpu":self.policy["max_gpu_tasks"],"repair":self.policy["max_episode_repairs"]}
+            caps={"model":snapshot["limits"]["max_model_calls"],"gpu":snapshot["limits"]["max_gpu_tasks"],"repair":self.policy["max_episode_repairs"]}
             if any(used[k]+v>caps[k] for k,v in costs.items()):
                 fail("director_budget_exhausted","整集累计调用或返工预算不足",objects=[self.project,shot],actions=["inspect_budget"],evidence=snapshot)
             if costs.get("repair"):
@@ -188,10 +300,24 @@ class Budget:
     def bundle(self,operation,*,repair=False,shot="",problem=""):
         return self.reserve(self.bundle_key(operation),self.bundle_costs(repair),shot=shot,problem=problem)
 
-    def check_episode(self, settings, plan, **options):
-        estimate = check_episode_jobs(self.store,settings,plan,**options)
+    def check_episode(self, settings, plan, *, voice_used=0, **options):
+        options["max_jobs"]=self.job_limit(settings)
+        estimate = check_episode_jobs(self.store,settings,plan,**options, funding=self.snapshot(),
+                                      voice_used=voice_used)
         self.episode = (settings,plan,options)
         return estimate
+
+    def bind_revision(self, plan):
+        """Move an admitted shot list to its cast-bound revision.
+
+        Binding creates a new job registry, not a second production request.
+        The episode estimate stays tied to its admission snapshot. All calls
+        (including any extra casting decisions) consume the live ledger.
+        """
+        settings, _, options = self.episode
+        jobs = check_episode_jobs(self.store, settings, plan, **options)
+        self.episode = (settings, plan, options)
+        return jobs
 
     @staticmethod
     def semantic_key(shot, input_hash):
@@ -216,11 +342,12 @@ class Budget:
         if origin == "export":
             extra.update(export=1,delivery_audit=1,segment_reviews=len(plan.shots))
             if (not options.get("simulated") and not options.get("no_voice") and plan.dialogue
-                    and settings.quality.asr_model and settings.quality.asr_max_calls):
+                    and settings.quality.asr_model):
                 extra["speech_audit"]=1
         # Parallel shots can reserve before either worker registers the jobs.
         # Use the high-water mark, never add registered slots a second time.
-        scope = digest([estimate["revision"], options])
+        # An allowance change cannot reset the revision's high-water mark.
+        scope = digest([estimate["revision"], {k:v for k,v in options.items() if k!="max_jobs"}])
         prior = self.store.db.execute(
             "SELECT max(json_extract(evidence,'$.forecast.estimated_jobs')) FROM director_reservations "
             "WHERE project=? AND json_extract(evidence,'$.forecast.scope')=?",(self.project,scope)).fetchone()[0]

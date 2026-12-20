@@ -98,6 +98,13 @@ dialog{background:#20262f;border:1px solid #505b6b;border-radius:10px;color:var(
 .selected-dialogue{padding:18px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .settings-group{max-width:820px;padding:4px 2px 28px;margin-bottom:26px;border-bottom:1px solid var(--line)}
 .settings-group h2{font-size:19px}
+#panel-body .budget-field{display:grid;grid-template-columns:1fr minmax(110px,38%);align-items:center;gap:12px;margin:12px 0}
+#panel-body .budget-field input{width:100%;min-width:0}
+#panel-body .director-status .check{display:flex;gap:8px;align-items:flex-start;margin:14px 0;line-height:1.6}
+#panel-body .director-status .check input{width:auto;flex:none;margin-top:5px;accent-color:var(--accent)}
+#panel-body .director-status summary{cursor:pointer;font-weight:600}
+#panel-body audio{display:block;width:100%;margin:12px 0}
+#panel-body .director-status p{overflow-wrap:anywhere}
 .settings-group>div:first-child>p{font-size:13px;margin:8px 0 22px;line-height:1.8}
 .setting-field{display:flex;flex-direction:column;gap:9px;margin-bottom:20px;font-size:14px;min-width:0}
 .setting-field input,.setting-field textarea{font-size:14px;min-height:42px}

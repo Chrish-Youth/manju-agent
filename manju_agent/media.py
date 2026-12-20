@@ -160,7 +160,10 @@ class Media:
             result["files"].append(artifact(native))
         return result
 
-    def export(self, clips: list[dict], dialogues: list[dict], destination: Path, title: str, preview=False, simulated=False, quality=None, tracks=(), review=None):
+    def export(self, clips: list[dict], dialogues: list[dict], destination: Path, title: str, preview=False, simulated=False, quality=None, tracks=(), review=None, max_seconds=None):
+        if max_seconds is not None:
+            from .episode_limits import check_duration
+            check_duration(max_seconds, clips)
         destination.mkdir(parents=True, exist_ok=True)
         s = self.settings
         total = sum(c["duration"] for c in clips)
@@ -220,6 +223,8 @@ class Media:
         # Use a relative subtitle path to avoid Windows drive-colon escaping in filters.
         self.run(["-v", "error", "-i", str(video), "-i", str(mix), "-vf", "ass=subtitles.ass", "-map", "0:v:0", "-map", "1:a:0", "-t", str(total), "-c:v", "libx264", "-preset", "slow" if s.export_profile=="fine" else "veryfast", "-crf", "18" if s.export_profile=="fine" else "24", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output.name], cwd=destination)
         info = self.probe_video(output)
+        if max_seconds is not None:
+            check_duration(max_seconds, clips, measured=info["duration"])
         if abs(info["duration"] - total) > 2 / s.fps:
             raise AgentError("成片时长与时间线不一致")
         timeline = destination / "timeline.json"
@@ -232,7 +237,7 @@ class Media:
             write_json(qa, {"video_decodable": True, "duration": info["duration"], "review_only": True, "adopted": False, "quality_status":"needs_review", "speech_content_review":"not_performed", "lip_sync":"not_performed", "simulated":simulated})
             write_json(timeline, {"title":title, "duration":total, "clips":clips, "dialogue":dialogues, "review_only":True, "adopted":False})
         files = [output, audio, Path(buses["ambience"]),Path(buses["music"]),mix,ass, srt, timeline, qa,text_manifest]
-        return {"path": str(output.resolve()), "duration": total, "preview": preview, "simulated": simulated, "files": [artifact(p) for p in files]}
+        return {"path": str(output.resolve()), "duration": total, "encoded_duration": info["duration"], "preview": preview, "simulated": simulated, "files": [artifact(p) for p in files]}
 
     def write_ass(self, path, lines, total, preview, simulated):
         s = self.settings

@@ -27,9 +27,10 @@ class DesktopBridge:
                 os.startfile(str(file))
         elif target in ("output", "folder"):
             with self.app.lock:
-                if not self.app.project or not self.app.project.output_path:
-                    raise AgentError("成片尚未生成")
-                file = self.app._owned(self.app.project.output_path)
+                current=self.app.snapshot().get("output")
+                if not current:
+                    raise AgentError("当前版本尚未完成交付校验")
+                file = self.app._owned(self.app.media[current.removeprefix("/media/")])
                 if not file.is_file():
                     raise AgentError("成片已移动或删除")
                 os.startfile(str(file if target == "output" else file.parent))

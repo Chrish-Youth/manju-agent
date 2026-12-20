@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from manju_agent.demo import demo_plan
 from manju_agent.engine import Production
-from manju_agent.media import artifact
+from manju_agent.media import Media, artifact
 from manju_agent.models import QualitySettings, Settings, ShotCharacter
 from manju_agent.quality import Verdict, technical_review
 from manju_agent.util import AgentError, UnknownSubmission, digest, read_json, write_json
@@ -54,14 +54,11 @@ class Harness:
         return {"status_code": 200, "request_id": "fixture-review", "usage": {"input_tokens": 12}, "output": {"choices": [{"finish_reason": "stop", "message": {"content": [{"text": text}]}}]}}
 
     def clip(self, source, target, duration, *args):
-        target.write_bytes(source.read_bytes())
-        return {"path": str(target), "duration": duration, "files": [artifact(target)]}
+        return Media.make_clip(self.p.media, source, target, duration, *args)
 
     def export(self, clips, dialogue, directory, title, **kwargs):
         self.exports.append(kwargs)
-        path = directory / "final.mp4"
-        path.write_bytes(b"isolated-export")
-        return {"path": str(path), "duration": sum(c["duration"] for c in clips), "files": [artifact(path)]}
+        return Media.export(self.p.media, clips, dialogue, directory, title, **kwargs)
 
     def run(self, **kwargs):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -75,6 +72,20 @@ class Harness:
 
 
 class QualityTests(unittest.TestCase):
+    def test_legacy_export_duration_field_cannot_authorize_invalid_media(self):
+        with temporary_workspace() as folder, contextlib.closing(Harness(Path(folder), [PASS, PASS, PASS])) as h:
+
+            def broken(clips, dialogue, directory, title, **kwargs):
+                path = directory / "final.mp4"
+                path.write_bytes(b"isolated-export")
+                return {"path": str(path), "duration": sum(c["duration"] for c in clips),
+                        "files": [artifact(path)]}
+
+            h.p.media.export = broken
+            with self.assertRaisesRegex(AgentError, "FFmpeg|视频"):
+                h.run()
+            self.assertFalse(list((h.root / "projects").rglob("delivery.json")))
+
     def test_configuration_and_verdict_reject_unsafe_or_contradictory_data(self):
         with self.assertRaises(ValidationError):
             QualitySettings(enabled=True)

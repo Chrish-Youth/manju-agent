@@ -1,5 +1,7 @@
 """Optional DashScope Recognition content audit, with durable request markers."""
-import json
+import asyncio
+import tempfile
+import time
 import math
 import os
 import re
@@ -8,6 +10,7 @@ from .util import AgentError,UnknownSubmission,read_json,write_json,digest,file_
 from .media import artifact
 
 VERSION="speech-audit-v2"
+PCM_POLICY="final-mono-s16le-16000-v1"
 
 def normalize(text):return re.sub(r"[^\w\u4e00-\u9fff]","",text).lower()
 
@@ -66,6 +69,26 @@ def recognition_jobs(p,project):
     with p.store.lock:
         return [dict(r) for r in p.store.db.execute("SELECT job_id,attempts FROM jobs WHERE project_id=? AND kind='speech_audit' ORDER BY updated DESC",(project,)).fetchall()]
 
+
+def local_alignment(p, job_id, marker):
+    """Only validated copies of an existing response are free of ASR charges."""
+    if not marker.is_file():
+        return False
+    try:
+        record=read_json(marker)
+        if record.get("state")!="cached_response":
+            return False
+        source=record["cache_source"]
+        job=p.store.get(job_id)
+        files={Path(f["path"]):f["sha256"] for f in (job["result"] or {}).get("files",[])}
+        raw=marker.with_name("provider-result.json")
+        return (job["state"]=="succeeded" and files.get(marker)==file_hash(marker)
+                and files.get(raw)==source["sha256"]==file_hash(raw)
+                and source["path"]!=str(raw))
+    except (OSError,ValueError,KeyError,TypeError,AttributeError):
+        return False
+
+
 def recognition_attempts(p,project):
     count=0
     for row in recognition_jobs(p,project):
@@ -73,58 +96,155 @@ def recognition_attempts(p,project):
             marker=p.root/"projects"/project/"assets"/row["job_id"]/f"attempt-{attempt}"/"request.json"
             # Missing historical markers are conservatively counted. A local
             # re-alignment of an existing receipt is explicitly not a request.
-            if marker.is_file() and read_json(marker).get("state")=="cached_response":continue
+            if local_alignment(p,row["job_id"],marker):continue
             count+=1
     return count
 
+def dialogue_key(lines):
+    # Paths to local stems can change when identical sound is remixed.
+    return digest([{k:line.get(k) for k in ("line_id","speaker_id","text","start","end")} for line in lines])
+
+
+def pending_report(reason, jid, sha, dialogue, *, previous=None):
+    result = {"status":"needs_review", "reason":reason, "source_job":jid,
+              "source_sha256":sha, "lip_sync":"not_checked",
+              "lines":[{"line_id":line["line_id"],"expected":line["text"],"start":line["start"],
+                        "end":line["end"],"status":"unverified"} for line in dialogue]}
+    if previous:
+        result["previous_job"]=previous["job_id"]
+    return result
+
+
+def receipt_for(p, jobs, payload, audio_sha=None):
+    """Legacy receipts need the original export. Cross-export reuse needs exact PCM."""
+    for previous in jobs:
+        old=previous["payload"]
+        if (old.get("model")!=payload["model"] or old.get("endpoint")!=payload["endpoint"]
+                or dialogue_key(old["dialogue"])!=dialogue_key(payload["dialogue"])):
+            continue
+        same_export=all(old.get(k)==payload[k] for k in ("source_job","source_sha256","dialogue"))
+        if not same_export and not audio_sha:
+            continue
+        if not p.store.reusable(previous["job_id"],invalidate=False):
+            continue
+        saved=previous["result"]
+        raw=next((f for f in saved["files"] if Path(f["path"]).name=="provider-result.json"),None)
+        marker=next((f for f in saved["files"] if Path(f["path"]).name=="request.json"),None)
+        if not raw or not marker:
+            continue
+        recorded=read_json(Path(marker["path"]))
+        bound=recorded.get("audio_sha256")
+        if not same_export:
+            report=saved.get("report",{})
+            if (old.get("pcm_policy")!=PCM_POLICY or old.get("policy")!=VERSION
+                    or bound!=audio_sha or report.get("audio_sha256")!=audio_sha
+                    or recorded.get("source_sha256")!=old["source_sha256"]
+                    or recorded.get("dialogue_hash")!=dialogue_key(payload["dialogue"])
+                    or recorded.get("model")!=payload["model"]
+                    or report.get("source_job")!=old["source_job"]):
+                continue
+        return {**raw,"audio_sha256":bound,"job_id":previous["job_id"]}
+    return None
+
+
+def verified_delivery(store, export, speech, *, configured):
+    """Historical deliveries without required evidence must be reviewed again."""
+    dialogue=export["payload"].get("dialogue")
+    if not dialogue:
+        return True
+    if not configured:
+        return speech.get("status")=="not_checked" and speech.get("reason")=="model_not_configured"
+    if (speech.get("status")!="matched" or speech.get("source_job")!=export["job_id"]
+            or not speech.get("audit_job") or speech.get("policy")!=VERSION):
+        return False
+    try:
+        job=store.get(speech["audit_job"])
+        return (job["project_id"]==export["project_id"] and job["kind"]=="speech_audit"
+                and job["payload"].get("source_job")==export["job_id"]
+                and job["payload"].get("source_sha256")==export["result"]["files"][0]["sha256"]
+                and job["payload"].get("dialogue")==dialogue
+                and job["payload"].get("pcm_policy")==PCM_POLICY
+                and store.reusable(job["job_id"],invalidate=False)
+                and job["result"]["report"]==speech)
+    except (AgentError,KeyError,TypeError,IndexError):
+        return False
+
+
 async def run(d,jid,result,dialogue,*,provider=None):
     p=d.p;q=d.production_settings.quality
-    reason="model_not_configured" if not q.asr_model else "no_recognition_budget" if q.asr_max_calls==0 else "no_external_dialogue" if not dialogue else "simulation_provider_not_configured" if p.simulated and provider is None else None
-    if reason:return {"status":"not_checked","reason":reason,"lip_sync":"not_checked"}
-    payload={"source_job":jid,"source_sha256":file_hash(Path(result["path"])),"dialogue":dialogue,"model":q.asr_model,"endpoint":p.aliyun.websocket_base() if provider is None else "injected","policy":VERSION}
-    aid=p.ensure(d.plan.project_id,d.report["snapshot_hash"][:20],"speech_audit","film",payload,[jid])
-    cached=None
-    if not p.store.reusable(aid):
-        # Alignment policy changes invalidate the verdict, not the authentic
-        # recognizer receipt for the same audio/model/endpoint and dialogue.
-        basis={k:v for k,v in payload.items() if k!="policy"}
-        for row in recognition_jobs(p,d.plan.project_id):
-            if row["job_id"]==aid:continue
-            previous=p.store.get(row["job_id"])
-            if {k:v for k,v in previous["payload"].items() if k!="policy"}!=basis or not p.store.reusable(previous["job_id"]):continue
-            cached=next((f for f in previous["result"]["files"] if Path(f["path"]).name=="provider-result.json"),None)
-            if cached:break
-    if not cached and not p.store.reusable(aid) and recognition_attempts(p,d.plan.project_id)>=q.asr_max_calls:return {"status":"not_checked","reason":"project_recognition_cap_reached","lip_sync":"not_checked"}
-    def handler(directory):
-        saved=directory/"provider-result.json";marker=directory/"request.json"
-        if saved.is_file():response=read_json(saved)
-        elif cached:
-            path=Path(cached["path"])
-            if file_hash(path)!=cached["sha256"]:raise AgentError("既有识别回执发生变化，未重新调用服务")
-            response=read_json(path)
-            write_json(saved,response)
-            write_json(marker,{"source_sha256":payload["source_sha256"],"model":q.asr_model,"state":"cached_response","cache_source":cached})
-        else:
-            if marker.is_file():raise UnknownSubmission("识别已发出而响应未落盘，先对账；不自动重发")
-            pcm=directory/"final-audio.pcm"
-            p.media.run(["-v","error","-i",result["path"],"-map","0:a:0","-vn","-ar","16000","-ac","1","-f","s16le",str(pcm)])
-            key="asr:"+aid+":"+str(p.store.get(aid)["attempts"])
-            # Reserve both budgets before creating the dispatch marker.
-            d.budget.reserve(key,{"model":1})
-            if p.validation_budget:p.validation_budget.claim(key,"asr")
-            write_json(marker,{"source_sha256":payload["source_sha256"],"model":q.asr_model,"state":"submitting"})
-            import time
-            started=time.monotonic()
-            try:
-                response=provider(pcm) if provider else recognize(p.aliyun,q.asr_model,pcm)
+    project=d.plan.project_id
+    if not dialogue:
+        return {"status":"not_checked","reason":"no_external_dialogue","lip_sync":"not_checked"}
+    sha=file_hash(Path(result["path"]))
+    jobs=[p.store.get(row["job_id"]) for row in recognition_jobs(p,project)]
+    unknown=next((j for j in jobs if j["attempts"] and j["state"] in
+                  {"unknown","submitting","running","queued","validating"}),None)
+    if unknown:
+        return pending_report("submission_unknown",jid,sha,dialogue,previous=unknown)
+    latest=jobs[0] if jobs else None
+    if not q.asr_model:
+        if latest and (not p.store.reusable(latest["job_id"],invalidate=False) or
+                       latest["result"].get("report",{}).get("status")!="matched"):
+            return pending_report("unresolved_prior_review",jid,sha,dialogue,previous=latest)
+        return {"status":"not_checked","reason":"model_not_configured","lip_sync":"not_checked"}
+    if p.simulated and provider is None:
+        return pending_report("simulation_provider_not_configured",jid,sha,dialogue)
+    payload={"source_job":jid,"source_sha256":sha,"dialogue":dialogue,"model":q.asr_model,
+             "endpoint":p.aliyun.websocket_base() if provider is None else "injected",
+             "policy":VERSION,"pcm_policy":PCM_POLICY}
+    aid=p.ensure(project,d.report["snapshot_hash"][:20],"speech_audit","film",payload,[jid])
+    if p.store.reusable(aid):
+        return p.store.get(aid)["result"]["report"]
+    # An exact same-export receipt also works for older versions with no PCM hash.
+    cached=receipt_for(p,jobs,payload)
+    with tempfile.TemporaryDirectory(dir=p.root/"data") as folder:
+        pcm=Path(folder)/"final-audio.pcm"
+        audio_sha=cached["audio_sha256"] if cached else None
+        if not cached:
+            await asyncio.to_thread(p.media.run,["-v","error","-i",result["path"],"-map","0:a:0",
+                                                            "-vn","-ar","16000","-ac","1","-f","s16le",str(pcm)])
+            if not pcm.stat().st_size or file_hash(Path(result["path"]))!=sha:
+                raise AgentError("语音核对输入为空或成片发生变化，未发出识别请求")
+            audio_sha=file_hash(pcm)
+            cached=receipt_for(p,jobs,payload,audio_sha)
+        if not cached and recognition_attempts(p,project)>=q.asr_max_calls:
+            return pending_report("project_recognition_cap_reached" if q.asr_max_calls else "no_recognition_budget",
+                                  jid,sha,dialogue,previous=latest)
+
+        def handler(directory):
+            saved=directory/"provider-result.json";marker=directory/"request.json"
+            binding={"source_sha256":sha,"audio_sha256":audio_sha,"model":q.asr_model,
+                     "dialogue_hash":dialogue_key(dialogue)}
+            if cached:
+                path=Path(cached["path"])
+                if file_hash(path)!=cached["sha256"]:raise AgentError("既有识别回执发生变化，未重新调用服务")
+                response=read_json(path)
                 write_json(saved,response)
-            except Exception as exc:
-                if p.validation_budget:p.validation_budget.finish(key,state="unknown",elapsed=time.monotonic()-started,evidence={"error_type":type(exc).__name__})
-                raise UnknownSubmission("语音识别响应未知，保留提交标记，先对账") from exc
-            d.budget.submitted(key,{"request_id":response.get("request_id"),"usage":response.get("usage"),"simulated":provider is not None})
-            if p.validation_budget:p.validation_budget.finish(key,state="succeeded",elapsed=time.monotonic()-started,evidence={"request_id":response.get("request_id")})
-        report=compare(dialogue,response["sentences"]);report.update(model=q.asr_model,request_id=response.get("request_id"),provider="injected" if provider else "dashscope_recognition",source_sha256=payload["source_sha256"])
-        path=directory/"speech-audit.json";write_json(path,report)
-        return {"path":str(path),"report":report,"files":[artifact(path),artifact(saved),artifact(marker)]}
-    audited=await p.execute(aid,handler,p.api_slots,external="asr")
-    return audited["report"]
+                write_json(marker,{**binding,"state":"cached_response","cache_source":cached})
+            else:
+                if marker.is_file() or saved.is_file():
+                    raise UnknownSubmission("识别已发出，先核对已有回执，不自动重发")
+                key="asr:"+aid+":"+str(p.store.get(aid)["attempts"])
+                if not p.director:
+                    d.budget.reserve(key,{"model":1})
+                if p.validation_budget:p.validation_budget.claim(key,"asr")
+                write_json(marker,{**binding,"state":"submitting"})
+                started=time.monotonic()
+                try:
+                    response=provider(pcm) if provider else recognize(p.aliyun,q.asr_model,pcm)
+                    write_json(saved,response)
+                except Exception as exc:
+                    if p.validation_budget:p.validation_budget.finish(key,state="unknown",elapsed=time.monotonic()-started,evidence={"error_type":type(exc).__name__})
+                    raise UnknownSubmission("语音识别响应未知，保留提交标记，先对账") from exc
+                d.budget.submitted(key,{"request_id":response.get("request_id"),"usage":response.get("usage"),"simulated":provider is not None})
+                if p.validation_budget:p.validation_budget.finish(key,state="succeeded",elapsed=time.monotonic()-started,evidence={"request_id":response.get("request_id")})
+            report=compare(dialogue,response["sentences"])
+            for item,line in zip(report["lines"],dialogue):
+                item.update(start=line["start"],end=line["end"])
+            report.update(**binding,source_job=jid,audit_job=aid,request_id=response.get("request_id"),
+                          provider="injected" if provider else "dashscope_recognition",
+                          reused_from=cached["job_id"] if cached else None)
+            path=directory/"speech-audit.json";write_json(path,report)
+            return {"path":str(path),"report":report,"files":[artifact(path),artifact(saved),artifact(marker)]}
+        audited=await p.execute(aid,handler,p.api_slots,external=None if cached else "asr")
+        return audited["report"]

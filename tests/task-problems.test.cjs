@@ -20,6 +20,33 @@ function desk(){
   return {nodes,ctx,render(d,routes={}){const body=new Element('div');ctx.fixture={d,routes,body};vm.runInContext('state={director:fixture.d,routes:fixture.routes};renderDirectorProblem(fixture.body,fixture.d)',ctx);return body;}};
 }
 
+test('episode preview distinguishes remaining slots, shortfalls and settled reservations',()=>{
+  const {ctx}=desk();
+  ctx.fixture={estimate:{estimated_jobs:187,max_jobs:150,shortfall:37,model_calls:130,model_shortfall:23,
+    gpu_tasks:42,gpu_shortfall:0,remaining:{model:107,gpu:60},tts_characters:200,tts_used:0,tts_limit:450,
+    tts_shortfall:0,tts_reused:['l1'],tts_receipts:[],model_breakdown:{casting:10,visual:96,writing:0,tts:24,asr:0},pending_casting:10},
+    budget:{gross_reserved:{model:14},released_model:5,submitted:{model:9,gpu:5},held:{model:0,gpu:0},
+      remaining:{repair:3},elapsed_seconds:20,limits:{max_runtime_seconds:200}}};
+  const text=vm.runInContext('budgetFacts(fixture)',ctx).text();
+  assert.match(text,/187\s+150\s+37/);assert.match(text,/130\s+107\s+23/);
+  assert.match(text,/预留 14.*核销未用名额 5.*提交 9/);
+  assert.doesNotMatch(text,/NaN|undefined/);
+  assert.deepEqual(Array.from(vm.runInContext('budgetGaps(fixture,{max_jobs:37,max_model_calls:20})',ctx)),['项目模型调用缺 3']);
+  const changes=vm.runInContext('budgetChanges({approved:{max_jobs:157},previous:{max_jobs:150},increase:{max_jobs:7}})',ctx);
+  assert.equal(changes[0],'本版任务数 150 → 157（增加 7）');
+});
+test('listening status distinguishes disabled recognition, unknown and exhausted requests',()=>{
+  const {ctx}=desk();
+  for(const [reason,label] of [['submission_unknown','需先对账'],['project_recognition_cap_reached','次数已用完'],
+    ['model_not_configured','未配置语音识别'],['unresolved_prior_review','仍未解决'],['no_recognition_budget','未授权']]){
+    ctx.fixture={body:new Element('section'),speech:{reason,status:reason==='model_not_configured'?'not_checked':'needs_review'}};
+    ctx.fixture.body.querySelector=()=>null;
+    ctx.fixture.body.insertBefore=(item,ref)=>{assert.equal(ref,null);ctx.fixture.body.append(item);};
+    vm.runInContext('renderAuditStatus(fixture.body,{speech_audit:fixture.speech})',ctx);
+    assert.ok(ctx.fixture.body.text().includes(label));
+    assert.ok(!ctx.fixture.body.text().includes('时间线匹配'));
+  }
+});
 test('repair statistics distinguish verified results from outstanding work and manual intervention',()=>{
   const app=desk(),body=new Element('div');
   app.ctx.example={body,d:{job_estimate:{estimated_jobs:29,max_jobs:150},

@@ -10,6 +10,58 @@ from .media import artifact
 VERSION="delivery-audit-v1"
 
 
+def approved_export(store, settings, plan, director):
+    """Resolve the approved artifact, never a loose historical delivery path."""
+    from .director import matches_snapshot
+    from .episode_limits import check_duration
+    from .judgment import validate_adoption
+    from .speech_audit import verified_delivery
+    if (not matches_snapshot(store,settings,plan,director)
+            or director.get("result_state") not in {"delivered","delivered_with_defects"}):
+        return None
+    try:
+        jid=director["delivery_job"]
+        export=store.get(jid)
+        if (export["kind"]!="export" or export["project_id"]!=plan.project_id
+                or export["payload"]["snapshot_hash"]!=director["snapshot_hash"]
+                or not store.reusable(jid,invalidate=False)):
+            return None
+        result=export["result"]
+        sha=result["files"][0]["sha256"]
+        if (result["path"]!=result["files"][0]["path"] or plan.dialogue and result.get("preview")
+                or not verified_delivery(store,export,director.get("speech_audit",{}),
+                                         configured=bool(settings.quality.asr_model))):
+            return None
+        audit=director["delivery"]["delivery_audit"]
+        evidence=audit["report"]
+        if (evidence.get("version")!=VERSION or evidence.get("status") not in {"technical_passed","needs_review"}
+                or evidence["errors"] or evidence["inputs"][0]["sha256"]!=sha
+                or artifact(Path(audit["path"]))["sha256"]!=audit["files"][0]["sha256"]
+                or read_json(Path(audit["path"]))!=evidence):
+            return None
+        clips=[dict(c,shot_id=s.shot_id) for c,s in zip(export["payload"]["clips"],plan.shots,strict=True)]
+        check_duration(settings.limits.max_project_seconds,clips)
+        check_duration(settings.limits.max_project_seconds,clips,measured=evidence["metrics"]["duration"])
+        for shot in plan.shots:
+            selection=director["stage_results"][shot.shot_id]["export"]
+            accepted=store.assessment(selection["assessment"])
+            if (selection.get("job_id")!=jid or selection.get("sha256")!=sha or not accepted
+                    or accepted["status"] not in {"accepted_agent","accepted_manual","accepted_defective"}):
+                return None
+            # All segments share one verified export. Recheck their individual
+            # bindings without hashing the whole film again for each shot.
+            binding=accepted["binding"]
+            if (binding["job_id"]!=jid or binding["output_sha256"]!=sha
+                    or binding["input_hash"]!=export["input_hash"] or digest(binding)!=selection["assessment"]):
+                return None
+            if accepted["status"]=="accepted_manual" and not accepted.get("evidence",{}).get("human_review"):
+                return None
+            validate_adoption(accepted,automatic=accepted["status"]=="accepted_agent")
+        return export
+    except (AgentError,OSError,ValueError,TypeError,KeyError,IndexError):
+        return None
+
+
 def timelines(plan,timeline,*,no_voice=False):
     errors=[];warnings=[];clips=timeline["clips"];lines=timeline["dialogue"]
     expected=[s.shot_id for s in plan.shots];actual=[c["shot_id"] for c in clips]

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import os
 import time
 from pathlib import Path
@@ -20,7 +19,8 @@ from .h3 import timing, rules, reference_labels, rewrite,REWRITER_VERSION
 from .video_quality import VideoQuality
 from .upscale import VideoUpscale, prepare as prepare_upscale, policy as upscale_policy
 from .store import Store
-from .tts import tts_payload, synthesize_job
+from .tts import tts_payload, synthesize_job, voice_for
+from .episode_limits import check_duration, check_timeline, shot_duration, voice_recovery
 from .util import AgentError, UnknownSubmission, digest, safe_error, write_json, read_json
 from .workflows import Workflow
 from .contracts import image_contract, validate_video, validate_targets, requirements as task_requirements
@@ -70,13 +70,11 @@ class Production:
         print(f"[{status}] {job['kind']} {job['logical_id']}", flush=True)
 
     def voice(self, plan, line):
-        char = next(c for c in plan.characters if c.character_id == line.speaker_id)
-        voices = self.settings.aliyun.voices
-        return voices.get(char.character_id) or voices.get(char.name) or voices.get(char.voice_id) or char.voice_id or voices.get("default", "")
+        return voice_for(self.settings, plan, line)
 
     def ensure(self,project,revision,kind,logical,payload,deps=()):
         if self.director:
-            return self.store.ensure(project,revision,kind,logical,payload,deps,max_jobs=self.director.production_settings.limits.max_jobs)
+            return self.store.ensure(project,revision,kind,logical,payload,deps,max_jobs=self.director.budget.job_limit(self.director.production_settings))
         jid=digest([project,kind,logical,digest(payload)])[:32]
         exists=self.store.db.execute("SELECT 1 FROM jobs WHERE job_id=?",(jid,)).fetchone()
         if not exists and self.store.job_count(project,revision)>=self.settings.limits.max_jobs:
@@ -125,7 +123,7 @@ class Production:
             if self.director:
                 # Reserve before begin/dispatch, including a candidate's recheck.
                 projected=max(1,job["attempts"]+(0 if continuing else 1))
-                budget_context=self.director.before_execute(self,job,external,projected)
+                budget_context=self.director.before_execute(self,job,external,projected,recovering=continuing)
             if external != "comfy" and not continuing:
                 self.store.begin(jid)
             job = self.store.get(jid)
@@ -386,11 +384,12 @@ class Production:
                 payload = tts_payload(s, line.text, voice, line.emotion, line.generation, self.simulated)
                 jid = register(plan.project_id, revision, "tts", line.line_id, payload)
                 audio_jobs[line.line_id] = jid
-                if not self.simulated and not self.store.reusable(jid):
+                recovery = None if self.simulated else voice_recovery(self.store, plan.project_id, jid, self.store.get(jid))
+                if not self.simulated and not recovery and not self.store.reusable(jid):
                     cached = self.store.reusable_payload("tts", payload, exclude=jid)
                     if cached:
                         self.store.update(jid, "succeeded", result=cached["result"] | {"reused_from": cached["job_id"]})
-                if not self.store.reusable(jid):
+                if not self.store.reusable(jid) and (not recovery or self.retry_unknown):
                     remaining_chars += len(line.text)
                 def tts_handler(directory, line=line, voice=voice, jid=jid, payload=payload):
                     if self.simulated:
@@ -443,12 +442,11 @@ class Production:
                 lines.append({"line_id": lid, "speaker_id": line_lookup[lid].speaker_id, "text": line_lookup[lid].text, "audio_path": result["path"], "start": start, "end": end})
                 cursor = end + s.media.dialogue_gap_seconds
             actual = max(shot.estimated_duration_seconds, cursor - s.media.dialogue_gap_seconds + s.media.dialogue_tail_seconds if lines else 0)
-            durations[shot.shot_id] = math.ceil(actual * s.media.fps - 1e-8) / s.media.fps
-            if shot.shot_id in video_workflows:
-                durations[shot.shot_id]=timing(durations[shot.shot_id])[1]
+            durations[shot.shot_id] = shot_duration(actual, s.media.fps, shot.shot_id in video_workflows)
             local_dialogues[shot.shot_id] = lines
-        if sum(durations.values()) > s.limits.max_project_seconds:
-            raise AgentError("配音后的实际时间线超过时长预算")
+        if self.director:
+            self.director.check_shot_timing(durations)
+        check_timeline(s.limits.max_project_seconds, durations)
         if video_workflow and any(durations[sid] > s.comfyui.max_video_seconds for sid in video_workflows):
             if self.director:
                 sid=next(sid for sid in video_workflows if durations[sid]>s.comfyui.max_video_seconds)
@@ -620,7 +618,12 @@ class Production:
         jid = self.store.ensure(plan.project_id, revision, "export", "film", payload, dependencies)
         for dep in dependencies:
             attach(self.store,jid,dep)
-        result = await self.execute(jid, lambda directory: self.media.export(clips, dialogue, directory, plan.title, preview=no_voice, simulated=self.simulated, quality=quality,tracks=tracks), self.edit_slot)
+        check_duration(s.limits.max_project_seconds,clips)
+        result = await self.execute(jid, lambda directory: self.media.export(clips, dialogue, directory, plan.title, preview=no_voice, simulated=self.simulated, quality=quality,tracks=tracks,max_seconds=s.limits.max_project_seconds), self.edit_slot)
+        measured = result.get("encoded_duration")
+        if measured is None:
+            measured = self.media.probe_video(Path(result["path"]))["duration"]
+        check_duration(s.limits.max_project_seconds,clips,measured=measured)
         delivery_check=record(self.store,jid,payload,{"policy":"export-technical-v1"},scope="export_technical",status="technical_passed",actor="local_validator",evidence={"visual_acceptance":"separate", "audio_content":"not_checked", "lip_sync":"not_checked"})
         write_json(revision_dir / "delivery.json", {"revision": revision, "result": result, "job_id": jid, "simulated": self.simulated, "static_only": static_only, "identity_consistency": "needs_visual_review", "assessment":delivery_check,"story_check":"legacy_not_checked" if not plan.story_facts else "structured_and_semantic_reviewed","unverified_scopes":["audio_content","lip_sync","full_frame_video_quality"]})
         return result

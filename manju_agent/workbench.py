@@ -12,6 +12,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 import httpx
 from .desktop import DesktopProject, DesktopWorker, DesktopWorkspace, frame_dimensions, read_script
@@ -38,6 +39,7 @@ class Workbench:
         self.lock = self.workspace.lock
         self.worker = self.thread = None
         self.busy = False
+        self.budget_confirmation = None
         self.logs, self.media = [], {}
         self.error, self.phase, self.comfy = "", "等待剧本", "checking"
         self.report, self.project, self.selected = None, None, 0
@@ -184,7 +186,13 @@ class Workbench:
                 data["review_preview"]=None
                 data["director_current"]=False
                 data["human_reviews"]=[]
+                if plan and plan.production_strategy!="manual":
+                    data["output"]=""
                 if director and plan:
+                    if not self.busy:
+                        from .director_budget import Budget
+                        ledger=Budget(store,plan.project_id,self.settings.autonomy,preview=True)
+                        if ledger.started is not None:director["budget"]=ledger.snapshot()
                     # Count explicit per-shot decisions, including those not yet replayed by production.
                     manual=store.db.execute(
                         "SELECT json_extract(e.detail,'$.decision'),count(*) FROM events e "
@@ -235,11 +243,19 @@ class Workbench:
                                 view.update(clip=self._asset(selected["result"]["path"]),clip_duration=selected["result"]["duration"])
                         data["image_count"]=sum(bool(v["image"] and not v["stale"]) for v in data["shots"])
                 if data["director_current"] and director.get("result_state") in {"delivered","delivered_with_defects"}:
-                    if store.reusable(director["delivery_job"]):
+                    from .delivery_audit import approved_export
+                    approved=approved_export(store,frozen,plan,director)
+                    if approved:
                         try:
                             bind_cast(self.root,store,plan,strict=True)
-                            data["output"]=self._asset(director["delivery"]["path"])
-                        except AgentError:pass
+                            data["output"]=self._asset(approved["result"]["path"])
+                        except AgentError as exc:
+                            data["error"]=safe_error(exc)
+                    if not data["output"]:
+                        director["result_state"]="blocked"
+                        director["last_problem"]={"code":"delivery_evidence_invalid",
+                            "message":"当前成片缺少可核验的交付依据，请继续制作并重新核对",
+                            "actions":["resume"],"objects":[plan.project_id]}
                 data["library"]=[{**item,"url":self._asset(item["path"],library_hash=item["sha256"])} for item in store.library()]
             data["routes"]=self.routes
             data["settings"]["generation"]=self.settings.comfyui.model_dump()
@@ -566,7 +582,8 @@ class Workbench:
             elif kind == "checked":
                 self.report = value
                 report = value.get("report") or {}
-                self.comfy = "connected" if report.get("comfyui", {}).get("reachable") else "disconnected"
+                if "reachable" in report.get("comfyui", {}):
+                    self.comfy = "connected" if report["comfyui"]["reachable"] else "disconnected"
                 if report.get("routes"): self.routes=report["routes"]
                 if self.worker and self.worker.action == "doctor":
                     self.phase = "环境检查通过" if value.get("ok") else "环境需要处理"
@@ -725,6 +742,59 @@ class Workbench:
         self.project.stage, self.project.last_error, self.error = self.phase, "", ""
         self.workspace.save(self.project)
 
+    def project_budget(self, action, data):
+        from . import project_budget
+        from .util import WorkspaceLock
+        if not self.project or self.project.production_strategy=="manual":
+            raise AgentError("请先打开自主制作或定妆确认项目")
+        with WorkspaceLock(self.root/"data/worker.lock"), closing(Store(self.root/"data/state.db")) as store:
+            plan=self._plan()
+            if not plan or plan.project_id!=self.project.project_id:
+                raise AgentError("请先生成并打开本项目的分镜")
+            settings=Settings.model_validate(read_json(self.root/"config.json"))
+            settings.media.width,settings.media.height=self.project.width,self.project.height
+            static=self.project.static_only
+            if action=="confirm-budget-increase":
+                confirmation,self.budget_confirmation=self.budget_confirmation,None
+                if (set(data)!={"confirmation_id","confirmed"} or data["confirmed"] is not True
+                        or not confirmation or data["confirmation_id"]!=confirmation[0]):
+                    raise AgentError("请先预览并明确确认本次额度变动")
+                return project_budget.authorize(store,settings,plan,static,confirmation[1],secrets.token_hex(16))
+            self.budget_confirmation=None
+            report=project_budget.quote(store,settings,plan,static_only=static)
+            if action=="episode-budget":
+                return report
+            if set(data)!={"scope","targets"} or data["scope"]!=report["scope"]:
+                raise AgentError("项目或额度已变化，请刷新预算")
+            request=project_budget.propose(report,data["targets"])
+            self.budget_confirmation=(secrets.token_urlsafe(24),request)
+            return {**request,"confirmation_id":self.budget_confirmation[0]}
+
+    def listening_review(self):
+        from .director import status, matches_snapshot
+        from .speech_audit import recognition_attempts
+        plan=self._plan()
+        if not plan or plan.project_id!=self.project.project_id:raise AgentError("请先打开项目")
+        with closing(Store(self.root/"data/state.db")) as store:
+            director=status(store,plan.project_id)
+            settings=Settings.model_validate(read_json(self.root/"config.json"))
+            settings.media.width,settings.media.height=self.project.width,self.project.height
+            speech=(director or {}).get("speech_audit",{})
+            if (not matches_snapshot(store,settings,plan,director) or speech.get("status")!="needs_review"
+                    or not speech.get("source_job")):
+                raise AgentError("听审依据已变化，请先重新检查当前版本")
+            job=store.get(speech["source_job"])
+            if (job["project_id"]!=plan.project_id or job["kind"]!="export"
+                    or job["payload"].get("snapshot_hash")!=director["snapshot_hash"]
+                    or not store.reusable(job["job_id"],invalidate=False)
+                    or file_hash(Path(job["result"]["path"]))!=speech["source_sha256"]):
+                raise AgentError("成片或依赖已变化，请重新合成后听审")
+            url=self._asset(job["result"]["path"])
+            if not url:raise AgentError("无法打开本版听审素材")
+            return {"media":url,"speech":speech,"project":plan.project_id,
+                    "remaining":max(0,settings.quality.asr_max_calls-recognition_attempts(
+                        SimpleNamespace(store=store,root=self.root),plan.project_id))}
+
     def command(self, action, data):
         with self.lock:
             if action in {"stop","pause"}:
@@ -747,6 +817,10 @@ class Workbench:
                 return
             if self.busy:
                 raise AgentError("任务正在进行，请等待完成或停止后再修改")
+            if action in {"episode-budget","prepare-budget-increase","confirm-budget-increase"}:
+                return self.project_budget(action,data)
+            if action=="listening-review":
+                return self.listening_review()
             if action == "human-review":
                 self.human_review_action(data)
                 return
@@ -790,6 +864,14 @@ class Workbench:
                 return
             if action not in ("make", "plan", "render", "doctor", "regenerate", "regenerate-voice","keyframes","regenerate-video","regenerate-upscale"):
                 raise AgentError("操作不存在")
+            if action=="regenerate-voice" and "listening_source" in data:
+                review=self.listening_review()
+                speech=review["speech"]
+                if (set(data)!={"line_id","listening_source"} or data["listening_source"]!=speech["source_job"]
+                        or not review["remaining"] or speech.get("reason")
+                        or not any(line["line_id"]==data["line_id"] and line["status"]!="matched"
+                                   for line in speech["lines"])):
+                    raise AgentError("请先核对听审版本、问题台词和剩余识别次数")
             self.settings = Settings.load(self.root)
             if action != "doctor":
                 if "form" in data:
@@ -1176,7 +1258,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise AgentError("请在桌面窗口中使用打开文件功能")
                 self.server.bridge.open(data.get("target"))
             else:
-                self.server.app.command(action, data)
+                reply=self.server.app.command(action, data)
+                if reply is not None:return self._json(200,reply)
             self._json(200, {"ok": True})
         except Exception as exc:
             self._json(400, {"error": safe_error(exc)})
