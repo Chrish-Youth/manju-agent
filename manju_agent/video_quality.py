@@ -56,7 +56,7 @@ def review(client,model,media,source,context,directory):
         frames,coverage=extract(media,source,directory/"frames",VideoSamplingSettings.model_validate(context.get("sampling",{})),action=context["action"])
         write_json(frames_path,{"frames":frames,"coverage":coverage})
         system=("按时间采样帧对照角色参考和关键帧。检查人数、身份、服装状态、动作、场景、道具和衔接。"
-                "允许轻微画法差异。明显换人或影响剧情的问题才返工。只判断看得见的内容，不评价音频或口型。"
+                "允许轻微画法、角度、眉眼、视线和表情变化，定妆照不规定表情。核对稳定面部特征，明显换人或影响剧情的问题才返工。只判断看得见的内容，不评价音频或口型。"
                 "返回JSON，说明总判断、简短理由和实际问题。可用字段 "+json.dumps(schema.model_json_schema(),ensure_ascii=False))
         context={**context,"sample_coverage":coverage,"frame_catalog":[{k:f.get(k) for k in ("index","at","role")} for f in frames]}
         content=[{"text":json.dumps(context,ensure_ascii=False)}]

@@ -1,6 +1,7 @@
 """Explicit casting, immutable looks, and deterministic per-shot reference slots."""
 from __future__ import annotations
 
+import re
 import time
 
 from .models import AssetRef, ReferenceLock, VisualIdentity, Plan
@@ -52,6 +53,9 @@ def single_outfit(plan, character):
 
 def release_failed_cast(store, plan):
     """Drop failed automatic selections from the working plan only."""
+    if plan.production_strategy == "manual":
+        return
+
     def failed(lock):
         if not lock or lock.actor != "agent":
             return False
@@ -203,6 +207,7 @@ def bind(root, store, plan, *, strict=True):
     plan = plan.model_copy(deep=True)
     if not plan.character_lock_enabled:
         return plan, []
+    release_failed_cast(store, plan)
     selector = GenerationReferences(root, store, plan)
     chars, identities = selector.characters, selector.identities
     errors = []
@@ -316,11 +321,34 @@ def input_map(plan, shot, items):
     return result
 
 
+def scene_description(plan, shot):
+    scene = next(s.description for s in plan.scenes if s.scene_id == shot.scene_id)
+    if len(shot.characters) != 1:
+        return scene
+    # Keep location and light without importing other actors or group blocking.
+    parts = []
+    for clause in re.split(r"[，,。；;]", scene):
+        if any(c.name and c.name in clause for c in plan.characters):
+            continue
+        place = re.split(r"两人|二人|双人|两个人|面对面|相对而坐", clause, maxsplit=1)[0]
+        place = re.sub(r"(?:位于|摆在|放在)$", "", place.strip())
+        if place:
+            parts.append(place)
+    return "，".join(parts)
+
+
+def opening_pose(text):
+    """Keep the opening beat of a sequence and independent setting sentences."""
+    return re.sub(r"(?<=[^，,。；;\n])[，,；;。]\s*(?:随后|接着|然后|继而|紧接着|最终)[^。！？\n]*", "", text)
+
+
 def reference_prompt(plan, shot, prompt, items):
+    opening = shot.workflow_kind != "text_to_image" and prompt.startswith(shot.positive_prompt)
+    if opening:
+        prompt = opening_pose(shot.positive_prompt) + prompt[len(shot.positive_prompt):]
     if not items and not (plan.character_lock_enabled and shot.characters):
         return prompt
     import json
-    import re
     for number in re.findall(r"(?:Picture\s*|image)(\d+)", prompt, flags=re.IGNORECASE):
         if not 1 <= int(number) <= len(items):
             raise AgentError(f"提示词引用 Picture {number}，但实际只输入 {len(items)} 张参考")
@@ -334,19 +362,20 @@ def reference_prompt(plan, shot, prompt, items):
                        "Keep each person's features and clothing separate.")
     requirements = None
     if plan.character_lock_enabled:
-        requirements = {"cast": [], "props":list(shot.prop_ids),
-                        "style":plan.style,"framing":shot.framing,"camera":shot.camera}
+        requirements = {"cast": [], "style":plan.style, "framing":shot.framing}
+        if shot.characters:
+            requirements["scene"] = scene_description(plan, shot)
         if len(shot.characters)>1:
-            requirements.update(scene=next(s.description for s in plan.scenes if s.scene_id==shot.scene_id),
-                                action=shot.action,
-                                props=[p.description for p in plan.props if p.prop_id in shot.prop_ids])
+            requirements["props"] = [p.description for p in plan.props if p.prop_id in shot.prop_ids]
         elif len(shot.characters)==1:
             prompt+=" Only the listed person is in frame. Off-screen people must stay outside the frame."
+        else:
+            requirements["props"]=list(shot.prop_ids)
         for cast in shot.characters:
             c = next(c for c in plan.characters if c.character_id == cast.character_id)
             outfit = next((o for o in c.outfits if o.outfit_id == cast.outfit_id), None)
             requirements["cast"].append({"character_id": c.character_id, "name": c.name, "visual_identity_id": c.visual_identity_id,
-                                         "appearance": c.appearance, "pose": cast.pose,
+                                         "appearance": c.appearance, "pose": opening_pose(cast.pose) if opening else cast.pose,
                                          "outfit": {"outfit_id": outfit.outfit_id, "description": outfit.description, "state": outfit.state} if outfit else None})
             if not any(i.reference_lock and i.visual_identity_id == c.visual_identity_id for i in plan.visual_identities):
                 prompt += f" Draw {c.name} ({c.character_id}) from the written description. Never copy another person's face."

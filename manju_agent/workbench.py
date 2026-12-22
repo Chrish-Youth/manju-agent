@@ -27,7 +27,8 @@ from .video_quality import context_for as video_context, run_id_for as video_run
 from .upscale import policy as upscale_policy
 from .workflows import Workflow
 from .store import Store
-from .character_lock import enable as enable_cast, bind as bind_cast, make_lock, same_lock, look_request, shot_context, image_payload, input_map
+from .character_lock import (enable as enable_cast, bind as bind_cast, make_lock, same_lock, look_request,
+                             shot_context, image_payload, input_map, release_failed_cast)
 from .keyframe_edit import report_for, adopt
 from .util import AgentError, digest, file_hash, read_json, safe_error, write_json
 
@@ -314,26 +315,18 @@ class Workbench:
                     data["listening_available"]=listening_current(
                         self.root,store,frozen,plan,director,data["director_current"])
                 if data["director_current"] and director.get("result_state") in {"delivered","delivered_with_defects"}:
-                    invalid=next((s for s in data["shots"] if s["reference_error"]),None)
-                    if invalid:
-                        data["error"]=f"第 {invalid['index']} 镜参考失效。{invalid['reference_error']}"
-                    elif approved:
-                        try:
-                            _,data["casting_errors"]=bind_cast(self.root,store,plan,strict=True)
-                            data["output"]=self._asset(approved["result"]["path"])
-                            if director.get("hd_job") and director.get("hd"):
-                                from .delivery_audit import approved_export
-                                enhanced=approved_export(store,frozen,plan,{**director,"delivery_job":director["hd_job"],"delivery":director["hd"]})
-                                if enhanced and enhanced["payload"].get("edition")=="hd":
-                                    data["hd_output"]=self._asset(enhanced["result"]["path"])
-                        except AgentError as exc:
-                            data["error"]=safe_error(exc)
-                            if exc.problem["code"]=="casting_blocked":
-                                data["casting_errors"]=exc.problem["evidence"]["issues"]
+                    # Playback depends on the verified export, not the inputs for another render.
+                    if approved:
+                        data["output"]=self._asset(approved["result"]["path"])
+                        if director.get("hd_job") and director.get("hd"):
+                            from .delivery_audit import approved_export
+                            enhanced=approved_export(store,frozen,plan,{**director,"delivery_job":director["hd_job"],"delivery":director["hd"]})
+                            if enhanced and enhanced["payload"].get("edition")=="hd":
+                                data["hd_output"]=self._asset(enhanced["result"]["path"])
                     if not data["output"]:
                         director["result_state"]="blocked"
                         director["last_problem"]={"code":"delivery_evidence_invalid",
-                            "message":data["error"] if invalid else "当前成片缺少可核验的交付依据，请继续制作并重新核对",
+                            "message":"当前成片缺少可核验的交付依据，请继续制作并重新核对",
                             "actions":["resume"],"objects":[plan.project_id]}
                 data["library"]=[{**item,"url":self._asset(item["path"],library_hash=item["sha256"])} for item in store.library()]
                 data["routes"]=self.routes
@@ -346,9 +339,6 @@ class Workbench:
                 data["execution_plan_path"]=getattr(getattr(self.worker,"project",None),"plan_path","")
                 data["newer_draft_pending"]=bool(self.worker and self.project and self.project.plan_path!=getattr(self.worker,"published_plan_path",self.project.plan_path))
                 data["settings"]["autonomy"]=self.settings.autonomy.model_dump()
-                data["visual_identities"] = [i.model_dump() for i in plan.visual_identities] if plan else []
-                if "casting_errors" not in data:
-                    _, data["casting_errors"] = bind_cast(self.root, store, plan, strict=False) if plan else (None, [])
                 data["problems"] = store.problem_records(plan.project_id if plan else self.project.project_id) if (plan or self.project) else []
                 data["pending_assessments"] = store.pending_assessments(plan.project_id) if plan else []
                 from .workbench_recovery import next_action, tasks
@@ -398,6 +388,7 @@ class Workbench:
 
     def _snapshot(self, store, plan, workflow):
         shots, jobs, characters = [], [], []
+        visual_identities, casting_errors = [], []
         review_refs = {}
         export, image_count, voice_count = "", 0, 0
         quality_gate = True
@@ -566,7 +557,10 @@ class Workbench:
                 shots[-1]["reference_input_map"] = payload.get("reference_input_map", []) if fresh_image else []
             if matches and quality_gate and production_gate and self.project.output_path:
                 export = self._asset(self.project.output_path)
-            characters = [c.model_dump() for c in plan.characters]
+            # Keep the original plan intact for historical shot and delivery lookups.
+            cast_plan, casting_errors = bind_cast(self.root, store, plan, strict=False)
+            visual_identities = [i.model_dump() for i in cast_plan.visual_identities]
+            characters = [c.model_dump() for c in cast_plan.characters]
             for character in characters:
                 character["reference"] = self._asset(quality_references.get(character["character_id"], {}).get("path"))
             for job in latest.values():
@@ -584,6 +578,7 @@ class Workbench:
         if shots and plan.production_strategy=="manual" and self.settings.quality.enabled and not quality_gate and not self.busy and phase=="制作完成":
             phase = "画面质检待确认"
         data = {"form": self.form.copy(), "plan_aspect": plan.aspect_ratio if plan else self.form["aspect"], "project_id": self.project.project_id if self.project else "", "busy": self.busy, "phase": phase, "error": self.error, "comfy": self.comfy, "shots": shots, "characters": characters, "selected": min(self.selected, max(0, len(shots)-1)), "output": export, "image_count": image_count, "voice_count": voice_count, "voice_total": len(plan.dialogue) if plan else 0, "projects": projects, "jobs": jobs, "logs": self.logs[-120:], "report": self.report, "settings": {"base_url": self.settings.aliyun.base_url, "tts_ws_url": self.settings.aliyun.tts_ws_url, "llm_model": self.settings.aliyun.llm_model, "tts_model": self.settings.aliyun.tts_model, "voices": self.settings.aliyun.voices.copy(), "quality": self.settings.quality.model_dump(), "comfy_url": self.settings.comfyui.base_url, "image_workflow": self.settings.comfyui.image_workflow, "video_workflow": self.settings.comfyui.video_workflow, "key_present": bool(os.environ.get(self.settings.aliyun.api_key_env)), "max_seconds": self.settings.limits.max_project_seconds}}
+        data.update(visual_identities=visual_identities, casting_errors=casting_errors)
         return data, review_refs
 
     def save_settings(self, data):
@@ -1140,6 +1135,7 @@ class Workbench:
             else:
                 if not plan.character_lock_enabled:
                     raise AgentError("请先启用角色版本锁定")
+                release_failed_cast(store, plan)
                 c = next((c for c in plan.characters if c.character_id == data.get("character_id")), None)
                 if not c:
                     raise AgentError("角色不存在")
@@ -1210,6 +1206,7 @@ class Workbench:
         if kind not in {"character", "outfit"}:
             raise AgentError("定妆候选只支持身份或服装")
         with closing(Store(self.root/"data/state.db")) as store:
+            release_failed_cast(store, plan)
             refs, prompt, origin = look_request(self.root, store, plan, c, data)
         self.settings = Settings.load(self.root)
         cancel_path = self.root/"projects"/plan.project_id/"cancel.request"

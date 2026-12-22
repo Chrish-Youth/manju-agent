@@ -46,6 +46,43 @@ def _normalize_cut(shot, previous, audit):
         ct.changes.remove(duplicate)
 
 
+def align_framing(shot, characters, audit):
+    """Resolve clear framing cues before deriving the first frame's visible IDs."""
+    parts = [p for p in re.split(r"[，,。；;]", shot.positive_prompt)
+             if not re.search(r"画外|场外|镜头外|不入画|不出镜|画面外|未入镜", p)]
+    named = {c.character_id: c for c in characters if c.name and any(c.name in p for p in parts)}
+    foreground = {cid: p for cid, c in named.items() for p in parts
+                  if c.name in p and "前景" in p and re.search("肩|背影|后脑", p)}
+    before = [c.character_id for c in shot.characters]
+    if set(before) == named.keys():
+        return
+    framing = shot.framing + " " + " ".join(parts)
+    pair = foreground or re.search(r"双人|两人同框|两人之间|两人中间|两人相对|two[- ]shot", framing, re.I)
+    if pair:
+        if len(named) != 2 or not set(before) < named.keys():
+            return
+    elif "单人" not in shot.framing or len(named) != 1 or not named.keys() < set(before):
+        return
+    ct = shot.continuity
+    cast = [c for c in shot.characters if c.character_id in named]
+    for cid, character in named.items():
+        if cid in before:
+            continue
+        outfit = ct.start.outfits.get(cid)
+        if not outfit and len(character.outfits) == 1:
+            outfit = character.outfits[0].outfit_id
+        if character.outfits and not any(o.outfit_id == outfit for o in character.outfits):
+            return
+        cast.append(ShotCharacter(character_id=cid, outfit_id=outfit, pose=foreground.get(cid, "")))
+    for c in cast:
+        if c.character_id not in before and c.outfit_id:
+            ct.start.outfits.setdefault(c.character_id, c.outfit_id)
+            ct.end.outfits.setdefault(c.character_id, c.outfit_id)
+    shot.characters = cast
+    audit.append({"object":shot.shot_id, "field":"characters", "before":before,
+                  "after":[c.character_id for c in cast], "reason":"visible_cast", "framing":shot.framing})
+
+
 def _foreground_reference(shot, facts, characters):
     """Recover one omitted foreground reference, never infer a cast from wardrobe alone."""
     ct = shot.continuity

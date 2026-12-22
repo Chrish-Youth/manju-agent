@@ -10,6 +10,8 @@ POLICY="planning-constraints-v1"
 
 
 def canonicalize(plan):
+    from .planning_cast import align_framing
+
     result=plan.model_copy(deep=True);changes=[]
     outfits={(o.entity_id,o.outfit_id):o for o in result.story_facts.outfits}
     for c in result.characters:
@@ -27,6 +29,7 @@ def canonicalize(plan):
         ct=shot.continuity
         if ct is None:continue
         if ct.start.visible_characters is None:
+            align_framing(shot, result.characters, changes)
             ct.start.visible_characters=[c.character_id for c in shot.characters]
         if ct.end.visible_characters is None:
             ct.end.visible_characters=list(ct.start.visible_characters)

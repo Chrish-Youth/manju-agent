@@ -13,7 +13,8 @@ from .media import Media, artifact
 from .models import Plan, Settings
 from .quality import KeyframeQuality
 from .references import resolve, fingerprint
-from .character_lock import bind as bind_cast, image_payload, reference_prompt, input_map, endpoint_references, endpoint_shot
+from .character_lock import (bind as bind_cast, image_payload, reference_prompt, input_map, endpoint_references,
+                             endpoint_shot, scene_description, opening_pose)
 from .keyframe_edit import report_for
 from .h3 import timing, rules, reference_labels, rewrite,REWRITER_VERSION
 from .video_quality import VideoQuality
@@ -578,18 +579,22 @@ class Production:
                 model=s.quality.vision_model or s.aliyun.llm_model
                 self.aliyun.ready("H3提示词",model)
                 visible={r.character_id:r for r in shot.characters}
+                opening=opening_pose(shot.positive_prompt)
+                # Older plans sometimes describe the entire motion in the image prompt.
+                motion=shot.video_prompt or (shot.positive_prompt if opening!=shot.positive_prompt else shot.action)
                 context={"mode":shot.video_mode,"duration":duration,"action":shot.action,"camera":shot.camera,
-                         "framing":shot.framing,"intent":shot.video_prompt or shot.positive_prompt,
-                         "keyframe_description":shot.positive_prompt,"style":plan.style,
-                         "subjects":[{"character_id":c.character_id,"appearance":c.appearance,"pose":visible[c.character_id].pose,
+                         "framing":shot.framing,"intent":motion,
+                         "keyframe_description":opening,"style":plan.style,
+                         "scene":scene_description(plan,shot),
+                         "subjects":[{"character_id":c.character_id,"name":c.name,"appearance":c.appearance,"pose":opening_pose(visible[c.character_id].pose),
                                       "outfits":[o.model_dump(exclude={"reference_lock"}) for o in c.outfits
                                                  if o.outfit_id==visible[c.character_id].outfit_id]}
                                      for c in plan.characters if c.character_id in visible],
-                         "scene":shot.scene_id if len(visible)==1 else next(scene.description for scene in plan.scenes if scene.scene_id==shot.scene_id),
-                         "props":[p.model_dump() for p in plan.props if p.prop_id in shot.prop_ids],
                          "writer_input":"actual_images_and_descriptions" if s.quality.vision_model else "descriptions_only",
                          "soundscape":shot.soundscape,"music":shot.music_prompt,"native_audio":shot.native_audio,
                          "dialogue_external":True,"references":[{k:i.get(k) for k in ("label","purpose","target_id","description","sha256","asset_id","version")} for i in labels]}
+                if len(visible)!=1:
+                    context["props"]=[p.model_dump() for p in plan.props if p.prop_id in shot.prop_ids]
                 if shot.continuity:
                     context["changes"]=[c.model_dump(exclude={"provenance"}) for c in shot.continuity.changes]
                 if shot.video_mode=="ref2va" and plan.character_lock_enabled:
@@ -670,15 +675,16 @@ class Production:
                     if sid not in d.redraw_after_video:continue
                     verdict=d.redraw_after_video.pop(sid)
                     try:
-                        original=images[sid]
-                        candidate=await d.repaired_image(self,plan,shot,original,self.image_workflows[sid],
+                        # Redraw from the selected frame, but keep adoption under the base image.
+                        source_job=editorial[sid]["source_job"]
+                        candidate=await d.repaired_image(self,plan,shot,images[sid],self.image_workflows[sid],
                                                          self.image_reference_inputs[sid],1,verdict,replace_video=True)
                         decision,checked=await d.review(self,plan,shot,candidate,"image")
                         if decision["decision"]!="pass":continue
                         from .acceptance import adopt_checked
                         accepted=adopt_checked(self.store,checked,evidence={"stage":"image"})
                         d.remember_stage(shot,"image",candidate,accepted)
-                        images[sid],editorial[sid]=d.save_image_adoption(self,plan,shot,original,candidate,accepted)
+                        images[sid],editorial[sid]=d.save_image_adoption(self,plan,shot,source_job,candidate,accepted)
                         warnings=d.report["shot_warnings"][sid]
                         warnings.pop("image",None)
                         warnings.pop("video",None)

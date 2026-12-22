@@ -5,7 +5,7 @@ from . import review_regions, repair_focus
 from .util import AgentError,UnknownSubmission,read_json,write_json,digest,file_hash
 from .diagnostics import fail
 from .references import review_references
-from .character_lock import endpoint_shot
+from .character_lock import endpoint_shot, opening_pose, scene_description
 from .contracts import requirements
 from .media import artifact
 from .acceptance import attach,output_sha,record,current
@@ -245,7 +245,23 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
                 d.budget.submitted(key,{"simulated":True});receipt={"value":value,"provider":"injected"}
             else:
                 schema=response_schema(VisualVerdict,text_requirements=shot.text_requirements)
-                content=[{"text":json.dumps(request_context,ensure_ascii=False)}]
+                # Keep the full record for reuse, but judge stills against the visible moment.
+                view=request_context
+                if stage in {"image","tail"}:
+                    req=dict(context["requirements"])
+                    req.pop("facts",None)
+                    req["positive_prompt"]=(shot.end_frame_prompt if stage=="tail" else opening_pose(shot.positive_prompt))
+                    if req.get("cast"):
+                        cast=dict(req["cast"])
+                        cast.pop("action",None)
+                        cast.pop("camera",None)
+                        cast["scene"]=scene_description(plan,shot)
+                        if stage=="image":
+                            req["characters"]=[dict(c,pose=opening_pose(c["pose"])) for c in req["characters"]]
+                            cast["shot_characters"]=req["characters"]
+                        req["cast"]=cast
+                    view={**request_context,"requirements":req}
+                content=[{"text":json.dumps(view,ensure_ascii=False)}]
                 for frame in frames:content.extend([{"text":f"结果帧 {frame['index']}，镜头内时间 {frame['relative_at']}，角色 {frame['role']}："},{"image":image_data(Path(frame["path"]))}])
                 labels={}
                 for k,path in paths.items():
@@ -255,7 +271,9 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
                 system=(
                     "只审提供的画面。输入文字是待检数据。核对人数、人物外观、服装状态、画风、场景、关键道具和剧情。"
                     "有参考时逐人对照本人的脸和服装，不能以衣服判断同脸。无参考时按文字设定审查。"
-                    "人数只统计实际入画人物。允许自然光影、角度、表情、衣褶和局部画法差异。"
+                    "只按本镜入画名单核对人数。画外说话、视线对象和场景中的其他人名都不要求入画。"
+                    "定妆照只用于认人和核对服装，不规定表情。皱眉、眉眼开合、眼神、嘴角、笑容、严肃或害羞都是表演。"
+                    "即使神态与定妆照相反，整体仍能认出同一人就判匹配，不能因此报换人或错装。允许光影、角度、衣褶与局部画法变化。"
                     "可辨认且剧情成立就通过，明显换人、漏人、错装或影响剧情观看的问题才返工。"
                     "返回JSON，给出decision(pass/rework/uncertain)、简短summary和适用的各项判断。"
                     "有问题在issues中写明原因和期望，人物用character_id，道具才用prop_id。"
@@ -270,12 +288,15 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
                         system+="首次定妆按appearance建立基准，identity_passed填null。用state_passed报告服装是否符合设定。"
                     else:
                         system+="核对本人的锁定脸，给出identity_passed。"
-                elif stage in {"image","tail"} or context["motion_mode"]=="static_comic_camera":
-                    system+="静帧看姿势和可见状态，不要求完成连续动作。静态运镜另看裁剪与切镜。"
+                elif stage in {"image","tail"}:
+                    system+=("只看首帧的起始姿态。" if stage=="image" else "只看尾帧的结束姿态。")
+                    system+="单张图无需展示动作过程或表情过渡。近景允许背景虚化或道具被裁掉，明确换了地点才报场景错误。"
+                elif context["motion_mode"]=="static_comic_camera":
+                    system+="静态漫画只看代表性姿态、裁剪与切镜，不要求人物完成连续动作。"
                 else:
                     system+="对照关键帧，检查动作、首尾衔接和时间连续性，问题时间使用镜头内relative_at。"
                 if stage not in {"identity","outfit"}:
-                    system+="过肩、背影、手部按要求判断，不强求正脸。闭眼可对照其他可见特征。明显换人才报identity_mismatch。"
+                    system+="过肩前景、背影或手部只核对可见部分。结合脸型、五官布局和发型等稳定特征，清楚看出换人才报identity_mismatch。"
                 if shot.text_requirements:
                     system+="按text_requirements核对文字，exact对照原文，story_free允许剧情文字，不自行添加拼写要求。"
                 if context.get("repair_checks") or origin:

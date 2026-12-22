@@ -114,7 +114,7 @@ def contract(plan,shot,stage,refs,*,motion_mode="per_shot_generation"):
 
 
 def validate(verdict,contract,frame_count,*,duration=None):
-    expected = {s["character_id"] for s in contract["subjects"]}
+    expected = {s["character_id"]: s for s in contract["subjects"]}
     for item in [*verdict.subjects, *verdict.checks]:
         item.frame_indices = [i for i in item.frame_indices if 0 <= i < frame_count]
     for issue in verdict.issues:
@@ -147,7 +147,9 @@ def validate(verdict,contract,frame_count,*,duration=None):
                            or verdict.style_passed is not True
                            or any(s["state_required"] for s in contract["subjects"]) and verdict.state_passed is not True
                            or any(s["identity_required"] for s in contract["subjects"]) and verdict.identity_passed is not True
-                           or any(s.identity == "uncertain" or s.state == "uncertain" for s in people)):
+                           or any((expected[s.character_id]["identity_required"] and s.identity == "uncertain")
+                                  or (expected[s.character_id]["state_required"] and s.state == "uncertain")
+                                  for s in people)):
             verdict.decision = "uncertain"
         elif not verdict.summary.strip() and not (people or verdict.checks or verdict.style_passed is True):
             verdict.decision = "uncertain"
