@@ -71,14 +71,11 @@ def reference_focus(plan, shot, inputs, verdict, tried):
             continue
         character=next(c for c in plan.characters if c.character_id==cid)
         codes={i["code"] for i in verdict["issues"] if i.get("character_id") in {None,cid}}
-        comparison=subject.get("face_comparison") or {}
-        features=sorted({f["feature"] for f in comparison.get("features",[])})
         guides=[]
-        if ("restore_identity" in tried and "identity_mismatch" in codes and subject["identity"]=="mismatch"
-                and comparison.get("observability")=="clear" and len(features)>=2):
+        if "restore_identity" in tried and "identity_mismatch" in codes and subject["identity"]=="mismatch":
             face=next((i for i in plan.visual_identities if i.visual_identity_id==character.visual_identity_id),None)
             if face:
-                guides.append(("character",cid,face.reference_lock,", ".join(features)))
+                guides.append(("character",cid,face.reference_lock,"eyes, nose, jaw and hairline"))
         if "restore_state" in tried and "wrong_state" in codes and subject["state"]=="mismatch":
             outfit=next((o for o in character.outfits if o.outfit_id==cast[cid].outfit_id),None)
             if outfit:
@@ -88,20 +85,31 @@ def reference_focus(plan, shot, inputs, verdict, tried):
             if not lock:
                 continue
             for ref in inputs:
-                if (ref["purpose"]==kind and target in ref["targets"] and ref["sha256"]==lock.sha256
-                        and ref["asset_id"]==lock.reference.asset_id and ref["version"]==lock.reference.version):
+                actual = lock
+                if kind=="character" and ref["purpose"]=="outfit" and cid in ref.get("identity_targets",[]):
+                    oid=cast[cid].outfit_id
+                    outfit=next((o for o in character.outfits if o.outfit_id==oid),None)
+                    if not outfit or not outfit.reference_lock or f"{cid}/{oid}" not in ref["targets"]:
+                        continue
+                    actual=outfit.reference_lock
+                elif kind=="outfit" and ref["purpose"]=="character" and cid in ref.get("identity_targets",[]):
+                    if target not in ref["targets"]:
+                        continue
+                elif ref["purpose"]!=kind or target not in ref["targets"]:
+                    continue
+                if (ref["sha256"]==actual.sha256 and ref["asset_id"]==actual.reference.asset_id
+                        and ref["version"]==actual.reference.version):
                     result.append({"name":character.name,"guide":ref["label"],"kind":kind,"detail":detail})
                     break
     return result
 
 
-def correction_prompt(plan,shot,base,choice,verdict,*,legacy=False,focus=()):
+def correction_prompt(plan,shot,base,choice,verdict,*,legacy=False,focus=(),combined=False):
     """Visual prose only: IDs, hashes and protocol field names stay in the audit."""
     if choice.recipe=="align_facts":return choice.replacement_prompt
     scene=next(s.description for s in plan.scenes if s.scene_id==shot.scene_id)
     props=[p.description for p in plan.props if p.prop_id in shot.prop_ids]
-    correction=" ".join(i["expected"] for i in verdict["issues"])
-    prompt=base+"\nRebuild from the original locked identity and outfit references, never from the failed candidate. Keep the original story, cast, ownership, framing and allowed state changes. "+correction
+    prompt=base+"\nRebuild from the original locked identity and outfit references, never from the failed candidate. Keep the original story, cast, ownership, framing and allowed state changes."
     if not legacy:
         if choice.recipe in {"restore_subject", "restore_identity", "restore_state"}:
             details = _cast_details(plan,shot,choice.recipe,verdict["issues"])
@@ -110,6 +118,9 @@ def correction_prompt(plan,shot,base,choice,verdict,*,legacy=False,focus=()):
                 "restore_identity": "Match each visible face to its own original portrait, including facial proportions, eyes, nose and hairline. Do not blend identities or borrow a face from a costume guide.",
                 "restore_state": "Keep the face and composition fixed. Match the assigned garment, material and physical condition to this exact story beat without transferring another character's outfit.",
             }[choice.recipe]
+            if combined and choice.recipe=="restore_identity":
+                focus = ("Use each person's assigned face reference, including an outfit portrait explicitly "
+                         "assigned to that identity. Match facial proportions, eyes, nose and hairline. Never mix people.")
             prompt += "\n" + focus + (" " + details if details else "")
         elif choice.recipe == "restore_geometry":
             prompt += "\nCorrect distorted contours, joint alignment, hand anatomy and object contact where visible. Preserve the prescribed pose, perspective, crop and reference proportions."

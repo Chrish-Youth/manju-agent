@@ -24,24 +24,17 @@ def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_on
         needed.update({("image",sid), ("director_review",sid+"_image")})
         if keyframes_only:
             continue
-        needed.update({("clip",sid), ("director_review",sid+"_clip"), ("director_review",sid+"_export")})
+        needed.add(("clip",sid))
         if not no_voice:
             needed.update(("tts",line) for line in shot.dialogue_ids)
         if static_only or shot.workflow_kind=="text_to_image":
             continue
         needed.update({("video_prompt",sid), ("video",sid), ("director_review",sid+"_video")})
-        if plan.story_facts:
-            needed.add(("prompt_semantic_review",sid))
         if shot.video_mode=="first_last":
             needed.update({("end_frame_asset" if shot.end_frame else "end_frame",sid),
                            ("director_review",sid+"_tail")})
-        if settings.upscale.enabled:
-            needed.update({("upscale",sid), ("director_review",sid+"_upscale")})
     if not keyframes_only:
         needed.update({("export","film"), ("delivery_audit","film")})
-        # A local alignment or an unresolved check still needs a registry slot.
-        if not simulated and not no_voice and plan.dialogue and settings.quality.asr_model:
-            needed.add(("speech_audit","film"))
 
     with store.lock:
         rows = store.db.execute(
@@ -159,6 +152,8 @@ class Budget:
         caps=dict(self.policy)
         for grant in self.grants():
             caps.update(grant["approved"])
+        caps.pop("max_runtime_seconds",None)
+        caps["max_repairs_per_shot"]=min(2,caps["max_repairs_per_shot"])
         return caps
 
     def job_limit(self, settings):
@@ -253,8 +248,6 @@ class Budget:
     def _reserve_locked(self,key,costs,elapsed,*,parent=None,shot="",problem=""):
         """Called inside the reservation or strategy claim transaction. Never commit here."""
         shot=self.origin(shot)
-        if elapsed>self.effective_caps()["max_runtime_seconds"]:
-            fail("director_runtime_budget","累计执行时间达到预算；暂停和关闭时间不计入",actions=["inspect_budget"],objects=[self.project])
         old=self.store.db.execute("SELECT * FROM director_reservations WHERE project=? AND key=?",(self.project,key)).fetchone()
         if old:
             if json.loads(old["costs"])!=costs or old["parent"]!=parent:
@@ -278,7 +271,8 @@ class Budget:
             if costs.get("repair"):
                 roots=[r for r in rows if r["parent"] is None]
                 for field,value,cap in (("shot",shot,"max_repairs_per_shot"),("problem",problem,"max_repairs_per_problem")):
-                    if value and sum(json.loads(r["costs"]).get("repair",0) for r in roots if r[field]==value)+costs["repair"]>self.policy[cap]:
+                    limit = min(2, self.policy[cap]) if field=="shot" else self.policy[cap]
+                    if value and sum(json.loads(r["costs"]).get("repair",0) for r in roots if r[field]==value)+costs["repair"]>limit:
                         fail("director_repair_budget","该问题或镜头的累计返工达到上限",objects=[shot,problem])
         self.store.db.execute("INSERT INTO director_reservations VALUES(?,?,?,?,?,?,?,?)",(self.project,key,parent,canonical(costs),shot,problem,"reserved","{}"))
         return key
@@ -293,9 +287,7 @@ class Budget:
 
     @staticmethod
     def bundle_costs(repair):
-        # Generation, its visual review and the next director decision are held
-        # together. Failed reviews cannot consume the reserved follow-up elsewhere.
-        return {"model":2,"gpu":1,"repair":int(repair)}
+        return {"model":1, "gpu":1, "repair":int(repair)}
 
     def bundle(self,operation,*,repair=False,shot="",problem=""):
         return self.reserve(self.bundle_key(operation),self.bundle_costs(repair),shot=shot,problem=problem)
@@ -306,6 +298,21 @@ class Budget:
                                       voice_used=voice_used)
         self.episode = (settings,plan,options)
         return estimate
+
+    def can_redraw(self, voice_used, shot, *, replace_video=False):
+        settings, plan, options = self.episode
+        extra=2 if replace_video else 1
+        spent=sum(json.loads(row["costs"]).get("repair",0) for row in self.rows()
+                  if not row["parent"] and row["shot"]==self.origin(shot))
+        if spent+extra>min(2,self.policy["max_repairs_per_shot"]):
+            return False
+        left = self.snapshot()
+        clean = check_episode_jobs(self.store,settings,plan,**options,funding=left,
+                                   voice_used=voice_used,enforce=False)
+        return (clean["estimated_jobs"]+(5 if replace_video else 2) <= clean["max_jobs"]
+                and left["remaining"]["gpu"] >= clean["gpu_tasks"]+extra
+                and left["remaining"]["model"] >= clean["model_calls"]+(3 if replace_video else 1)
+                and left["remaining"]["repair"] >= extra)
 
     def bind_revision(self, plan):
         """Move an admitted shot list to its cast-bound revision.

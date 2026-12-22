@@ -98,6 +98,7 @@ class DesktopProject:
     stage: str = "待制作"
     last_error: str = ""
     production_strategy: str = "manual"
+    hd: bool = False
 
     def __post_init__(self):
         if not PROJECT_ID.fullmatch(self.project_id):
@@ -339,9 +340,13 @@ class DesktopWorker:
             if (self.workspace.root / "config.json").is_file():
                 project.width, project.height = frame_dimensions(project.aspect, Settings.load(self.workspace.root))
                 self.publish()
-            self.phase("正在生成画面和配音")
+            self.phase("正在高清精修，直出版可播放" if self.action=="enhance" else "正在生成画面和配音")
             args = ["render", "--plan", project.plan_path, "--width", str(project.width), "--height", str(project.height)]
             args.extend(["--strategy",project.production_strategy])
+            if self.action=="enhance":
+                args.append("--hd-only")
+            elif project.hd and not project.static_only and project.production_strategy!="manual" and self.action!="keyframes":
+                args.append("--hd")
             if self.action == "keyframes":
                 args.extend(["--keyframes-only","--no-voice","--static-only"])
             if project.static_only:

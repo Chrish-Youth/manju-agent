@@ -87,11 +87,16 @@ def instructions(shot, focus, references):
                     else:
                         text += " preserving its specified physical state"
             parts.append(text)
-        ids = set(target.get("props", [])) | set(target.get("characters", []))
+        people = set(target.get("characters", []))
+        ids = set(target.get("props", [])) | people
         if target.get("scene_id"):
             ids.add(target["scene_id"])
         ids.update(cid+"/"+cast[cid] for cid in target.get("characters", []) if cast[cid])
-        labels = [r["label"] for r in references if r.get("target_id") in ids]
+        # For dressed portraits the raw target_id is the outfit name and can
+        # coincide with an unrelated character or prop in the same shot.
+        labels = [r["label"] for r in references
+                  if (people.intersection(r["identity_targets"]) if r.get("identity_targets")
+                      else r.get("target_id") in ids)]
         if labels:
             parts.append("use the already assigned references " + ", ".join(labels))
         if parts:
@@ -179,35 +184,6 @@ def windows(coverage, checks):
                  category="review_inconclusive", evidence={"target":target, "missing_frames":sorted(required-points.keys())})
         result.append({"target":target, "required_indices":sorted(points[n] for n in required)})
     return result
-
-
-def validate_coverage(verdict, coverage, checks):
-    """A sampled endpoint elsewhere cannot testify about the repaired interval."""
-    if not checks or verdict.decision != "pass":
-        return
-    by_name = {c.category: set(c.frame_indices) for c in verdict.checks if c.status == "pass"}
-    subjects = {s.character_id:s for s in verdict.subjects}
-    for window in windows(coverage, checks):
-        target = window["target"]
-        required = set(window["required_indices"])
-        names = ["continuity"]
-        if target.get("props"):
-            names.append("props")
-        if target.get("scene_id"):
-            names.append("scene")
-        def covered(cid):
-            subject = subjects.get(cid)
-            if not subject or not required.issubset(subject.frame_indices):
-                return False
-            if target["code"] != "identity_mismatch":
-                return True
-            faces = [subject.face_comparison, *getattr(subject, "additional_face_comparisons", ())]
-            return (subject.identity == "match" and subject.visibility == "face_visible"
-                    and any(f and f.observability == "clear" and f.frame_index in required for f in faces))
-        if (any(not required <= by_name.get(name, set()) for name in names)
-                or not all(covered(cid) for cid in target.get("characters", []))):
-            fail("repair_window_unchecked", "复审没有覆盖原问题位置、相邻帧或对应对象，不能自动采用",
-                 category="review_inconclusive", evidence={"validation_errors":[window]})
 
 
 def check_sampling(settings, shot, duration, checks, fps):

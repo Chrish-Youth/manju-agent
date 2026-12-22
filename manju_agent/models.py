@@ -316,9 +316,9 @@ class AutonomySettings(SettingsModel):
     max_model_calls: int = Field(default=120, ge=1, le=2000)
     max_gpu_tasks: int = Field(default=60, ge=1, le=500)
     max_repairs_per_problem: int = Field(default=2, ge=0, le=10)
-    max_repairs_per_shot: int = Field(default=4, ge=0, le=20)
+    max_repairs_per_shot: int = Field(default=2, ge=0, le=20)
     max_episode_repairs: int = Field(default=20, ge=0, le=200)
-    max_runtime_seconds: int = Field(default=7200, ge=10, le=86400)
+    max_runtime_seconds: int | None = None  # Read legacy project settings only. No wall-clock cutoff.
     max_cast_candidates: int = Field(default=2, ge=1, le=4)
     max_evidence_reviews: int = Field(default=1, ge=0, le=3)
     shot_concurrency: int = Field(default=2, ge=1, le=4)

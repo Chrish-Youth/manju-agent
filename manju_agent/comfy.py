@@ -13,6 +13,25 @@ from .util import AgentError, UnknownSubmission, file_hash, write_json, digest, 
 from .workflows import Workflow
 
 
+def same_graph(left, right):
+    """Compare JSON graph values exactly, allowing only equivalent numeric spellings."""
+    if type(left) in (int, float) and type(right) in (int, float):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_graph(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same_graph(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def matches_submission(audit, graph):
+    submitted = audit.get("submitted_graph")
+    if submitted is None:
+        return digest(graph) == audit.get("graph_sha256")
+    return digest(submitted) == audit.get("graph_sha256") and same_graph(submitted, graph)
+
 def record_job_id(record):
     # Comfy queue/history prompt: (number, prompt_id, prompt, extra_data, outputs).
     prompt = record.get("prompt") if isinstance(record, dict) else record
@@ -26,6 +45,7 @@ class ComfyClient:
         self.settings, self.store = settings, store
         self.http = httpx.Client(base_url=settings.base_url.rstrip("/"), timeout=30, transport=transport)
         self.transport = transport
+        self._workflow_enums = {}
 
     def close(self):
         self.http.close()
@@ -36,6 +56,10 @@ class ComfyClient:
         return r.json()
 
     def preflight(self, workflow: Workflow):
+        cached = self._workflow_enums.get(workflow.hash)
+        if cached is not None:
+            workflow.enums = cached.copy()
+            return
         info = self.json("/object_info")
         missing=[]
         bound = {(binding["node_id"], binding["input_name"]) for bindings in workflow.manifest["bindings"].values() for binding in bindings}
@@ -73,8 +97,23 @@ class ComfyClient:
                         missing.append(f"缺少模型/枚举选项：{kind}.{name}={value}")
         if missing:
             raise AgentError("ComfyUI："+"；".join(dict.fromkeys(missing)),code="workflow_unavailable",category="input_constraint",actions=["fix_workflow_or_install_required_model"],evidence={"missing":list(dict.fromkeys(missing))})
+        self._workflow_enums[workflow.hash] = workflow.enums.copy()
 
-    def reconcile(self, jid, *, audit=None, verify=False):
+    def prompt_status(self, pid, directory=None):
+        # A job finishing between these two reads moves from the queue to history.
+        queue = self.json("/queue")
+        for state, rows in (("running", queue["queue_running"]), ("queued", queue["queue_pending"])):
+            for row in rows:
+                if row[1] == pid:
+                    return state, row
+        record = self.json(f"/history/{pid}").get(pid)
+        if not record and directory and (directory / "history.json").is_file():
+            record = read_json(directory / "history.json")
+        if not record:
+            return "missing", None
+        return record.get("status", {}).get("status_str"), record
+
+    def reconcile(self, jid, *, audit=None, verify=False, directory=None):
         """Read only remote state. Never adopt an earlier attempt of this job."""
         job = self.store.get(jid)
         known = job["prompt_id"]
@@ -101,9 +140,6 @@ class ComfyClient:
                       or (audit.get("prompt_id") and known and audit["prompt_id"]!=known)):
             raise UnknownSubmission("提交记录与当前任务、服务或尝试不一致，未重发。")
 
-        if known and not verify:
-            return known
-
         def match(record, pid=None):
             prompt = record.get("prompt") if isinstance(record,dict) else record
             if record_job_id(record)!=jid:
@@ -117,7 +153,7 @@ class ComfyClient:
             if type(attempt) is not int or attempt!=job["attempts"] or tag.get("agent_input_hash",job["input_hash"])!=job["input_hash"]:
                 return None
             if audit:
-                if audit.get("graph_sha256") and digest(prompt[2])!=audit["graph_sha256"]:
+                if audit.get("graph_sha256") and not matches_submission(audit, prompt[2]):
                     return None
                 if audit.get("attempt") and (not audit.get("client_id")
                         or tag.get("agent_submission_id")!=audit["client_id"]
@@ -127,20 +163,31 @@ class ComfyClient:
                     return None
             return prompt[1]
 
-        queue = self.json("/queue")
-        matches={match(row) for row in queue.get("queue_running", []) + queue.get("queue_pending", [])}
-        matches.discard(None)
-        if not matches or verify or audit:
-            history = self.json("/history/"+known if known else "/history")
-            matches.update(match(record,pid) for pid,record in history.items())
+        if known:
+            state, entry = self.prompt_status(known, directory)
+            if not verify:
+                if state=="missing":
+                    raise AgentError("原 ComfyUI 任务已失效，继续制作时将自动重试没有结果的任务。")
+                return known
+            pid=match(entry,known) if entry else None
+            if not pid and state!="missing":
+                return None
+        else:
+            queue = self.json("/queue")
+            matches={match(row) for row in queue["queue_running"] + queue["queue_pending"]}
+            if not any(matches) or verify or audit:
+                matches.update(match(record,pid) for pid,record in self.json("/history").items())
             matches.discard(None)
-        if len(matches)!=1:
-            return None
-        pid=matches.pop()
+            if len(matches)!=1:
+                return None
+            pid=matches.pop()
         with self.store.lock:
             latest=self.store.get(jid)
             if any(latest[k]!=job[k] for k in ("attempts","state","prompt_id","input_hash")):
                 raise UnknownSubmission("对账期间任务已改变，请刷新。")
+            if not pid:
+                self.store.update(jid,"failed",error="原 ComfyUI 任务已失效，继续制作时将自动重试没有结果的任务。")
+                return None
             self.store.update(jid,"queued",prompt_id=pid)
             if getattr(self,"on_submitted",None):
                 self.on_submitted(jid,pid)
@@ -179,7 +226,7 @@ class ComfyClient:
         media += [(f"reference_{i}", p) for i,p in enumerate(references,1)] + [(f"motion_{i}", p) for i,p in enumerate(videos,1)]
         job = self.store.get(jid)
         previous_audit = read_json(output_dir / "submission.json") if (output_dir / "submission.json").exists() else None
-        pid = self.reconcile(jid,audit=previous_audit)
+        pid = self.reconcile(jid,audit=previous_audit,directory=output_dir)
         files = previous_audit.get("resolved_files",[]) if pid and previous_audit else actual_files(media) if not pid else []
         from .diagnostics import fail
         payload=job["payload"]
@@ -251,6 +298,7 @@ class ComfyClient:
             audit["prompt_id"] = pid
             write_json(audit_path, audit)
             deadline = time.monotonic() + self.settings.job_timeout_seconds
+            last_state = self.store.get(jid)["state"]
             last_node = None
             reconnects = 0
             next_reconnect = time.monotonic() + 1
@@ -284,8 +332,10 @@ class ComfyClient:
                             try: ws.close()
                             except Exception: pass
                             ws = None
-                record = self.json(f"/history/{pid}").get(pid)
-                if record:
+                state, record = self.prompt_status(pid, output_dir)
+                if state == "missing":
+                    raise AgentError(f"{job['logical_id']} 的 ComfyUI 任务已失效，继续制作时将自动重试没有结果的任务。")
+                if isinstance(record, dict):
                     status = record.get("status", {})
                     if status.get("status_str") == "error":
                         raise AgentError("ComfyUI 生成失败；请查看服务端日志，任务 prompt_id 已保存",code="external_execution_failed",category="external_service",objects=[jid],evidence={"prompt_id":pid})
@@ -293,20 +343,27 @@ class ComfyClient:
                         self.store.update(jid, "validating", prompt_id=pid)
                         write_json(output_dir / "history.json", record)
                         received=record.get("prompt")
-                        if isinstance(received,(list,tuple)) and len(received)>3:
-                            if record_job_id(record) and record_job_id(record)!=jid:
-                                fail("history_wrong_job","ComfyUI 返回的历史不属于当前任务",category="execution_mapping",objects=[jid,pid])
-                            if isinstance(received[2],dict):
-                                audit["history_graph_sha256"]=digest(received[2])
-                                if audit.get("graph_sha256") and audit["graph_sha256"]!=audit["history_graph_sha256"]:
-                                    write_json(audit_path,audit)
-                                    fail("history_graph_mismatch","服务端实际执行图与保存的提交图不符",category="execution_mapping",objects=[jid,pid])
+                        if record_job_id(record) != jid or received[1] != pid:
+                            fail("history_wrong_job", "ComfyUI 返回的历史不属于当前任务", category="execution_mapping", objects=[jid,pid])
+                        tags = received[3]
+                        if (tags.get("agent_attempt", audit.get("attempt")) != audit.get("attempt")
+                                or tags.get("agent_input_hash", job["input_hash"]) != job["input_hash"]
+                                or tags.get("agent_submission_id", audit.get("client_id")) != audit.get("client_id")):
+                            fail("history_wrong_job", "ComfyUI 返回了另一轮执行记录", category="execution_mapping", objects=[jid,pid])
+                        audit["history_graph_sha256"] = digest(received[2])
+                        if not matches_submission(audit, received[2]):
+                            write_json(audit_path, audit)
+                            fail("history_graph_mismatch", "执行图的模型、参数或连接与提交内容不符", category="execution_mapping", objects=[jid,pid])
                         result = self.download(workflow, record, output_dir, pid)
                         audit.update(prompt_id=pid, outputs=result["files"])
                         write_json(audit_path, audit)
                         self.store.event(jid, {"type":"submission_evidence", "path":str(audit_path), "sha256":file_hash(audit_path), "prompt_id":pid})
                         return result
-                self.store.update(jid, "running", prompt_id=pid)
+                if state not in {"queued", "running"}:
+                    raise UnknownSubmission("ComfyUI 已返回历史记录，但未确认完成，保留原任务编号")
+                if state != last_state:
+                    self.store.update(jid, state, prompt_id=pid)
+                    last_state = state
                 remaining = self.settings.poll_seconds
                 while remaining > 0:
                     if stop: stop()

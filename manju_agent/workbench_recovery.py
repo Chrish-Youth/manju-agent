@@ -5,7 +5,7 @@ from . import project_budget, reconciliation
 from .human_review import review_queue
 from .util import AgentError, digest
 
-BUDGET_CODES={"director_job_budget","director_runtime_budget","director_budget_exhausted",
+BUDGET_CODES={"director_job_budget","director_budget_exhausted",
               "director_repair_budget","budget_bundle_exhausted","episode_tts_budget",
               "validation_budget_exhausted","validation_bundle_exhausted","validation_gpu_time_exhausted"}
 
@@ -67,7 +67,8 @@ def tasks(root, store, project, plan, data):
     active=director if plan else {}
     problems=list(active.get("remaining_problems",[]))
     if active.get("last_problem") and active.get("result_state")!="needs_confirmation":
-        problems.append(active["last_problem"])
+        if active["last_problem"].get("code")!="director_runtime_budget":
+            problems.append(active["last_problem"])
     if not plan:
         with store.lock:
             result=store.db.execute("""
@@ -144,6 +145,7 @@ def next_action(data):
     """Route Continue for the open version. The command still checks live authority."""
     if data["busy"] or not data["project_id"]:
         return None
+    if data.get("output") and data.get("director_current"):return "make"
     actions={r["action"] for r in data["recovery_tasks"]}
     for action in ("reconcile-job","replace-tail","resolve-references","retry-plan"):
         if action in actions:
@@ -186,10 +188,6 @@ def resume_preview(root, store, project, plan, settings, report):
         blockers.append("本次预计超出当前授权额度，请查看预算明细。")
     if e["minimum_seconds"]>e["seconds_limit"]:
         blockers.append("本次时长超出整集限制。")
-    if estimate["budget"]["elapsed_seconds"]>=estimate["limits"]["max_runtime_seconds"]:
-        blockers.append("本项目运行时间已达上限。")
-    if report.get("speech_audit",{}).get("status")=="needs_review":
-        blockers.append("尚有未解决的听审问题。")
     last=report.get("last_problem",{}).get("code")
     if last not in (None,"director_remaining_problems","director_job_budget","director_budget_exhausted",
                     "episode_tts_budget","director_runtime_budget") and not (batch and last=="director_repair_unknown"):

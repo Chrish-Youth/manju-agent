@@ -1,6 +1,6 @@
 """Constrained shot splitting. Model text never carries operational asset fields."""
 from .models import Plan, Dialogue
-from .story import Continuity, Change, Claim
+from .story import Continuity
 from .diagnostics import fail
 
 FIELDS={"character_ids","dialogue_ids","event_ids","duration","action","positive_prompt","video_prompt","framing","line_chunks"}
@@ -51,8 +51,6 @@ def split(plan,shot_id,segments,max_seconds):
         expected_lines=[lid for source in old.dialogue_ids for lid in children[source]]
     else:expected_lines=old.dialogue_ids
     previous=old.continuity.start.model_copy(deep=True)
-    old_at=p.shots.index(next(s for s in p.shots if s.shot_id==shot_id))
-    previous_visible=p.shots[old_at-1].continuity.end.visible_characters if old_at and p.shots[old_at-1].continuity else None
     for index,part in enumerate(segments):
         ids=part.get("character_ids",[])
         if (original_cast and not ids) or len(set(ids))!=len(ids) or not set(ids)<=set(original_cast):fail("director_split_cast","拆镜不能虚构或重复人物")
@@ -68,14 +66,12 @@ def split(plan,shot_id,segments,max_seconds):
         if start.visible_characters is not None:start.visible_characters=ids
         if end.visible_characters is not None:end.visible_characters=ids
         incoming=[c for c in old.continuity.incoming_changes if c.field!="visible_cast"] if index==0 else []
-        if start.visible_characters is not None and previous_visible is not None and set(previous_visible)!=set(ids):
-            incoming.append(Change(field="visible_cast",target_id="cast",before=",".join(sorted(previous_visible)),after=",".join(sorted(ids)),provenance=Claim(basis="creative",note="拆分同一场景的观察视角；身份和关键剧情保持，待独立语义审查")))
         ct=Continuity(start=start,end=end,changes=[c for c in old.continuity.changes if c.field!="visible_cast"] if index==len(segments)-1 else [],incoming_changes=incoming,event_ids=part.get("event_ids",[]),time_transition=old.continuity.time_transition if index==0 else "cut",transition_evidence=old.continuity.transition_evidence if index==0 else None)
         child=old.model_copy(deep=True,update={"shot_id":sid,"characters":[original_cast[c].model_copy(deep=True) for c in ids],"dialogue_ids":part.get("dialogue_ids",[]),"estimated_duration_seconds":duration,"positive_prompt":part.get("positive_prompt",old.positive_prompt),"video_prompt":part.get("video_prompt",old.video_prompt),"action":part.get("action",old.action),"framing":part.get("framing",old.framing),"continuity":ct,"image_references":[r for r in old.image_references if r.purpose not in {"character","outfit"}],"video_references":[r for r in old.video_references if r.purpose not in {"character","outfit"}],"end_frame":None})
         # An explicit uploaded endpoint cannot be silently retargeted; keep it on
         # the final segment with the new shot target.
         if index==len(segments)-1 and old.end_frame:child.end_frame=old.end_frame.model_copy(update={"target_id":sid})
-        new.append(child);previous=end;previous_visible=end.visible_characters
+        new.append(child);previous=end
     if cast!=set(original_cast) or lines!=expected_lines or events!=old.continuity.event_ids:fail("director_split_omission","拆镜遗漏人物、改变对白顺序或关键事件")
     at=p.shots.index(next(s for s in p.shots if s.shot_id==shot_id));p.shots[at:at+1]=new
     p.source_revision+=1;p.semantic_review=None

@@ -1,16 +1,14 @@
 """Read-only estimates and explicit project budget increases for the workbench."""
 import time
-from types import SimpleNamespace
 
 from .character_lock import enable
 from .director_budget import Budget, check_episode_jobs
 from .models import AutonomySettings
-from .speech_audit import recognition_attempts
 from .util import AgentError, canonical, digest
 
 
 # Costs, repair policy, ASR and per-run character/time limits are not editable here.
-ADJUSTABLE = ("max_model_calls", "max_gpu_tasks", "max_jobs", "max_runtime_seconds")
+ADJUSTABLE = ("max_model_calls", "max_gpu_tasks", "max_jobs")
 
 
 def quote(store, settings, plan, *, static_only, reviews=None):
@@ -22,37 +20,14 @@ def quote(store, settings, plan, *, static_only, reviews=None):
     caps = {k: limits[k] for k in ADJUSTABLE}
     estimate = check_episode_jobs(store, settings, plan, static_only=static_only,
                                   max_jobs=caps["max_jobs"], funding=snapshot, enforce=False)
-    from .director import status
-    from .director_repair import pending_export
-    from .human_review import review_queue
-    report = status(store,plan.project_id) or {}
-    if report.get("repair_batch") and report.get("snapshot_hash")==digest(plan.model_dump()):
-        if reviews is None:
-            reviews = review_queue(store.path.parent.parent,store,settings,plan,report)
-        batch = pending_export(report,reviews)
-        if batch:
-            total = max(estimate["estimated_jobs"],batch["estimated_jobs"])
-            costs = estimate["model_breakdown"]
-            for kind in ("visual","writing","asr"):
-                costs[kind] = max(costs[kind],batch[kind])
-            model = sum(costs.values())
-            gpu = max(estimate["gpu_tasks"],batch["gpu"])
-            available = estimate["remaining"]
-            estimate.update(repair_batch=batch,estimated_jobs=total,additional_jobs=total-estimate["registered"],
-                            shortfall=max(0,total-caps["max_jobs"]),model_calls=model,gpu_tasks=gpu,
-                            model_shortfall=max(estimate["model_shortfall"],model-available["model"]),
-                            gpu_shortfall=max(0,gpu-available["gpu"]))
-    attempts = recognition_attempts(SimpleNamespace(store=store, root=store.path.parent.parent),plan.project_id)
-    recognition = {"enabled":bool(plan.dialogue and settings.quality.asr_model),
-                   "attempts":attempts,"remaining":max(0,settings.quality.asr_max_calls-attempts)}
     grants = budget.grants()
     progress = store.db.execute("SELECT count(*),max(updated) FROM jobs WHERE project_id=?",
                                 (plan.project_id,)).fetchone()
-    scope = digest([plan.project_id, plan.model_dump(), settings.model_dump(), static_only,
-                    snapshot, caps, estimate, recognition, list(progress), [g["grant_id"] for g in grants]])
-    return {"project": plan.project_id, "scope": scope, "frozen": budget.started is not None,
-            "limits": caps, "estimate": estimate, "budget": snapshot, "grants": grants,
-            "recognition":recognition}
+    from .director import production_values
+    scope = digest([plan.project_id,plan.model_dump(),production_values(settings),static_only,
+                    snapshot,caps,estimate,list(progress),[g["grant_id"] for g in grants]])
+    return {"project":plan.project_id,"scope":scope,"frozen":budget.started is not None,
+            "limits":caps,"estimate":estimate,"budget":snapshot,"grants":grants}
 
 
 def propose(quote, targets):

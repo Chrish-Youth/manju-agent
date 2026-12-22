@@ -13,9 +13,9 @@ def source_sha(text):
 
 
 def occurrences(source, quote):
-    """Two hits suffice to prove ambiguity; avoid unbounded candidate lists."""
+    """Exact spans, including repeated dialogue with different speakers."""
     result=[];start=source.find(quote)
-    while start>=0 and len(result)<2:
+    while start>=0:
         result.append([start,start+len(quote)])
         start=source.find(quote,start+1)
     return result
@@ -37,7 +37,7 @@ def align(value, source, overrides=None):
     result=copy.deepcopy(value);overrides=overrides or {};used=set()
     report={"policy":POLICY,"source_sha256":source_sha(source),"payload_sha256":digest(value),
             "checked":0,"changes":[],"unresolved":[]}
-    def walk(item,path):
+    def walk(item,path,context=""):
         if isinstance(item,dict):
             if {"start","end","quote"}<=set(item):
                 report["checked"]+=1;before={k:item[k] for k in ("start","end","quote")}
@@ -52,7 +52,16 @@ def align(value, source, overrides=None):
                     if len(hits)==1:
                         replacement={"start":hits[0][0],"end":hits[0][1],"quote":quote};reason="unique_exact_quote"
                     elif len(hits)>1:
-                        report["unresolved"].append({"path":path,"code":"ambiguous_quote","quote":quote,"candidate_spans":hits,"original":before});return
+                        # Exact repeated text is still a valid quote. Prefer the matching
+                        # speaker / object in the same line, then the earliest occurrence.
+                        def nearby(span):
+                            left=source.rfind("\n",0,span[0])+1
+                            right=source.find("\n",span[1])
+                            line=source[left:] if right<0 else source[left:right]
+                            return sum(word in line for word in context.split() if len(word)>1 and word not in quote)
+                        start,end=max(hits,key=nearby)
+                        replacement={"start":start,"end":end,"quote":quote}
+                        reason="repeated_exact_quote"
                     else:
                         pieces=re.split(r"\.{3,}|…+",quote)
                         fragments=[part.strip() for part in pieces]
@@ -71,9 +80,10 @@ def align(value, source, overrides=None):
                 item.update(replacement)
                 if before!=replacement:report["changes"].append({"path":path,"reason":reason,"before":before,"after":replacement})
                 return
-            for key,child in item.items():walk(child,f"{path}.{key}" if path else key)
+            hints=" ".join(v for k,v in item.items() if k in ("name","text","speaker_id","note","description") and isinstance(v,str))
+            for key,child in item.items():walk(child,f"{path}.{key}" if path else key,context+" "+hints)
         elif isinstance(item,list):
-            for index,child in enumerate(item):walk(child,f"{path}.{index}")
+            for index,child in enumerate(item):walk(child,f"{path}.{index}",context)
     walk(result,"")
     if set(overrides)-used:
         fail("story_evidence_override_unknown","原文定位文件引用了不存在的证据字段",objects=sorted(set(overrides)-used))

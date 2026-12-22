@@ -36,10 +36,12 @@ def _check_export(store, settings, plan, director):
                 or export["payload"]["snapshot_hash"]!=director["snapshot_hash"]):
             return None
         result=export["result"]
+        if result["path"] != result["files"][0]["path"] or (plan.dialogue and result.get("preview")):
+            return None
         sha=result["files"][0]["sha256"]
-        if (result["path"]!=result["files"][0]["path"] or plan.dialogue and result.get("preview")
-                or not verified_delivery(store,export,director.get("speech_audit",{}),
-                                         configured=bool(settings.quality.asr_model))):
+        direct = export["payload"].get("edition") in {"direct","hd"}
+        if not direct and not verified_delivery(store,export,director.get("speech_audit",{}),
+                                                configured=bool(settings.quality.asr_model)):
             return None
         audit=director["delivery"]["delivery_audit"]
         evidence=audit["report"]
@@ -51,6 +53,9 @@ def _check_export(store, settings, plan, director):
         clips=[dict(c,shot_id=s.shot_id) for c,s in zip(export["payload"]["clips"],plan.shots,strict=True)]
         check_duration(settings.limits.max_project_seconds,clips)
         check_duration(settings.limits.max_project_seconds,clips,measured=evidence["metrics"]["duration"])
+        if direct:
+            # New exports depend on the actual clip jobs and the local audit only.
+            return export if store.reusable(jid, invalidate=False) else None
         for shot in plan.shots:
             selection=director["stage_results"][shot.shot_id]["export"]
             accepted=store.assessment(selection["assessment"])
@@ -114,8 +119,8 @@ def audit(media,plan,output,directory,*,no_voice=False,black_min_seconds=.5):
     streams=subprocess.run([str(media.ffmpeg),"-hide_banner","-i",str(output)],capture_output=True,text=True,encoding="utf-8",errors="replace",timeout=30)
     audio_count=len(re.findall(r"Stream #\d+:\d+[^\n]*Audio:",streams.stderr))
     if audio_count!=1:errors.append({"code":"export_audio_stream_count","actual":audio_count,"expected":1})
-    media.run(["-v","error","-i",str(output),"-map","0:a:0","-vn","-f","null","-"])
-    black=media.run(["-v","info","-i",str(output),"-an","-vf",f"blackdetect=d={black_min_seconds}:pix_th=0.10:pic_th=0.85","-f","null","-"])
+    media.run(["-xerror","-v","error","-i",str(output),"-map","0:a:0","-vn","-f","null","-"])
+    black=media.run(["-xerror","-v","info","-i",str(output),"-an","-vf",f"blackdetect=d={black_min_seconds}:pix_th=0.10:pic_th=0.85","-f","null","-"])
     intervals=[{"start":float(a),"end":float(b),"duration":float(c)} for a,b,c in re.findall(r"black_start:([\d.]+) black_end:([\d.]+) black_duration:([\d.]+)",black.stderr)]
     # Intentional fades/dark narrative scenes require a content decision.
     report["black_intervals"]={"status":"needs_review" if intervals else "passed","intervals":intervals,"threshold_seconds":black_min_seconds,"pixel_threshold":.1,"black_pixel_ratio":.85,"scope":"luminance_detector_with_subtitle_tolerance_not_narrative_judgment"}

@@ -71,7 +71,7 @@ class Workbench:
 
     @staticmethod
     def empty_form():
-        return {"name": "我的漫剧", "story": "", "seconds": 30, "aspect": "9:16", "static_only": True,"strategy":"autonomous"}
+        return {"name": "我的漫剧", "story": "", "seconds": 30, "aspect": "9:16", "static_only": False,"hd":False,"strategy":"autonomous"}
 
     def _rows(self, sql, args=()):
         path = self.root / "data/state.db"
@@ -122,7 +122,7 @@ class Workbench:
 
     def _select(self, project):
         self.project = project
-        self.form = {"name": project.name, "story": Path(project.story_file).read_text(encoding="utf-8"), "seconds": project.seconds, "aspect": project.aspect, "static_only": project.static_only,"strategy":project.production_strategy}
+        self.form = {"name": project.name, "story": Path(project.story_file).read_text(encoding="utf-8"), "seconds": project.seconds, "aspect": project.aspect, "static_only": project.static_only,"hd":project.hd,"strategy":project.production_strategy}
         self.selected = 0
         self.phase, self.error, self.logs = project.stage, project.last_error, []
 
@@ -213,6 +213,9 @@ class Workbench:
                 data,review_refs=self._snapshot(store,plan,workflow)
                 data["current_form"]=self._current_form(self.form)
                 # Use one consistent report for the queue, preview and task statistics.
+                if director and plan and not self.busy:
+                    from .casting_queue import current_casting_report
+                    director=current_casting_report(self.root,store,plan,director)
                 data["director"]=director
                 data["review_preview"]=None
                 data["director_current"]=False
@@ -286,7 +289,13 @@ class Workbench:
                             if checked and checked["status"]=="accepted_manual" and checked.get("evidence",{}).get("human_review") and checked["binding"]["job_id"]==saved.get("job_id") and current(store,checked):
                                 selected=store.get(saved['job_id'])
                                 view.update(image=self._asset(selected['result']['path']),stale=False,director_assessment={'status':'accepted_manual','actor':'user','token':checked['token'],'verdict':{'summary':'人工审核通过；模型原结论保留。','issues':[]}},reference_input_map=selected['payload'].get('reference_input_map',[]))
-                            if checked and checked["status"] in {"accepted_agent","accepted_defective"} and current(store,checked) and checked["binding"]["job_id"]==saved.get("job_id"):
+                            if checked and checked["status"]=="accepted_defective" and current(store,checked) and checked["binding"]["job_id"]==saved.get("job_id"):
+                                selected=store.get(saved["job_id"])
+                                view.update(image=self._asset(selected["result"]["path"]),stale=False,
+                                            director_assessment={"status":checked["status"],"actor":"agent","token":checked["token"],
+                                                "verdict":checked["evidence"].get("verdict",{"summary":"待人工复看","issues":[]})})
+                            view["warnings"]=director.get("shot_warnings",{}).get(shot.shot_id,{})
+                            if checked and checked["status"] =="accepted_agent" and current(store,checked) and checked["binding"]["job_id"]==saved.get("job_id"):
                                 review_job=store.get(checked["evidence"]["review_job"])
                                 context=review_job["payload"]["context"]
                                 refs=review_refs[shot.shot_id]
@@ -312,6 +321,11 @@ class Workbench:
                         try:
                             _,data["casting_errors"]=bind_cast(self.root,store,plan,strict=True)
                             data["output"]=self._asset(approved["result"]["path"])
+                            if director.get("hd_job") and director.get("hd"):
+                                from .delivery_audit import approved_export
+                                enhanced=approved_export(store,frozen,plan,{**director,"delivery_job":director["hd_job"],"delivery":director["hd"]})
+                                if enhanced and enhanced["payload"].get("edition")=="hd":
+                                    data["hd_output"]=self._asset(enhanced["result"]["path"])
                         except AgentError as exc:
                             data["error"]=safe_error(exc)
                             if exc.problem["code"]=="casting_blocked":
@@ -351,6 +365,36 @@ class Workbench:
             data["casting_ready"] = data["character_lock_enabled"] and not data["casting_errors"]
             data["reference_targets"]={"character":[[c.character_id,c.name] for c in plan.characters],"outfit":[[o.outfit_id,c.name+" · "+o.description] for c in plan.characters for o in c.outfits],"scene":[[s.scene_id,s.description] for s in plan.scenes],"prop":[[p.prop_id,p.description] for p in plan.props]} if plan else {}
             return data
+
+    def _active_phase(self, plan, rows):
+        if not self.busy or not isinstance(self.worker, DesktopWorker) or self.worker.cancelled.is_set():
+            return self.phase
+        active = [j for j in rows if j["updated"] >= self.worker.started_at
+                  and j["state"] in {"running", "queued", "submitting", "validating"}]
+        if not active:
+            return self.phase
+        labels = {"image":"生成关键帧", "image_candidate":"重画关键帧", "end_frame":"生成尾帧",
+                  "look_candidate":"角色定妆", "video_prompt":"编写视频提示词", "video":"生成动态视频",
+                  "video_candidate":"重做视频", "upscale":"高清放大", "clip":"剪辑", "export":"合成成片",
+                  "tts":"配音", "image_review":"检查关键帧", "video_review":"检查视频"}
+        numbers = {s.shot_id: i for i,s in enumerate(plan.shots,1)}
+        lines = {lid:s.shot_id for s in plan.shots for lid in s.dialogue_ids}
+        tasks = []
+        for job in sorted(active, key=lambda j: j["kind"] in {"director_review","tts","video_prompt"}):
+            kind, target = job["kind"], job["logical_id"]
+            action = labels.get(kind,kind)
+            if kind=="director_review":
+                target,_,stage = target.rpartition("_")
+                action = {"image":"检查关键帧","tail":"检查尾帧","video":"检查视频",
+                          "identity":"检查角色定妆","outfit":"检查服装定妆"}.get(stage,"视觉检查")
+            elif kind=="tts":
+                target = lines.get(target,target)
+            elif kind=="image_candidate" and target.startswith("look_"):
+                action = "重画定妆照"
+            prefix = f"第 {numbers[target]} 镜 " if target in numbers else ""
+            suffix = {"queued":"（排队中）","validating":"（读取结果）"}.get(job["state"],"")
+            tasks.append(prefix + action + suffix)
+        return " · ".join(tasks)
 
     def _snapshot(self, store, plan, workflow):
         shots, jobs, characters = [], [], []
@@ -527,8 +571,18 @@ class Workbench:
                 character["reference"] = self._asset(quality_references.get(character["character_id"], {}).get("path"))
             for job in latest.values():
                 jobs.append({"kind": job["kind"], "id": job["logical_id"], "state": job["state"], "attempts": job["attempts"], "error": safe_error(RuntimeError(job["error"] or "")), "previous": not matches})
+        elif self.project and not self.project.plan_path:
+            # Planning can fail before a plan exists. Show only the active draft's
+            # task so the explicit retry control stays beside Continue.
+            for job in store.listing(self.project.project_id):
+                if job["kind"] == "story":
+                    jobs.append({"kind": "plan", "id": job["logical_id"], "state": job["state"],
+                                 "attempts": job["attempts"], "error": safe_error(RuntimeError(job["error"] or "")),
+                                 "previous": False})
         projects = [{"id": p.project_id, "name": p.name, "stage": p.stage, "seconds": p.seconds, "aspect": p.aspect} for p in self.workspace.history()]
-        phase = "画面质检待确认" if shots and plan.production_strategy=="manual" and self.settings.quality.enabled and not quality_gate and not self.busy and self.phase == "制作完成" else self.phase
+        phase = self._active_phase(plan, rows) if plan else self.phase
+        if shots and plan.production_strategy=="manual" and self.settings.quality.enabled and not quality_gate and not self.busy and phase=="制作完成":
+            phase = "画面质检待确认"
         data = {"form": self.form.copy(), "plan_aspect": plan.aspect_ratio if plan else self.form["aspect"], "project_id": self.project.project_id if self.project else "", "busy": self.busy, "phase": phase, "error": self.error, "comfy": self.comfy, "shots": shots, "characters": characters, "selected": min(self.selected, max(0, len(shots)-1)), "output": export, "image_count": image_count, "voice_count": voice_count, "voice_total": len(plan.dialogue) if plan else 0, "projects": projects, "jobs": jobs, "logs": self.logs[-120:], "report": self.report, "settings": {"base_url": self.settings.aliyun.base_url, "tts_ws_url": self.settings.aliyun.tts_ws_url, "llm_model": self.settings.aliyun.llm_model, "tts_model": self.settings.aliyun.tts_model, "voices": self.settings.aliyun.voices.copy(), "quality": self.settings.quality.model_dump(), "comfy_url": self.settings.comfyui.base_url, "image_workflow": self.settings.comfyui.image_workflow, "video_workflow": self.settings.comfyui.video_workflow, "key_present": bool(os.environ.get(self.settings.aliyun.api_key_env)), "max_seconds": self.settings.limits.max_project_seconds}}
         return data, review_refs
 
@@ -629,15 +683,6 @@ class Workbench:
                 self.phase = value
             elif kind == "log":
                 self.logs.append(value)
-                if "] image_review" in value:
-                    self.phase = "正在检查关键帧"
-                elif "] image_candidate" in value:
-                    self.phase = "正在修复关键帧"
-                if value.startswith(("[开始]", "[恢复]")):
-                    for key, phase in (("] export", "正在合成成片"), ("] clip", "正在生成运镜片段"), ("] upscale", "正在放大已确认视频"), ("] video", "正在生成动态视频")):
-                        if key in value:
-                            self.phase = phase
-                            break
             elif kind == "checked":
                 self.report = value
                 report = value.get("report") or {}
@@ -1001,7 +1046,7 @@ class Workbench:
             if action in ("approve-quality", "set-reference", "clear-reference"):
                 self.quality_action(action, data)
                 return
-            if action not in ("make", "plan", "render", "doctor", "regenerate", "regenerate-voice","keyframes","regenerate-video","regenerate-upscale"):
+            if action not in ("make", "enhance", "plan", "render", "doctor", "regenerate", "regenerate-voice","keyframes","regenerate-video","regenerate-upscale"):
                 raise AgentError("操作不存在")
             if action=="regenerate-voice" and "listening_source" in data:
                 review=self.listening_review()
@@ -1012,13 +1057,17 @@ class Workbench:
                                    for line in speech["lines"])):
                     raise AgentError("请先核对听审版本、问题台词和剩余识别次数")
             self.settings = Settings.load(self.root)
-            if action != "doctor":
+            if action=="enhance":
+                if not self.project or not self.project.plan_path or self.project.production_strategy=="manual":
+                    raise AgentError("请先完成自主制作的直出版")
+            elif action != "doctor":
                 if "form" in data:
                     form = data["form"]
                     self.project = self.workspace.prepare(form["name"], form["story"], float(form["seconds"]), form["aspect"], bool(form["static_only"]), self.settings, self.project)
                     strategy=form.get("strategy",self.project.production_strategy)
                     if strategy not in {"manual","casting_confirm","autonomous"}:raise AgentError("制作策略无效")
                     self.project.production_strategy=strategy
+                    self.project.hd=bool(form.get("hd",False))
                     self.workspace.save(self.project)
                     self.form = {k: form.get(k,self.form[k]) for k in self.form}
                 elif not self.project:
@@ -1050,7 +1099,7 @@ class Workbench:
                 else: item.generation += 1
                 plan.source_revision += 1
                 self._save_plan(plan)
-                action = "keyframes" if plan.character_lock_enabled and action == "regenerate" else "make"
+                action = "keyframes" if plan.production_strategy=="manual" and plan.character_lock_enabled and action == "regenerate" else "make"
             self.error = ""
             self.busy = True
             self.phase = "准备制作" if action != "doctor" else "正在检查环境"
@@ -1120,6 +1169,11 @@ class Workbench:
                         candidate = make_lock(self.root, store, data.get("reference"), "character")
                         if same_lock(identity.reference_lock, candidate):
                             return
+                        for member in plan.characters:
+                            if member.visual_identity_id == identity.visual_identity_id:
+                                for outfit in member.outfits:
+                                    if same_lock(outfit.reference_lock, identity.reference_lock):
+                                        outfit.reference_lock = None
                         identity.reference_lock = candidate
                     elif action == "confirm-outfit":
                         outfit = next((o for o in c.outfits if o.outfit_id == data.get("outfit_id")), None)

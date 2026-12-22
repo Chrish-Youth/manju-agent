@@ -195,7 +195,9 @@ def reconcile(root, store, settings, project, data):
             raise AgentError("原任务使用的 ComfyUI 服务已改变，请恢复原地址后核对。")
         client=ComfyClient(settings.comfyui,store)
         try:
-            pid=client.reconcile(jid,audit=audit,verify=True)
+            pid=client.reconcile(jid,audit=audit,verify=True,directory=folder)
+            if not pid and store.get(jid)["state"]=="failed":
+                result.update(status="failed",message=store.get(jid)["error"])
         finally:
             client.close()
         if pid:

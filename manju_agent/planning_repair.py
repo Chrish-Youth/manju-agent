@@ -26,6 +26,14 @@ def canonicalize(plan):
     for shot in result.shots:
         ct=shot.continuity
         if ct is None:continue
+        if ct.start.visible_characters is None:
+            ct.start.visible_characters=[c.character_id for c in shot.characters]
+        if ct.end.visible_characters is None:
+            ct.end.visible_characters=list(ct.start.visible_characters)
+        # Visibility is given by the shot and its endpoints, including real entrances/exits.
+        ct.incoming_changes=[c for c in ct.incoming_changes if c.field!="visible_cast"]
+        ct.changes=[c for c in ct.changes if c.field!="visible_cast" or
+                    set(ct.start.visible_characters)!=set(ct.end.visible_characters)]
         pairs=[("changes",ct.start.scene_id,ct.end.scene_id)]
         if previous is not None:pairs.append(("incoming_changes",previous.scene_id,ct.start.scene_id))
         for field,before,after in pairs:
@@ -49,8 +57,22 @@ def frozen(plan):
 
 
 def require_frozen(before,after):
-    if frozen(before)!=frozen(after):
-        fail("planning_repair_scope","分镜修复改变了身份、剧情、对白、镜头顺序或运行字段，已拒绝",actions=["inspect_planning_candidate"])
+    if frozen(before)==frozen(after):
+        return
+    message="分镜修复改变了冻结字段，已拒绝。只允许修正连续性记录，剧情事件编号也必须保留。"
+    changed=[]
+    if [s.shot_id for s in before.shots]==[s.shot_id for s in after.shots]:
+        for index,(original,proposal) in enumerate(zip(before.shots,after.shots),1):
+            old_ids=[c.character_id for c in original.characters]
+            new_ids=[c.character_id for c in proposal.characters]
+            if old_ids!=new_ids:
+                changed.append({"index":index,"shot_id":original.shot_id,"field":"characters",
+                                "before":old_ids,"after":new_ids})
+        if changed:
+            shots="、".join(str(i["index"]) for i in changed[:6])+(" 等" if len(changed)>6 else "")
+            message=f"分镜修复改动了第 {shots} 镜的出场人物，已拒绝该修复。只允许修正连续性记录。"
+    fail("planning_repair_scope",message,actions=["inspect_planning_candidate"],
+         objects=[i["shot_id"] for i in changed],evidence={"cast_changes":changed})
 
 
 def corrections(directory,plan,*,stage="shot-plan"):
@@ -76,6 +98,8 @@ def corrections(directory,plan,*,stage="shot-plan"):
 
 
 def writer_view(value,schema):
+    if isinstance(value,dict) and "anyOf" in schema:
+        schema=next((option for option in schema["anyOf"] if option.get("type")=="object"),schema)
     if isinstance(value,dict) and schema.get("type")=="object":
         return {k:writer_view(v,schema["properties"][k]) for k,v in value.items() if k in schema["properties"]}
     if isinstance(value,list) and "items" in schema:return [writer_view(v,schema["items"]) for v in value]

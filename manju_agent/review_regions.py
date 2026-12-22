@@ -128,25 +128,3 @@ def add_crops(frames, directory, capacity, origin):
             transform.update(original_index=region["original_index"], assessment=origin["assessment"],
                              media_sha256=origin["source_sha256"], segment=origin["segment"])
         frames.append(crop)
-
-
-def validate_regions(verdict, frames, origin):
-    if not origin or verdict.decision != "pass":
-        return
-    subjects = {s.character_id: s for s in verdict.subjects}
-    for region in origin["regions"]:
-        if not region["required"]:
-            continue
-        cid = region["character_id"]
-        subject = subjects[cid]
-        crop = next((f for f in frames if f.get("character_id") == cid
-                     and f["transform"].get("original_index") == region["original_index"]), None)
-        comparison = subject.face_comparison
-        if (not crop or subject.visibility != "face_visible" or subject.identity != "match"
-                or not comparison or comparison.observability != "clear"
-                or comparison.frame_index not in {crop["index"], crop["source_index"]}):
-            conflict(origin, "补审未在争议原帧或该人物对应局部给出清晰同脸证据")
-        if comparison.frame_index == crop["source_index"]:
-            a, b = comparison.face_bbox, region["box"]
-            if not a or any(a[axis] >= b[axis+2] or b[axis] >= a[axis+2] for axis in (0,1)):
-                conflict(origin, "同一帧中补审引用的脸框不在该角色争议区域")

@@ -74,8 +74,6 @@ def doctor(root, settings, *, for_production=False, plan=None, static_only=False
     if not for_production or (plan and plan.dialogue and not keyframes_only):tasks.append("tts")
     if for_production and (strategy!="manual" or (plan and (settings.quality.enabled or settings.quality.video_enabled))):
         tasks.append("quality")
-    if for_production and strategy!="manual" and plan and plan.dialogue and settings.quality.asr_model:
-        tasks.append("asr")
     report["scope"]="planning" if planning else "active_routes" if for_production else "full"
     report["required_services"]=tasks
     for task in tasks:
@@ -83,9 +81,6 @@ def doctor(root, settings, *, for_production=False, plan=None, static_only=False
             if task=="quality":
                 if not settings.quality.vision_model:raise AgentError("当前制作路线缺少视觉模型")
                 client.ready(task,settings.quality.vision_model)
-            elif task=="asr":
-                client.ready("quality",settings.quality.asr_model)
-                client.websocket_base()
             else:
                 client.ready(task)
             if task=="tts" and plan:
@@ -139,7 +134,7 @@ def doctor(root, settings, *, for_production=False, plan=None, static_only=False
 
 
 def planning_payload(settings,client,project,story,seconds,aspect,strategy):
-    payload = {"story_hash": digest(story), "project_id": project, "seconds": seconds, "aspect": aspect, "model": settings.aliyun.llm_model, "host": settings.aliyun.base_url, "max_shots": settings.limits.max_shots, "schema_hash": digest([Plan.model_json_schema(), client.plan_response_format()]), "prompt_version": 5,"strategy":strategy}
+    payload = {"story_hash": digest(story), "project_id": project, "seconds": seconds, "aspect": aspect, "model": settings.aliyun.llm_model, "host": settings.aliyun.base_url, "max_shots": settings.limits.max_shots, "schema_hash": digest([Plan.model_json_schema(), client.plan_response_format()]), "prompt_version": 6,"strategy":strategy}
     if settings.aliyun.shot_plan_max_tokens != DEFAULT_PLANNING_MAX_TOKENS:
         payload["shot_plan_max_tokens"] = settings.aliyun.shot_plan_max_tokens
     return payload
@@ -259,8 +254,22 @@ def render(root, settings, args, plan=None):
         if plan.production_strategy!="manual":
             from .director import Director
             if os.environ.get("MANJU_DESKTOP_KEEP_CANCEL")!="1":(root/"projects"/plan.project_id/"cancel.request").unlink(missing_ok=True)
-            result=asyncio.run(Director(production).run(plan,no_voice=args.no_voice,static_only=args.static_only,keyframes_only=getattr(args,"keyframes_only",False),retry_failed=args.retry_failed,retry_unknown=args.retry_unknown))
+            async def produce():
+                from .upscale import enhance
+                director=Director(production)
+                if args.hd_only:
+                    return await enhance(director,plan)
+                result=await director.run(plan,no_voice=args.no_voice,static_only=args.static_only,
+                    keyframes_only=args.keyframes_only,retry_failed=args.retry_failed,retry_unknown=args.retry_unknown)
+                if args.hd and result.get("result_state") in {"delivered","delivered_with_defects"}:
+                    try:
+                        return await enhance(director,director.plan)
+                    except Exception as exc:
+                        result["hd_warnings"]={"film":safe_error(exc)}
+                return result
+            result=asyncio.run(produce())
         else:
+            if args.hd_only or args.hd:raise AgentError("独立高清精修适用于自主制作的直出版")
             result = asyncio.run(production.render(plan, no_voice=args.no_voice, static_only=args.static_only, retry_failed=args.retry_failed, retry_unknown=args.retry_unknown,keyframes_only=getattr(args,"keyframes_only",False)))
         emit(result)
     finally:
@@ -280,6 +289,14 @@ def export_existing(root, settings, args):
             from .delivery_audit import approved_export
             from .director import status
             report=status(store,args.project)
+            if getattr(args,"hd",False):
+                if not report or not report.get("hd_job"):raise AgentError("尚无可导出的高清版")
+                report={**report,"delivery_job":report["hd_job"],"delivery":report["hd"]}
+            if report and report.get("delivery_job"):
+                media=store.get(report["delivery_job"])["payload"].get("media",{})
+                if media.get("width") and media.get("height"):
+                    settings=settings.model_copy(deep=True)
+                    settings.media.width,settings.media.height=media["width"],media["height"]
             export=approved_export(store,settings,plan,report)
             if not export:
                 raise AgentError("当前版本未通过交付校验，请先恢复制作并核对原有问题",
@@ -299,7 +316,7 @@ def export_existing(root, settings, args):
                     raise AgentError("导出时素材发生变化，请重新核对",code="delivery_evidence_invalid")
                 files.append(copied)
             emit({**export["result"],"path":files[0]["path"],"files":files,"source_job":export["job_id"],
-                  "result_state":report["result_state"],"speech_audit":report["speech_audit"]})
+                  "result_state":report["result_state"],"speech_audit":report.get("speech_audit",{"status":"not_checked"})})
             return
     finally:
         store.close()
@@ -350,6 +367,12 @@ def parser():
             cmd.add_argument("--line", required=True, type=identifier)
         cmd.add_argument("--no-voice", action="store_true", help="只导出带标识的无配音预览")
         cmd.add_argument("--static-only", action="store_true", help="使用漫画图运镜，跳过动态生成")
+        hd=cmd.add_mutually_exclusive_group()
+        hd.add_argument("--hd",action="store_true",help="直出完成后另存 SeedVR2 高清版")
+        if name in ("render","resume"):
+            hd.add_argument("--hd-only",action="store_true",help="仅增强本项目已交付的直出版")
+        else:
+            cmd.set_defaults(hd_only=False)
         cmd.add_argument("--strategy",choices=("manual","casting_confirm","autonomous"),help="显式切换本次制作策略")
         cmd.add_argument("--keyframes-only",action="store_true",help="只生成整集关键帧，供集中检查后继续制作")
         cmd.add_argument("--retry-failed", action="store_true")
@@ -361,6 +384,7 @@ def parser():
     for name in ("status", "cancel", "export"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--project", required=True, type=identifier)
+        if name=="export":cmd.add_argument("--hd",action="store_true",help="复制已完成的高清版")
     sub.add_parser("demo", help="完整离线链路，模拟画面与音频，不调用 API 或 ComfyUI")
     cmd=sub.add_parser("check-plan",help="离线检查故事事实和连续性，不调用模型")
     cmd.add_argument("--plan",required=True,type=Path)

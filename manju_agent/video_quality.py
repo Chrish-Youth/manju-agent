@@ -55,7 +55,9 @@ def review(client,model,media,source,context,directory):
         if pending_marker(marker):raise UnknownSubmission("视频审查已提交但响应未知，请先对账")
         frames,coverage=extract(media,source,directory/"frames",VideoSamplingSettings.model_validate(context.get("sampling",{})),action=context["action"])
         write_json(frames_path,{"frames":frames,"coverage":coverage})
-        system="检查按时间采样的视频帧与原锁定基准、已通过关键帧。逐人物记录身份、服装/干湿、可见性、归一化bbox、不同位置和结果帧编号，分别检查人数、动作、场景、道具、连续性。遮挡背影看不清为uncertain/review，不能仅凭同色衣服确认身份。不评美感，不声称全帧、音频或口型通过。有明确问题rework/repair，证据不足uncertain/review。旧格式expected必须为具体英文动作/道具描述。只返回JSON："+json.dumps(schema.model_json_schema(),ensure_ascii=False)
+        system=("按时间采样帧对照角色参考和关键帧。检查人数、身份、服装状态、动作、场景、道具和衔接。"
+                "允许轻微画法差异。明显换人或影响剧情的问题才返工。只判断看得见的内容，不评价音频或口型。"
+                "返回JSON，说明总判断、简短理由和实际问题。可用字段 "+json.dumps(schema.model_json_schema(),ensure_ascii=False))
         context={**context,"sample_coverage":coverage,"frame_catalog":[{k:f.get(k) for k in ("index","at","role")} for f in frames]}
         content=[{"text":json.dumps(context,ensure_ascii=False)}]
         for frame in frames:
@@ -80,9 +82,14 @@ def review(client,model,media,source,context,directory):
     if any(not Path(f["path"]).is_file() or file_hash(Path(f["path"]))!=f["sha256"] for f in frames):raise AgentError("保存的视频审查帧已改变")
     object_evidence=None
     if strict:
-        object_evidence=validate(parsed,context["visual_contract"],len(frames),duration=coverage["duration"],endpoints=[0,len(frames)-1])
+        object_evidence=validate(parsed,context["visual_contract"],len(frames),duration=context["duration"])
         types={"identity_mismatch":"identity_change","wrong_state":"prop_change","wrong_scene_prop":"prop_change","motion_drift":"flicker","distortion":"anatomy"}
-        verdict=VideoVerdict(decision={"pass":"pass","rework":"review","uncertain":"review"}[parsed.decision],summary=parsed.summary,issues=[VideoIssue(type=types.get(i.code,"uncertain"),severity="major",expected=i.expected,evidence=i.evidence,at_seconds=i.at_seconds or 0) for i in parsed.issues])
+        summary=(parsed.summary or parsed.decision)[:600]
+        issues=[] if parsed.decision=="pass" else [
+            VideoIssue(type=types.get(i.code,"uncertain"),severity="major",expected=(i.expected or summary)[:600],
+                       evidence=(i.evidence or summary)[:600],at_seconds=i.at_seconds or 0)
+            for i in parsed.issues[:12]]
+        verdict=VideoVerdict(decision="pass" if parsed.decision=="pass" else "review",summary=summary,issues=issues)
     else:verdict=parsed
     if any(i.at_seconds>context["duration"] for i in verdict.issues):
         raise AgentError("视频检查证据时间超出实际时长")

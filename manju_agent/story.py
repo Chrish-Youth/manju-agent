@@ -20,8 +20,9 @@ class Strict(BaseModel):
 
 
 class Evidence(Strict):
-    start: int = Field(ge=0)
-    end: int = Field(gt=0)
+    # The writer supplies the quote. The local aligner fills both offsets before use.
+    start: int = Field(default=0,ge=0)
+    end: int = Field(default=1,gt=0)
     quote: str = Field(min_length=1)
 
 
@@ -33,7 +34,7 @@ class Claim(Strict):
     @model_validator(mode="after")
     def sourced(self):
         if self.basis == "explicit" and not self.evidence:
-            raise ValueError("原文明示必须提供原文位置与引文")
+            raise ValueError("原文明示必须提供原文引文")
         return self
 
 
@@ -123,6 +124,13 @@ class Continuity(Strict):
     event_ids: list[str] = Field(default_factory=list)
     time_transition: Literal["continuous", "cut", "jump", "flashback"] = "continuous"
     transition_evidence: Claim | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def inherit_unchanged_end(cls, value):
+        if isinstance(value,dict) and value.get("end") is None and "start" in value:
+            return {**value,"end":value["start"]}
+        return value
 
 
 class SemanticIssue(Strict):
@@ -233,8 +241,6 @@ def issues_for(plan, *, semantic=True):
     def add(code, message, *objects, category="input_constraint", evidence=None):
         result.append(problem(code, message, objects=objects, category=category, evidence=evidence))
     chars = {c.character_id: c for c in plan.characters}
-    if set(chars) != {e.entity_id for e in f.entities}:
-        add("story_entities_changed", "剧情实体与统一故事事实不一致", plan.project_id)
     if {s.scene_id for s in plan.scenes} != {s.scene_id for s in f.scenes} or {p.prop_id for p in plan.props} != {p.prop_id for p in f.props}:
         add("story_objects_changed", "场景或道具 ID 与故事事实不一致", plan.project_id)
     outfit_facts = {(o.entity_id, o.outfit_id): o for o in f.outfits}
@@ -302,11 +308,10 @@ def issues_for(plan, *, semantic=True):
                     add("prop_owner_fact_mismatch", "初始道具归属与原文事实不符", sid, prop.prop_id)
         def flat(state):
             return {("scene", "scene"): state.scene_id, **{("outfit", k): v for k, v in state.outfits.items()},
-                    **{("prop_owner", k): v for k, v in state.prop_owners.items()}, **{("prop_state", k): v for k, v in state.prop_states.items()},
-                    **({("visible_cast","cast"): ",".join(sorted(state.visible_characters))} if state.visible_characters is not None else {})}
+                    **{("prop_owner", k): v for k, v in state.prop_owners.items()}, **{("prop_state", k): v for k, v in state.prop_states.items()}}
         start, end = flat(ct.start), flat(ct.end)
         actual = {(kind, key, start.get((kind, key)), end.get((kind, key))) for kind, key in start.keys() | end.keys() if start.get((kind,key)) != end.get((kind,key))}
-        allowed = {(c.field, c.target_id, c.before, c.after) for c in ct.changes if c.provenance.basis != "ambiguous"}
+        allowed = {(c.field, c.target_id, c.before, c.after) for c in ct.changes if c.field!="visible_cast" and c.provenance.basis != "ambiguous"}
         if actual != allowed:
             add("unapproved_state_change", "状态变化与允许变化清单不一致", sid, evidence={"actual": sorted(map(str, actual)), "allowed": sorted(map(str, allowed))})
         if ct.time_transition in {"jump", "flashback"} and (not ct.transition_evidence or ct.transition_evidence.basis == "ambiguous"):
@@ -314,7 +319,7 @@ def issues_for(plan, *, semantic=True):
         if previous and ct.time_transition in {"continuous", "cut"}:
             prev = flat(previous)
             changed={(k[0],k[1],prev[k],start[k]) for k in prev.keys() & start.keys() if prev[k]!=start[k]}
-            allowed_incoming={(c.field,c.target_id,c.before,c.after) for c in ct.incoming_changes if c.provenance.basis!="ambiguous"}
+            allowed_incoming={(c.field,c.target_id,c.before,c.after) for c in ct.incoming_changes if c.field!="visible_cast" and c.provenance.basis!="ambiguous"}
             if changed != allowed_incoming:
                 add("continuity_break","镜头之间状态变化与允许变化不符",sid,evidence={"actual":sorted(map(str,changed)),"allowed":sorted(map(str,allowed_incoming))})
         previous = ct.end

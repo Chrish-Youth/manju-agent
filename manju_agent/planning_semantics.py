@@ -184,6 +184,8 @@ def run(client,plan,directory,*,allow_repair=False,prepare_only=False):
         system="依据原文和实际问题给出最小语义修复提案，只从allowed_fields修改。不换身份、角色ID、服装定义、场景/道具ID、对白、事件、顺序、连续性或运行字段。"+FIELD_RULES+"可以澄清提示词/描述、删除无依据别名、把未明示服装细节标creative；保留原文逐字证据。expected_sha256必须来自allowed_fields。无法安全修复则edits为空，不能伪造pass。JSON："+json.dumps(schema,ensure_ascii=False)
         value,_=client.structured_stage(directory,"semantic-repair-v2",system,json.dumps({**context(plan),"review":initial.model_dump(),"allowed_fields":values},ensure_ascii=False),schema)
         validate_writer_output(value,schema);proposal=Repair.model_validate(value)
+        from .source_evidence import resolve
+        proposal=Repair.model_validate(resolve(directory,"semantic-repair-v2",proposal.model_dump(),plan.story_facts.source_text))
         if not proposal.edits:fail("semantic_repair_unresolved","语义问题无法在注册范围安全修复，未采用",category="review_inconclusive",evidence=initial.model_dump())
         candidate,audit=apply(plan,proposal)
         write_json(directory/"semantic-correction-v2.json",{"policy":POLICY,"actor":"agent","edits":audit,"note":proposal.note})

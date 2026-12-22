@@ -14,6 +14,7 @@ def required(plan,settings,*,static_only=False,keyframes_only=False):
     wanted=set()
     if any(not i.reference_lock for i in plan.visual_identities):
         wanted.add("text")
+        if len(plan.visual_identities)>1:wanted.add("reference")
     if any(not o.reference_lock for c in plan.characters for o in c.outfits) and plan.character_lock_enabled:
         wanted.add("reference")
     for shot in plan.shots:
@@ -23,7 +24,8 @@ def required(plan,settings,*,static_only=False,keyframes_only=False):
             continue
         wanted.add(shot.video_mode+("_fine" if settings.media.export_profile=="fine" else ""))
         if shot.video_mode=="first_last" and not shot.end_frame:wanted.add("reference")
-        if settings.upscale.enabled:wanted.add("upscale")
+        if settings.upscale.enabled and plan.production_strategy == "manual":
+            wanted.add("upscale")
     return wanted
 
 

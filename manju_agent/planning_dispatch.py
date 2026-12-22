@@ -61,6 +61,8 @@ def install(client, store, settings, job, directory, strategy, *, retry_failed):
         check_attempt()
         key = reserve(kw) if budget else None
         start()
+        if budget:
+            budget.submitted(key,{"stage":"dispatch"})
         response = original(**kw)
         if budget:
             budget.submitted(key,{"request_id":response.get("request_id"),"usage":response.get("usage",{})})
@@ -70,6 +72,12 @@ def install(client, store, settings, job, directory, strategy, *, retry_failed):
         check_attempt()
         if not budget:
             start()
+    if budget:
+        def retry_charge(request, number):
+            key = "planning-retry:" + digest([prefix,attempt,request,number])
+            budget.reserve(key, {"model":1})
+            budget.submitted(key, {"network_retry":number})
+        client.retry_charge = retry_charge
     client.call = dispatch
     client.before_planning_send = check_attempt
     client.allow_writer_completion = settings.limits.max_retries > 0 and attempt <= 1 + settings.limits.max_retries

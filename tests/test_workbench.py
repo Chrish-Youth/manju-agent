@@ -50,6 +50,28 @@ class WorkbenchTests(unittest.TestCase):
             snapshot=app.snapshot()
             self.assertEqual(snapshot["shots"],[])
             self.assertEqual(snapshot["problems"][0]["code"],"planning_semantic_blocked")
+
+    def test_retry_control_sees_only_the_current_unpublished_planning_task(self):
+        with temporary_workspace() as folder:
+            root=Path(folder)
+            write_json(root/"config.json", Settings().model_dump())
+            app=Workbench(root)
+            app.project=app.workspace.prepare("trial","short story",45,"16:9",False,app.settings)
+            pid=app.project.project_id
+            from contextlib import closing
+            with closing(Store(root/"data/state.db")) as store:
+                for rev in ("old","current"):
+                    store.revision(pid,rev,root/"projects"/pid/rev/"plan.json")
+                    jid=store.ensure(pid,rev,"story","plan",{"version":rev})
+                    store.begin(jid)
+                    store.update(jid,"failed",error=rev)
+                store.ensure(pid,"current","image","other",{})
+            snapshot=app.snapshot()
+            self.assertEqual(snapshot["shots"],[])
+            self.assertEqual(snapshot["jobs"],[{"kind":"plan","id":"plan","state":"failed",
+                                                "attempts":1,"error":"current","previous":False}])
+            self.assertEqual(snapshot["next_action"],"make")
+
     def test_timeline_duration_uses_current_completed_clip_only(self):
         with temporary_workspace() as folder:
             root=Path(folder);plan,path=populated(root)

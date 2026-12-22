@@ -197,14 +197,19 @@ def resource_estimate(store, settings, plan, needed, snapshot, *, simulated, wit
     possible = possible_reuse(store, settings, plan, needed, simulated)
     missing = needed - possible
     draws = sum(k in {"image", "end_frame", "video", "upscale"} for k, _ in missing)
-    looks = set()
+    from .character_lock import single_outfit
+    looks, combined = set(), set()
     for identity in plan.visual_identities:
         if not identity.reference_lock:
             member = next((c for c in plan.characters if c.visual_identity_id == identity.visual_identity_id), None)
             if member is None:
                 fail("episode_identity_unbound", "视觉身份没有对应角色，请核对定妆信息", objects=[identity.visual_identity_id])
             looks.add(("look_candidate", "look_" + digest([member.character_id, None])[:16]))
+            if single_outfit(plan, member):
+                combined.add(member.character_id)
     for character in plan.characters:
+        if character.character_id in combined:
+            continue
         for outfit in character.outfits:
             if not outfit.reference_lock:
                 looks.add(("look_candidate", "look_" + digest([character.character_id, outfit.outfit_id])[:16]))
@@ -215,8 +220,7 @@ def resource_estimate(store, settings, plan, needed, snapshot, *, simulated, wit
     model = reviews + writing + speech + len(pending) + new_looks
     gpu = draws + new_looks
     available = snapshot["remaining"]
-    # A new generation needs its review and potential follow-up reserved together.
-    minimum = max(model, 2 if gpu else 0)
+    minimum = model
     return {
         "pending_casting": len(looks), "new_casting_estimate": new_looks,
         "shot_seconds": durations, "minimum_seconds": math.fsum(durations.values()),

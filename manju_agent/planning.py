@@ -5,6 +5,9 @@ from .diagnostics import fail
 def provider_schema(model, *, exclude=()):
     source = model.model_json_schema()
     defs = source.get("$defs", {})
+    if "Evidence" in defs:
+        for key in ("start","end"):
+            defs["Evidence"]["properties"].pop(key,None)
     def expand(node):
         if "$ref" in node: return expand(defs[node["$ref"].rsplit("/",1)[-1]])
         result = {k:v for k,v in node.items() if k not in {"$defs","default","title","properties","required","items"}}
@@ -21,8 +24,14 @@ def provider_schema(model, *, exclude=()):
 def validate_writer_output(value, schema):
     """Reject extra fields even in json_object mode. Pydantic legacy permissiveness stays local."""
     def check(v, s, path):
+        if isinstance(v,dict) and "anyOf" in s:
+            s=next((option for option in s["anyOf"] if option.get("type")=="object"),s)
         if isinstance(v, dict) and s.get("type") == "object":
             allowed = s.get("properties", {})
+            if set(allowed)=={"quote"}:
+                allowed={**allowed,"start":{},"end":{}}  # Legacy receipts.
+            if "outfits" in allowed and "scene_id" in allowed:
+                allowed={**allowed,"visible_characters":{}}
             if set(v) - set(allowed):
                 fail("planning_operational_field", "模型输出了未授权的素材/运行字段或未知字段", objects=[path], evidence={"fields":sorted(set(v)-set(allowed))})
             for key, child in v.items(): check(child, allowed[key], path+"."+key)

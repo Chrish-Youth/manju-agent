@@ -33,11 +33,11 @@ def validate_targets(plan, shot, items):
 
 def image_contract(plan, shot, workflow, items, prompt, *, stage="image"):
     validate_targets(plan, shot, items)
-    if plan.character_lock_enabled and shot.characters and not items:
-        fail("identity_reference_missing", "有角色的锁定镜头缺少实际身份输入", objects=[shot.shot_id])
     if items:
         workflow.require_reference_count(len(items))
-        prompt = reference_prompt(plan, shot, prompt, items)
+    elif plan.character_lock_enabled and shot.characters and plan.production_strategy != "autonomous":
+        fail("identity_reference_missing", "有角色的锁定镜头缺少实际身份输入", objects=[shot.shot_id])
+    prompt = reference_prompt(plan, shot, prompt, items)
     return {"requirements": requirements(plan, shot, stage), "reference_input_map": input_map(plan, shot, items),
             "prompt": prompt, "workflow_hash": workflow.hash}
 

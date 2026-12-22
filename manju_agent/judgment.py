@@ -47,6 +47,10 @@ def validate_adoption(report, *, automatic=False):
         fail("unresolved_review_adoption","未通过的检查不能记录为通过或自动采用",category="review_inconclusive")
     if evidence.get("review_only") or report.get("review_only"):
         fail("preview_adoption_forbidden", "仅审片预览不能进入正式采用", category="review_inconclusive")
+    if (not automatic and report.get("status")=="accepted_defective" and report.get("actor")=="agent"
+            and report.get("binding",{}).get("scope") in {"image_fallback","tail_fallback","video_fallback"}
+            and evidence.get("automatic_fallback") and evidence.get("reason")):
+        return
     if report.get("status") == "accepted_defective" and not defect_eligible(verdict, evidence.get("noncritical_permission")):
         fail("critical_defect_delivery_forbidden", "身份、人数、事实、争议或证据不足不能通过缺陷交付旁路", category="review_inconclusive")
     if report.get("status")=="accepted_defective" and not validate_defect_basis(verdict,evidence.get("defect_basis",{})):

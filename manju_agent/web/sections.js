@@ -114,8 +114,8 @@ function buildSettings(){
   buildProductionSettings();
   const autonomy=settingsGroup("自主导演预算","新项目默认自主制作。这里的预算在项目首次运行时固定，重启、换 seed 和生成新版本不会重置。自主模式始终使用视觉检查模型，上面的关闭仅适用于手动流程。");
   const caps=el("div",undefined,"setting-columns");
-  for(const [field,label]of [["max_model_calls","模型调用上限"],["max_gpu_tasks","GPU 任务上限"],["max_repairs_per_problem","每个问题返工上限"],["max_repairs_per_shot","每镜头返工上限"],["max_episode_repairs","整集返工上限"],["max_runtime_seconds","累计执行秒数"]]){const input=settingField(caps,label,"autonomy-"+field,s.autonomy[field]);input.type="number";input.min=field==="max_runtime_seconds"?"10":"0";input.step="1";}autonomy.append(caps);
-  const degraded=el("label",undefined,"check"),allow=el("input");allow.type="checkbox";allow.id="autonomy-defects";allow.checked=s.autonomy.allow_defective_delivery;allow.onchange=()=>{settingsDirty=true;$("settings-save-note").textContent="有未保存的设置";};degraded.append(allow,el("span","预算耗尽后允许交付带已证实本地生成缺陷的结果"));autonomy.append(degraded,el("p","缺陷会逐镜列出，身份未达标仍记为失败。输入错误、未知提交和根因不明的问题不能放行。","muted"));
+  for(const [field,label]of [["max_model_calls","模型调用上限"],["max_gpu_tasks","GPU 任务上限"],["max_repairs_per_problem","每个问题返工上限"],["max_repairs_per_shot","每镜返工上限（最多 2 次）"],["max_episode_repairs","整集返工上限"]]){const input=settingField(caps,label,"autonomy-"+field,s.autonomy[field]);input.type="number";input.min="0";input.step="1";}autonomy.append(caps);
+  autonomy.append(el("p","图像与视频共享单镜返工次数。超过上限后采用最佳可用素材，累计运行时间仅作记录。","muted"));
   if(settingsDraft){for(const [id,value]of Object.entries(settingsDraft)){if($(id)){if($(id).type==="checkbox")$(id).checked=value;else $(id).value=value;}}settingsDraft=null;}
 }
 async function saveSettings(){
@@ -126,7 +126,7 @@ async function saveSettings(){
   const values={base_url:$("setting-base").value.trim(),llm_model:$("setting-llm").value.trim(),tts_model:$("setting-tts").value.trim(),comfy_url:$("setting-comfy").value.trim(),tts_ws_url:$("setting-ws").value.trim(),voices,quality:{enabled:mode!=="off",auto_repair:mode==="repair",vision_model:$("setting-quality-model").value.trim(),max_review_calls:Number($("setting-quality-calls").value),max_project_repairs:Number($("setting-quality-repairs").value)}};
   const keyInput=$("setting-key"),key=keyInput.value.trim();if(key)values.api_key=key;
   Object.assign(values,productionSettings());values.quality={...values.quality,...videoQualitySettings()};
-  values.autonomy={allow_defective_delivery:$("autonomy-defects").checked};for(const field of ["max_model_calls","max_gpu_tasks","max_repairs_per_problem","max_repairs_per_shot","max_episode_repairs","max_runtime_seconds"])values.autonomy[field]=Number($("autonomy-"+field).value);
+  values.autonomy={};for(const field of ["max_model_calls","max_gpu_tasks","max_repairs_per_problem","max_repairs_per_shot","max_episode_repairs"])values.autonomy[field]=Number($("autonomy-"+field).value);
   try{
     await api("settings",values);keyInput.value="";if(settingsDraft)settingsDraft["setting-key"]="";settingsDirty=false;await refresh();
     if($("setting-key")){$("setting-key").value="";$("setting-key").placeholder=state.settings.key_present?"已配置 · 留空保留原密钥":"粘贴 API 密钥";}

@@ -279,7 +279,12 @@ class DirectedRepairTests(unittest.TestCase):
         self.assertEqual(first["payload"]["seed"], second["payload"]["seed"])
         obs = next(o for o in self.proposals if o.get("candidate_id")==first["job_id"])
         self.assertEqual(obs["allowed_recipes"]["repair_image"], ["match_reference"])
-        portrait = next(r for r in second["payload"]["reference_input_map"] if r["purpose"]=="character")
+        portrait, = second["payload"]["reference_input_map"]
+        self.assertEqual(portrait["purpose"],"outfit")
+        self.assertEqual(portrait["identity_targets"],["inside"])
+        original=h.d.plan.characters[0].outfits[0].reference_lock
+        self.assertEqual(portrait["sha256"],original.sha256)
+        self.assertIn("both the face and the exact outfit",second["payload"]["compiled_prompt"])
         self.assertIn(portrait["label"],second["payload"]["prompt"])
         self.assertIn("eyes, nose",second["payload"]["prompt"])
         self.assertNotIn("synthetic",second["payload"]["prompt"])

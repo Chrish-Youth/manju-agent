@@ -31,11 +31,12 @@ async function perform(action, body={}, message="") {
   try { await api(action,body); if(message)toast(message); await refresh();return true; }
   catch(e) { error(e.message);return false; }
 }
-function form() { return {name:$("story-name").value,story:$("story-text").value,seconds:Number($("story-seconds").value),aspect:$("story-aspect").value,static_only:$("story-static").checked,strategy:$("story-strategy").value}; }
-function loadForm(data) { $("story-name").value=data.name;$("story-text").value=data.story;$("story-seconds").value=data.seconds;$("story-aspect").value=data.aspect;$("story-static").checked=data.static_only;$("story-strategy").value=data.strategy||"manual";formDirty=false;updateFormLabels(); }
+function form() { return {name:$("story-name").value,story:$("story-text").value,seconds:Number($("story-seconds").value),aspect:$("story-aspect").value,hd:$("story-hd").checked,static_only:$("story-static").checked,strategy:$("story-strategy").value}; }
+function loadForm(data) { $("story-name").value=data.name;$("story-text").value=data.story;$("story-seconds").value=data.seconds;$("story-aspect").value=data.aspect;$("story-static").checked=data.static_only;$("story-hd").checked=!!data.hd;$("story-strategy").value=data.strategy||"manual";formDirty=false;updateFormLabels(); }
 function updateFormLabels() {
   const f=form();$("word-count").textContent=f.story.length.toLocaleString()+" / 50,000 字";
   $("dynamic-note").hidden=f.static_only;
+  $("story-hd").disabled=f.static_only||f.strategy==="manual";
   $("project-title").textContent=f.name||"未命名漫剧";
   $("project-meta").textContent=`${f.seconds||0} 秒 · ${{"9:16":"竖屏","16:9":"横屏","1:1":"方形"}[f.aspect]} ${f.aspect}`;
 }
@@ -96,19 +97,21 @@ function fitFrame() {
   if($("zoom").value==="100"&&shot()?.image){width=720;height=width/ratio;}
   $("preview-frame").style.width=Math.round(width)+"px";$("preview-frame").style.height=Math.round(height)+"px";
 }
-function filmSource(){return state.output||state.review_preview?.url||"";}
+let hdPreview="";
+function filmSource(){return hdPreview&&hdPreview===state.hd_output?hdPreview:state.output||state.review_preview?.url||"";}
 function isReviewFilm(){return !state.output&&Boolean(state.review_preview?.url);}
 function updatePreview() {
   const s=shot();const film=view==="film",candidate=!film&&qualityPreview?.project===state.project_id&&qualityPreview?.shot===s?.shot_id?qualityPreview:null;const src=film?filmSource():(candidate?.image||s?.image||"");const clip=film?filmSource():(view==="images"||candidate?"":s?.clip||"");
   const reviews=(state.human_reviews||[]).filter(v=>v.shot_id===s?.shot_id);
   const key=JSON.stringify([state.project_id,selected,view,src,clip,state.plan_aspect,s?.stale,s?.estimated_duration_seconds,s?.clip_duration,reviews.map(v=>v.status)]);
   if(key===previewKey){fitFrame();return;}previewKey=key;stopPlayback();elapsed=0;pendingSeek=null;
-  $("shot-number").textContent=film?(isReviewFilm()?"整集审片预览":"最终成片"):s?`镜头 ${String(selected+1).padStart(2,"0")}`:"从一个故事开始";
+  $("shot-number").textContent=film?(isReviewFilm()?"整集审片预览":state.hd_output&&src===state.hd_output?"高清精修版":"最终成片"):s?`镜头 ${String(selected+1).padStart(2,"0")}`:"从一个故事开始";
   $("shot-framing").textContent=film?state.form.name:s?.framing||"你的第一部漫剧";
   $("shot-action").textContent=film?(isReviewFilm()?"待审候选和占位镜头均有标记，可先检查整集节奏。":"画面、声音与字幕，汇成完整的故事。"):s?.action||"把剧本粘贴进来，让每个镜头有自己的画面和声音。";
   $("shot-state").textContent=film?(src?"成片已导出":"等待制作成片"):candidate?"预览"+candidate.label:s?.stale?"上一版画面 · 待更新":s?(s.director_assessment?`Agent ${s.director_assessment.status==="accepted_defective"?"采用有缺陷画面":"已检查并采用"}`:s.quality?"画面质检 · "+qualityLabels[s.quality.status]:src?"画面已生成":"等待生成画面"):"";
   $("aspect-badge").textContent=state.plan_aspect;
   if(!film&&s?.director_assessment)$("shot-state").textContent=s.director_assessment.actor==="user"?"画面已人工审核通过":s.director_assessment.status==="accepted_defective"?"画面有缺陷，已记录采用":"画面已检查并采用";
+  if(!film&&Object.keys(s?.warnings||{}).length)$("shot-state").textContent="待人工复看 · 可单镜重抽";
   if(!film&&reviews.length)$("shot-state").textContent+=reviews.some(v=>v.status==="rejected")?" · 已排入重做":reviews.every(v=>v.status==="passed")?" · 人工通过已保存，待继续制作":" · 本镜有待处理项";
   if(film&&isReviewFilm())$("shot-state").textContent="仅供审片 · 未正式采用";
   const image=$("preview-image"),video=$("preview-video");image.hidden=!src||film;video.hidden=!src||!film;
@@ -213,8 +216,9 @@ function render() {
   if(!state)return;
   selected=Math.min(selected,Math.max(0,state.shots.length-1));
   $("connection").dataset.state=state.comfy;$("connection").querySelector("span").textContent="ComfyUI "+({checking:"检查中",connected:"已连接",disconnected:"未连接"}[state.comfy]);
-  $("progress-summary").textContent=state.shots.length?`画面 ${state.image_count}/${state.shots.length} · 配音 ${state.voice_count}/${state.voice_total} · ${state.phase}`:state.phase;
-  if(state.director?.result_state==="delivered_with_defects")$("progress-summary").textContent+=" · 有生成缺陷的交付";
+  $("progress-summary").textContent=state.shots.length?`${state.phase} · 画面 ${state.image_count}/${state.shots.length} · 配音 ${state.voice_count}/${state.voice_total}`:state.phase;
+  $("progress-summary").title=state.phase;
+  if(state.director?.result_state==="delivered_with_defects")$("progress-summary").textContent+=" · 有镜头待人工复看";
   const progress=state.director_current&&state.director?.shot_progress;
   const humanItems=state.human_reviews||[],humanPassed=new Set(humanItems.filter(v=>v.status==="passed"&&!humanItems.some(x=>x.shot_id===v.shot_id&&x.status!=="passed")).map(v=>v.shot_id));
   if(progress)$("progress-summary").textContent+=` · 镜头阶段完成 ${progress.ready.length}/${progress.total} · 待处理 ${progress.pending.filter(id=>!humanPassed.has(id)).length}`+(humanPassed.size?` · 人工通过 ${humanPassed.size}`:"");
@@ -259,12 +263,41 @@ function render() {
   for(const select of $("shot-cast-bindings").querySelectorAll("select")){const present=[...$("shot-cast-bindings").querySelectorAll("input[data-cast]")].find(i=>i.dataset.cast===select.dataset.character);if(!present?.checked)select.disabled=true;}
   if(state.character_lock_enabled&&shot()?.characters.length){$("image-route").disabled=true;for(const input of $("image-ref-bindings").querySelectorAll("input,select")){const item=libraryItem(input.dataset.ref||input.dataset.target);if(item&&["character","outfit"].includes(item.kind))input.disabled=true;}}
   for(const input of document.querySelectorAll(".script-view input,.script-view select,.script-view textarea"))input.disabled=state.busy;
+  $("story-hd").disabled=state.busy||$("story-static").checked||$("story-strategy").value==="manual";
   if(state.error&&state.error!==dismissedError)error(state.error);
   else if(!state.error)$("error-banner").hidden=true;
   renderStrip();updatePreview();
   const film=view==="film";document.querySelector(".inspector-body").hidden=film;document.querySelector(".inspector-actions").hidden=film;$("film-inspector").hidden=!film;
   document.querySelector(".inspector-heading h2").textContent=film?(isReviewFilm()?"审片与待处理":"成片交付"):"镜头设置";$("shot-count").hidden=film;
   $("film-message").textContent=state.output?`${state.shots.length} 个镜头 · ${state.form.aspect} · MP4 已导出`:"制作完成后，可在这里播放和打开成片。";
+  const delivered=state.output&&state.director_current?state.director:null;
+  const notices=$("film-warnings");
+  notices.replaceChildren();
+  $("enhance").hidden=!delivered?.dynamic_shots;
+  $("enhance").disabled=state.busy||requestBusy||formDirty;
+  $("play-hd").hidden=!state.hd_output;
+  $("play-hd").textContent=hdPreview&&hdPreview===state.hd_output?"切回直出版":"播放高清版";
+  $("play-hd").onclick=()=>{hdPreview=hdPreview===state.hd_output?"":state.hd_output;render();};
+  $("hd-output").hidden=!state.hd_output;
+  $("hd-output").href=state.hd_output||"";
+  if(delivered&&Number.isInteger(delivered.dynamic_shots)){
+    const entries=Object.entries(delivered.shot_warnings||{});
+    $("film-message").textContent=`直出版已导出 · ${state.shots.length} 镜中 ${delivered.dynamic_shots} 镜动态 · ${delivered.fallback_shots.length} 镜回退运镜 · ${entries.length} 镜待人工复看`;
+    if(!delivered.dynamic_shots&&delivered.fallback_shots.length)
+      $("film-message").textContent="仅完成关键帧运镜，未取得可用动态视频。"+$("film-message").textContent;
+    for(const [sid,issues] of entries){
+      const index=state.shots.findIndex(item=>item.shot_id===sid);
+      if(index<0)continue;
+      const mode=delivered.fallback_shots.includes(sid)?"关键帧运镜":"待人工复看";
+      const button=el("button",`第 ${index+1} 镜 · 可单镜重抽`,"secondary");
+      button.disabled=state.busy||requestBusy||formDirty;
+      button.onclick=()=>start(issues.image||issues.identity||issues.outfit||state.shots[index].workflow_kind==="text_to_image"?"regenerate":"regenerate-video",{shot_id:sid});
+      notices.append(el("p",mode+" · "+Object.values(issues).join(" "),"detail-note"),button);
+    }
+    if(state.hd_output)notices.append(el("p",`高清版已增强 ${delivered.enhanced_shots?.length||0} 镜`));
+    for(const [sid,message] of Object.entries(delivered.hd_warnings||{}))
+      notices.append(el("p",`${sid==="film"?"高清版":sid} 未增强，保留原片。 ${message}`,"detail-note"));
+  }
   $("open-output").disabled=$("open-folder").disabled=!state.output;
   $("open-review").hidden=!state.review_preview?.url;
   $("open-output").hidden=$("open-folder").hidden=isReviewFilm();
@@ -313,6 +346,8 @@ function renderAuditStatus(body,d){
   const group=el("section",undefined,"director-status");group.append(el("h3","检查覆盖与交付"));
   const results={delivered:"已交付",delivered_with_defects:"已交付 · 有已披露缺陷",blocked:"待处理 · 未采用",needs_review:"独立工作已保存 · 有镜头待审 · 未正式采用",paused:"已暂停",running:"制作中",keyframes_complete:"关键帧检查完成"};
   group.append(el("p",`结果：${results[d.result_state]||d.result_state||"准备中"}。采样检查仅说明已看过的画面，不能保证全帧一致。`));
+  for(const [sid,warnings] of Object.entries(d.prompt_warnings||{}))
+    group.append(el("p",sid+" · "+warnings.join(" "),"muted"));
   const labels={match:"符合基准",mismatch:"与基准不符",uncertain:"无法判断",not_applicable:"本阶段无需比较"};
   for(const [shotId,stages] of Object.entries(d.review_coverage||{})){
     const details=el("details",undefined,"inline-report");details.append(el("summary",`${shotId} · 查看逐人证据与采样范围`));
@@ -419,11 +454,10 @@ function renderRepairSummary(body,d,batch){
   group.append(el("p",`项目累计人工决定 ${(m.pass||0)+(m.reject||0)} 项，包含通过 ${m.pass||0} 项，退回 ${m.reject||0} 项。`,"muted"));
   body.append(group);
 }
-const budgetLabels={max_jobs:"本版任务数",max_model_calls:"项目模型调用",max_gpu_tasks:"项目 GPU 任务",max_runtime_seconds:"累计运行秒数"};
+const budgetLabels={max_jobs:"本版任务数",max_model_calls:"项目模型调用",max_gpu_tasks:"项目 GPU 任务"};
 function budgetGaps(report,increases={}){
   const {estimate:e,budget:b}=report;
-  const gaps={max_jobs:e.shortfall,max_model_calls:e.model_shortfall,max_gpu_tasks:e.gpu_shortfall,
-    max_runtime_seconds:Math.ceil(b.elapsed_seconds)-b.limits.max_runtime_seconds};
+  const gaps={max_jobs:e.shortfall,max_model_calls:e.model_shortfall,max_gpu_tasks:e.gpu_shortfall};
   const remaining=Object.entries(gaps).map(([key,gap])=>[key,gap-(increases[key]||0)]).filter(([,n])=>n>0);
   const items=remaining.map(([key,n])=>budgetLabels[key]+"缺 "+n);
   if(e.tts_shortfall)items.push("配音字数缺 "+e.tts_shortfall);
@@ -440,10 +474,6 @@ function budgetFacts(report){
   ];
   const section=el("section",undefined,"director-status");
   section.append(el("h3","本集制作预检"));
-  if(e.repair_batch){
-    section.append(el("p","已计入待返工镜头 "+e.repair_batch.pending.join("、")+" 和新成片的完整复审。原片仅供核对。"));
-    if(!e.shortfall)section.append(button("预览并继续返工",openResumePreview));
-  }
   const gaps=budgetGaps(report);
   if(gaps.length)section.append(el("p","当前缺口 · "+gaps.join("，"),"notice"));
   const table=el("table",undefined,"task-table"),head=el("tr");
@@ -459,16 +489,11 @@ function budgetFacts(report){
     section.append(el("p",`时间线至少 ${e.minimum_seconds.toFixed(2)} / ${e.seconds_limit} 秒，已计入可复用配音和帧网格。待生成对白按实际时长复核。`));
   if(e.tts_unknown?.length)
     section.append(el("p","配音请求待对账 · "+e.tts_unknown.join("、"),"notice"));
-  if(report.recognition?.enabled){
-    const r=report.recognition;
-    section.append(el("p",`语音识别已占用 ${r.attempts} 次，剩余 ${r.remaining} 次。`+
-      (r.remaining?"":"只有符合条件的既有回执可供核对，新的音频无法完成交付校验。"),r.remaining?"muted":"notice"));
-  }
-  section.append(table,el("p",`模型调用预计含定妆 ${m.casting}、画面复审 ${m.visual}、提示词与语义核对 ${m.writing}、配音 ${m.tts}、声音核对 ${m.asr}。`),
-    el("p",`待定妆 ${e.pending_casting} 项。配音可复用 ${e.tts_reused.length} 句，待恢复回执 ${e.tts_receipts.length} 句。运行时逐项核对素材与审核记录，补审、返工和拆镜另计。`,"muted"),
+  section.append(table,el("p",`模型调用预计含定妆 ${m.casting}、画面检查 ${m.visual}、H3 提示词 ${m.writing}、配音 ${m.tts}。导出后仅做本地技术检查。`),
+    el("p",`待定妆 ${e.pending_casting} 项。可复用配音 ${e.tts_reused.length} 句，待恢复回执 ${e.tts_receipts.length} 句。返工、网络重试和拆镜另计。`,"muted"),
     el("h3","累计使用"),
     el("p",`模型总预留 ${b.gross_reserved.model}，已核销未用名额 ${b.released_model}，已提交 ${b.submitted.model}，仍占用待结算 ${b.held.model}。`),
-    el("p",`GPU 已提交 ${b.submitted.gpu}，仍占用 ${b.held.gpu}。返工剩余 ${b.remaining.repair} 次，累计运行 ${Math.ceil(b.elapsed_seconds)} / ${b.limits.max_runtime_seconds} 秒。`),
+    el("p",`GPU 已提交 ${b.submitted.gpu}，仍占用 ${b.held.gpu}。返工已用 ${b.reserved.repair} 次，剩余 ${b.remaining.repair} 次，累计运行 ${Math.ceil(b.elapsed_seconds)} 秒。`),
     el("p","未知请求继续占用额度。预留与提交仅用于预算控制，实际费用以供应商账单为准。","muted"));
   return section;
 }
@@ -604,7 +629,7 @@ function renderTasks(){
 
 for(const b of document.querySelectorAll("[data-view]"))b.onclick=()=>changeView(b.dataset.view);
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=()=>showPanel(b.dataset.panel);
-for(const id of ["story-name","story-seconds","story-aspect","story-static","story-strategy","story-text"])$(id).addEventListener("input",changedForm);
+for(const id of ["story-name","story-seconds","story-aspect","story-static","story-hd","story-strategy","story-text"])$(id).addEventListener("input",changedForm);
 for(const id of ["framing","camera","lighting","mood","action","duration","prompt"])$(id).addEventListener("input",setDirty);
 for(const id of ["video-prompt","image-route","video-mode","end-frame-choice","end-frame-prompt","native-audio","allow-native-dialogue","soundscape","music-prompt"])$(id).addEventListener("input",()=>{setDirty();updateRouteNote();});
 $("make-keyframes").onclick=()=>start("keyframes",{},true);$("continue-gallery").onclick=()=>start("make");
@@ -634,6 +659,7 @@ $("close-panel").onclick=closePanel;$("panel").addEventListener("close",()=>{
 });
 $("dismiss-error").onclick=()=>{dismissedError=state?.error||"";$("error-banner").hidden=true;};
 $("error-details").onclick=()=>showPanel("tasks");
+$("enhance").onclick=()=>start("enhance",{},true);
 $("open-output").onclick=()=>perform("open",{target:"output"});$("open-folder").onclick=()=>perform("open",{target:"folder"});
 $("open-review").onclick=()=>perform("open",{target:"review-preview"});
 $("show-review").onclick=()=>state.repair_batch?openHumanReview():changeView("film");

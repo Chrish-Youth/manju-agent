@@ -32,6 +32,7 @@ class Production:
     def __init__(self, root: Path, settings: Settings, *, simulated=False, image_provider=None, tts_provider=None, comfy_transport=None, validation_budget=None):
         self.root = root.resolve()
         self.settings = settings
+        self.environments = {}
         self.store = Store(root / "data/state.db")
         self.media = Media(settings.media)
         self.aliyun = AliyunClient(settings.aliyun)
@@ -62,6 +63,9 @@ class Production:
                 return validation_budget.call("cloud:"+operation["key"]+":"+digest(kwargs),category,lambda:original(**kwargs),parent=parent)
             self.aliyun.call=bounded_call
 
+    async def preflight(self,w):
+        await asyncio.to_thread(self.comfy.preflight,w)
+
     def close(self):
         self.comfy.close()
         self.store.close()
@@ -74,6 +78,12 @@ class Production:
 
     def ensure(self,project,revision,kind,logical,payload,deps=()):
         if self.director:
+            if payload.get("redraw"):
+                jid=digest([project,kind,logical,digest(payload)])[:32]
+                known=self.store.db.execute("SELECT 1 FROM jobs WHERE job_id=? AND attempts>0",(jid,)).fetchone()
+                if not known and not self.director.budget.can_redraw(
+                        self.director.voice_usage.used,logical,replace_video="replace_video" in payload):
+                    fail("director_repair_budget","剩余额度留给后续镜头首次生产")
             return self.store.ensure(project,revision,kind,logical,payload,deps,max_jobs=self.director.budget.job_limit(self.director.production_settings))
         jid=digest([project,kind,logical,digest(payload)])[:32]
         exists=self.store.db.execute("SELECT 1 FROM jobs WHERE job_id=?",(jid,)).fetchone()
@@ -94,7 +104,8 @@ class Production:
             uncertain = state in ("submitting", "running", "queued", "validating", "unknown")
             attempt_dir = self.root / "projects" / job["project_id"] / "assets" / jid / f"attempt-{max(1, job['attempts'])}"
             recover_tts = external == "tts" and uncertain and (attempt_dir / "provider-result.json").exists() and not self.retry_unknown
-            recover_vision = (external == "vision" and uncertain and not self.retry_unknown
+            recover_vision = (external == "vision" and not self.retry_unknown
+                              and (uncertain or (state == "failed" and job["kind"] == "director_review"))
                               and ((attempt_dir/"provider-result.json").is_file()
                                    or job["kind"]=="director_review" and (attempt_dir/"raw-response.json").is_file()))
             if external=="vision" and uncertain and job["kind"]=="prompt_semantic_review":
@@ -106,21 +117,32 @@ class Production:
                     raise UnknownSubmission("无法核实当前视觉回执与采样的对应关系，保留原请求。")
             recover_asr = external=="asr" and uncertain and (attempt_dir/"provider-result.json").is_file()
             recover_comfy = external == "comfy" and uncertain and not (self.retry_unknown and not job["prompt_id"])
-            if state == "failed":
-                if not self.retry_failed:
-                    raise AgentError(f"{job['logical_id']} 失败：{job['error']}；修复后 resume --retry-failed")
-                if external=="comfy" and job["prompt_id"]:
-                    history=await asyncio.to_thread(self.comfy.json,f"/history/{job['prompt_id']}")
-                    known=history.get(job["prompt_id"],{})
-                    if known.get("status",{}).get("status_str")=="error":
-                        self.store.reset(jid,clear_prompt=True)
-                    else:
-                        # A local validation/download failure isn't proof that
-                        # the server rejected the job. Keep its known receipt.
-                        self.store.update(jid,"queued")
-                        recover_comfy=True
+            retry_failed = self.retry_failed
+            if external=="comfy" and job["prompt_id"] and (state=="failed" or uncertain):
+                audit_path=attempt_dir/"submission.json"
+                audit=read_json(audit_path) if audit_path.is_file() else {}
+                service=audit.get("service") or job["payload"].get("service")
+                if service and service!=self.settings.comfyui.base_url:
+                    raise UnknownSubmission("原任务使用的 ComfyUI 服务已改变，请恢复原地址后核对。")
+                status,_=await asyncio.to_thread(self.comfy.prompt_status,job["prompt_id"],attempt_dir)
+                if status in {"missing","error"}:
+                    if status=="missing":
+                        # Only this expired submission may retry without the global retry flag.
+                        saved = (attempt_dir/"result-metadata.json").is_file() or any(
+                            f.is_file() and f.suffix != ".part" for f in attempt_dir.glob("output.*")
+                        )
+                        retry_failed = retry_failed or not (job["result"] or audit.get("outputs") or saved)
+                    reason="原任务已不在队列且没有历史结果" if status=="missing" else "原任务生成失败"
+                    self.store.update(jid,"failed",error=reason)
+                    state,recover_comfy="failed",False
+                    job=self.store.get(jid)
                 else:
-                    self.store.reset(jid, clear_prompt=True)
+                    self.store.update(jid,"running" if status=="running" else "queued")
+                    recover_comfy=True
+            if state=="failed" and not (recover_comfy or recover_vision):
+                if not retry_failed:
+                    raise AgentError(f"{job['logical_id']} 失败：{job['error']}；修复后 resume --retry-failed")
+                self.store.reset(jid,clear_prompt=True)
             elif uncertain and not (recover_tts or recover_comfy or recover_vision or recover_asr):
                 if external and not self.retry_unknown:
                     raise UnknownSubmission(f"{job['logical_id']} 结果未知；核对后使用 --retry-unknown")
@@ -184,7 +206,9 @@ class Production:
                     except (OSError,ValueError):
                         fail("invalid_visual_media","生成回执没有有效可解码图片，文件名或URL文本不能作为素材",category="execution_mapping",objects=[jid])
                 if external == "comfy" and job["kind"] in ("video", "video_candidate", "upscale"):
-                    await asyncio.to_thread(self.media.probe_video, Path(result["path"]))
+                    video=await asyncio.to_thread(self.media.probe_video, Path(result["path"]))
+                    if job["kind"]!="upscale" and video["duration"]+2/self.settings.media.fps < job["payload"]["duration"]:
+                        fail("video_too_short","原视频时长不足，不能完整覆盖本镜对白和动作")
                 for file in result.get("files", []):
                     if not Path(file["path"]).is_file():
                         raise AgentError("任务没有保存完整素材")
@@ -257,7 +281,47 @@ class Production:
         from .text_contracts import composite_result
         return composite_result(result,shot.text_requirements,directory,self.settings.media.font_file)
 
+    def voice_requests(self,plan,revision):
+        s=self.settings
+        register=self.ensure if self.director else self.store.ensure
+        audio_jobs,pending={},[]
+        remaining_chars = 0
+        for line in plan.dialogue:
+            voice = "offline-tone" if self.simulated else self.voice(plan, line)
+            payload = tts_payload(s, line.text, voice, line.emotion, line.generation, self.simulated)
+            jid = register(plan.project_id, revision, "tts", line.line_id, payload)
+            audio_jobs[line.line_id] = jid
+            recovery = None if self.simulated else voice_recovery(self.store, plan.project_id, jid, self.store.get(jid))
+            if not self.simulated and not recovery and not self.store.reusable(jid):
+                cached = self.store.reusable_payload("tts", payload, exclude=jid)
+                if cached:
+                    self.store.update(jid, "succeeded", result=cached["result"] | {"reused_from": cached["job_id"]})
+            if not self.store.reusable(jid) and (not recovery or self.retry_unknown):
+                remaining_chars += len(line.text)
+            def tts_handler(directory, line=line, voice=voice, jid=jid, payload=payload):
+                if self.simulated:
+                    return self.tts_provider(line, directory)
+                return synthesize_job(self, jid, payload, directory)
+            pending.append((jid, tts_handler, self.api_slots, None if self.simulated else "tts"))
+        if remaining_chars > s.aliyun.max_tts_characters_per_run:
+            raise AgentError("待生成配音字符数超过单次运行预算；请调整预算或缩短台词")
+        return audio_jobs,pending
+
+    async def voice_batch(self,plan,revision):
+        _,pending=self.voice_requests(plan,revision)
+        await self.batch(self.execute(jid,handler,slot,external=external) for jid,handler,slot,external in pending)
+
+
     async def render(self, plan: Plan, *, no_voice=False, static_only=False, retry_failed=False, retry_unknown=False, keyframes_only=False, _episode_approved=False, _clips_only=False):
+        options=dict(no_voice=no_voice,static_only=static_only,retry_failed=retry_failed,
+                     retry_unknown=retry_unknown,keyframes_only=keyframes_only,_clips_only=_clips_only)
+        result=await self._render_pass(plan,**options,_episode_approved=_episode_approved)
+        if (not _episode_approved and not keyframes_only and result.get("keyframes_only")
+                and not result.get("awaiting_keyframe_confirmation")):
+            return await self._render_pass(plan,**options,_episode_approved=True)
+        return result
+
+    async def _render_pass(self, plan: Plan, *, no_voice=False, static_only=False, retry_failed=False, retry_unknown=False, keyframes_only=False, _episode_approved=False, _clips_only=False):
         # Exact products of this invocation, for review-only assembly on failure.
         self.review_partial = None
         loop = asyncio.get_running_loop()
@@ -328,6 +392,7 @@ class Production:
         image_workflow = video_workflow = None
         video_workflows = {}
         upscale_workflow = None
+        preflight=self.preflight
         def workflow(value, capability=None):
             path=s.local_path(self.root,value)
             if not path.is_file():
@@ -339,13 +404,13 @@ class Production:
         if not self.simulated or self.director:
             if any(shot.image_route == "text" for shot in plan.shots):
                 image_workflow = workflow(s.comfyui.image_workflow)
-                await asyncio.to_thread(self.comfy.preflight, image_workflow)
+                await preflight(image_workflow)
             for shot in plan.shots:
                 w=image_workflow
                 if shot.image_route=="reference":
                     w=workflow(s.comfyui.reference_image_workflow,"reference_image")
                     w.require_reference_count(len(shot.image_references))
-                    await asyncio.to_thread(self.comfy.preflight,w)
+                    await preflight(w)
                 refs = self.image_input(plan,shot)
                 validate_targets(plan,shot,refs)
                 image_contract(plan,shot,w,refs,shot.positive_prompt)
@@ -355,24 +420,22 @@ class Production:
                     fine=s.media.export_profile=="fine"
                     value=(s.comfyui.fine_first_last_workflow if fine else s.comfyui.first_last_workflow) if mode=="first_last" else (s.comfyui.fine_ref2va_workflow if fine else s.comfyui.ref2va_workflow) if mode=="ref2va" else (s.comfyui.fine_video_workflow if fine else s.comfyui.video_workflow)
                     w=workflow(value,mode if mode!="first_frame" else None)
-                    await asyncio.to_thread(self.comfy.preflight,w)
+                    await preflight(w)
                     video_workflows[shot.shot_id]=w
                     video_items = resolve(self.root,self.store,shot.video_references) if mode=="ref2va" else []
                     validate_video(plan,shot,w,video_items,timing(shot.estimated_duration_seconds)[1],s,voice_active=bool(shot.dialogue_ids and not no_voice))
                     if mode=="first_last" and not shot.end_frame:
                         if not shot.end_frame_prompt.strip():
                             raise AgentError(f"镜头 {shot.shot_id} 首尾帧模式缺少尾帧，请上传、选择素材或填写参考编辑指令")
-                        if len(shot.image_references)>2:
-                            raise AgentError("尾帧编辑最多3张参考，包含实际首帧；请把绑定的关键帧参考减少到2张")
-                        resolve(self.root,self.store,shot.image_references,media_type="image")
+                        # Capacity was checked against the end cast plus the actual opening frame above.
                         ew=workflow(s.comfyui.reference_image_workflow,"reference_image")
-                        await asyncio.to_thread(self.comfy.preflight,ew)
+                        await preflight(ew)
                     if mode=="ref2va" and (not shot.video_references or not any(r.purpose!="motion" for r in shot.video_references)):
                         raise AgentError("Ref2VA 首版需要至少一张图片参考；可另加最多2段动作视频")
             video_workflow = next(iter(video_workflows.values()),None)
             if video_workflow and s.comfyui.megapixels>0.98:
                 raise AgentError("H3 生成像素预算不能超过0.98百万像素；请降低生成分辨率，在镜头确认后再安排放大")
-            if video_workflow and s.upscale.enabled:
+            if video_workflow and s.upscale.enabled and not self.director:
                 upscale_workflow = await asyncio.to_thread(prepare_upscale, self)
         images, audio_jobs, pending = {}, {}, []
         register = self.ensure if self.director else self.store.ensure
@@ -390,40 +453,34 @@ class Production:
                     return composite_result(self.image_provider(shot, directory),shot.text_requirements,directory,self.settings.media.font_file)
                 return self.render_image(plan,shot,jid,shot_workflow,shot.positive_prompt,shot.seed,directory)
             pending.append((jid, image_handler, self.gpu_slot, None if self.simulated else "comfy"))
-        remaining_chars = 0
         if not no_voice:
-            for line in plan.dialogue:
-                voice = "offline-tone" if self.simulated else self.voice(plan, line)
-                payload = tts_payload(s, line.text, voice, line.emotion, line.generation, self.simulated)
-                jid = register(plan.project_id, revision, "tts", line.line_id, payload)
-                audio_jobs[line.line_id] = jid
-                recovery = None if self.simulated else voice_recovery(self.store, plan.project_id, jid, self.store.get(jid))
-                if not self.simulated and not recovery and not self.store.reusable(jid):
-                    cached = self.store.reusable_payload("tts", payload, exclude=jid)
-                    if cached:
-                        self.store.update(jid, "succeeded", result=cached["result"] | {"reused_from": cached["job_id"]})
-                if not self.store.reusable(jid) and (not recovery or self.retry_unknown):
-                    remaining_chars += len(line.text)
-                def tts_handler(directory, line=line, voice=voice, jid=jid, payload=payload):
-                    if self.simulated:
-                        return self.tts_provider(line, directory)
-                    return synthesize_job(self, jid, payload, directory)
-                pending.append((jid, tts_handler, self.api_slots, None if self.simulated else "tts"))
-        if remaining_chars > s.aliyun.max_tts_characters_per_run:
-            raise AgentError("待生成配音字符数超过单次运行预算；请调整预算或缩短台词")
-        # Director workers see only one shot. Their full-episode check runs
-        # before casting, and each individual registration is capped above.
+            audio_jobs,voices=self.voice_requests(plan,revision)
+            pending.extend(voices)
         if not self.director and len(images) + len(audio_jobs) + 2 * len(plan.shots) + len(video_workflows) * int(s.upscale.enabled) + 1 > s.limits.max_jobs:
             raise AgentError("任务数量超过预算")
-        await self.batch([self.execute(jid, handler, slot, external=external) for jid, handler, slot, external in pending])
-        if s.quality.enabled:
-            images = await KeyframeQuality(self, plan, revision, image_workflow).run(images)
         awaiting = []
         editorial = {}
         if self.director:
-            for shot in plan.shots:
-                images[shot.shot_id],editorial[shot.shot_id]=await self.director.image_stage(self,plan,shot,images[shot.shot_id],self.image_workflows.get(shot.shot_id,image_workflow),self.image_reference_inputs[shot.shot_id])
-        elif plan.character_lock_enabled:
+            # Queue base images first. Cloud review can overlap the next image.
+            # The single GPU semaphore also serializes any same-model redraws.
+            async def draw(shot,request):
+                jid,handler,slot,external=request
+                await self.execute(jid,handler,slot,external=external)
+                sid=shot.shot_id
+                images[sid],editorial[sid]=await self.director.image_stage(
+                    self,plan,shot,jid,self.image_workflows[sid],self.image_reference_inputs[sid])
+            groups={}
+            for shot,request in zip(plan.shots,pending):
+                groups.setdefault(shot.image_route,[]).append((shot,request))
+            for route in ("text","reference"):
+                await self.batch(draw(*pair) for pair in groups.get(route,()))
+            await self.batch(self.execute(jid,handler,slot,external=external)
+                             for jid,handler,slot,external in pending[len(plan.shots):])
+        else:
+            await self.batch(self.execute(jid,handler,slot,external=external) for jid,handler,slot,external in pending)
+            if s.quality.enabled:
+                images=await KeyframeQuality(self,plan,revision,image_workflow).run(images)
+        if not self.director and plan.character_lock_enabled:
             reviews = self.store.quality_reports(plan.project_id, revision)
             for shot in plan.shots:
                 refs = self.image_reference_inputs[shot.shot_id]
@@ -441,8 +498,6 @@ class Production:
         if keyframes_only:
             gallery=revision_dir / "keyframes.json"
             write_json(gallery,{"shots":{sid:self.store.get(jid)["result"] for sid,jid in images.items()},"scope":"keyframes_only", "editorial": editorial})
-            if cast_preview and not requested["keyframes_only"] and not awaiting:
-                return await self.render(plan, **requested, _episode_approved=True)
             return {"path":str(gallery),"keyframes_only":True,"awaiting_keyframe_confirmation":bool(awaiting),"files":[artifact(gallery)]}
         line_lookup = {line.line_id: line for line in plan.dialogue}
         durations, local_dialogues = {}, {}
@@ -467,9 +522,8 @@ class Production:
             raise AgentError(f"配音及 H3 帧网格对齐后动态镜头超过 {s.comfyui.max_video_seconds} 秒预算；请拆镜头或改为静态运镜")
         video_jobs = {}
         if video_workflow:
-            for shot in plan.shots:
-                if shot.workflow_kind == "text_to_image":
-                    continue
+            replacements=set()
+            async def prepare_video(shot):
                 duration = durations[shot.shot_id]
                 source = self.store.get(images[shot.shot_id])["result"]
                 w=video_workflows[shot.shot_id]
@@ -485,7 +539,7 @@ class Production:
                             deps.append(ejid)
                     elif shot.end_frame_prompt.strip():
                         ew=workflow(s.comfyui.reference_image_workflow,"reference_image")
-                        await asyncio.to_thread(self.comfy.preflight,ew)
+                        await preflight(ew)
                         end_shot,end_items=endpoint_references(self.root,self.store,plan,shot)
                         end_prompt=shot.end_frame_prompt
                         if shot.continuity:
@@ -523,25 +577,46 @@ class Production:
                 _,rule_hash=rules(shot.video_mode)
                 model=s.quality.vision_model or s.aliyun.llm_model
                 self.aliyun.ready("H3提示词",model)
-                context={"mode":shot.video_mode,"duration":duration,"action":shot.action,"camera":shot.camera,"framing":shot.framing,"intent":shot.video_prompt or shot.positive_prompt,"keyframe_description":shot.positive_prompt,"style":plan.style,"subjects":[{"character_id":c.character_id,"appearance":c.appearance,"outfits":[o.model_dump() for o in c.outfits if o.outfit_id in {r.outfit_id for r in shot.characters}]} for c in plan.characters if c.character_id in {r.character_id for r in shot.characters}],"scene":next(scene.description for scene in plan.scenes if scene.scene_id==shot.scene_id),"props":[p.model_dump() for p in plan.props if p.prop_id in shot.prop_ids],"writer_input":"actual_images_and_descriptions" if s.quality.vision_model else "descriptions_only","soundscape":shot.soundscape,"music":shot.music_prompt,"native_audio":shot.native_audio,"dialogue_external":True,"references":[{k:i.get(k) for k in ("label","purpose","target_id","description","sha256","asset_id","version")} for i in labels]}
-                context["structured_requirements"]=task_requirements(plan,shot,"video")
-                pjid=self.ensure(plan.project_id,revision,"video_prompt",shot.shot_id,{"context":context,"rules_hash":rule_hash,"rewriter_version":REWRITER_VERSION,"model":model,"host":s.aliyun.base_url},deps)
+                visible={r.character_id:r for r in shot.characters}
+                context={"mode":shot.video_mode,"duration":duration,"action":shot.action,"camera":shot.camera,
+                         "framing":shot.framing,"intent":shot.video_prompt or shot.positive_prompt,
+                         "keyframe_description":shot.positive_prompt,"style":plan.style,
+                         "subjects":[{"character_id":c.character_id,"appearance":c.appearance,"pose":visible[c.character_id].pose,
+                                      "outfits":[o.model_dump(exclude={"reference_lock"}) for o in c.outfits
+                                                 if o.outfit_id==visible[c.character_id].outfit_id]}
+                                     for c in plan.characters if c.character_id in visible],
+                         "scene":shot.scene_id if len(visible)==1 else next(scene.description for scene in plan.scenes if scene.scene_id==shot.scene_id),
+                         "props":[p.model_dump() for p in plan.props if p.prop_id in shot.prop_ids],
+                         "writer_input":"actual_images_and_descriptions" if s.quality.vision_model else "descriptions_only",
+                         "soundscape":shot.soundscape,"music":shot.music_prompt,"native_audio":shot.native_audio,
+                         "dialogue_external":True,"references":[{k:i.get(k) for k in ("label","purpose","target_id","description","sha256","asset_id","version")} for i in labels]}
+                if shot.continuity:
+                    context["changes"]=[c.model_dump(exclude={"provenance"}) for c in shot.continuity.changes]
+                if shot.video_mode=="ref2va" and plan.character_lock_enabled:
+                    for ref,slot in zip(context["references"],input_map(plan,shot,items)):
+                        if slot.get("identity_targets"):
+                            ref.update(identity_targets=slot["identity_targets"],targets=slot["targets"],
+                                       instruction="Use this portrait for both the named character's face and assigned outfit.")
+                writing={"context":context,"rules_hash":rule_hash,"rewriter_version":REWRITER_VERSION,
+                         "model":model,"host":s.aliyun.base_url}
+                pjid=self.ensure(plan.project_id,revision,"video_prompt",shot.shot_id,writing,deps)
+                if shot.video_generation and self.store.get(pjid)["state"]=="failed":
+                    pjid=self.ensure(plan.project_id,revision,"video_prompt",shot.shot_id,
+                                     {**writing,"generation":shot.video_generation},deps)
                 for dep in deps:
                     attach(self.store,pjid,dep,editorial.get(shot.shot_id,{}).get("assessment") if dep==images[shot.shot_id] else tail_report if shot.video_mode=="first_last" and plan.character_lock_enabled and dep==ejid else None)
                 written=await self.execute(pjid,lambda directory,context=context,labels=labels,model=model:rewrite(self.aliyun,model,context,labels,directory,images=bool(s.quality.vision_model)),self.api_slots,external="vision")
-                if plan.story_facts:
-                    from .planning import review_compiled_prompt
-                    srid=self.ensure(plan.project_id,revision,"prompt_semantic_review",shot.shot_id,{"prompt_sha256":digest(written["prompt"]),"context":task_requirements(plan,shot,"video"),"writer_context":context,"policy":"compiled-semantics-v1","model":s.aliyun.llm_model},[pjid])
-                    await self.execute(srid,lambda directory:review_compiled_prompt(self.aliyun,written["prompt"],context,directory),self.api_slots,external="vision")
-                    deps.append(srid)
+                if self.director and written.get("warnings"):
+                    self.director.report.setdefault("prompt_warnings",{})[shot.shot_id]=written["warnings"]
                 deps.append(pjid)
                 payload = {"prompt":written["prompt"],"prompt_job":pjid,"keyframe_job":images[shot.shot_id],"seed":(shot.seed+shot.video_generation)%(2**63-1),"duration":duration,"first_frame_sha256":source["files"][0]["sha256"],"last_frame_sha256":last.get("sha256",last.get("files",[{}])[0].get("sha256")) if last else None,"references":context["references"],"requirements":task_requirements(plan,shot,"video"),"native_audio":shot.native_audio,"allow_native_dialogue":shot.allow_native_dialogue,"aspect_ratio":plan.aspect_ratio,"megapixels":s.comfyui.megapixels,"workflow_hash":w.hash,"service":s.comfyui.base_url,"generation":shot.video_generation,"mode":shot.video_mode,"profile":s.media.export_profile}
                 payload["keyframe_sha256"]=source["files"][0]["sha256"]
+                if self.store.get(images[shot.shot_id])["payload"].get("replace_video")==shot.video_generation:
+                    payload["redraw"]=1
                 if shot.video_mode=="ref2va":payload["first_frame_sha256"]=None
                 jid = self.ensure(plan.project_id, revision, "video", shot.shot_id, payload, deps)
                 for dep in deps:
                     attach(self.store,jid,dep,editorial.get(shot.shot_id,{}).get("assessment") if dep==images[shot.shot_id] else tail_report if shot.video_mode=="first_last" and plan.character_lock_enabled and dep==ejid else None)
-                video_jobs[shot.shot_id] = jid
                 def video_handler(directory, jid=jid, payload=payload, source=source, last=last,items=items,w=w,shot=shot,candidate_payload=None):
                     payload=candidate_payload or payload
                     motions=[]
@@ -553,12 +628,69 @@ class Production:
                                     fail("motion_source_changed","动作参考源视频在转换前改变",objects=[i.get("asset_id","")])
                                 motions.append(self.media.motion_reference(Path(i["path"]),directory/f"motion-{index}.webp"))
                     return self.comfy.run(jid,w,{k:payload[k] for k in ("prompt","seed","duration","aspect_ratio","megapixels")}|{"prefix":f"manju/{plan.project_id}/{jid}"},directory,Path(source["path"]) if shot.video_mode!="ref2va" else None,last_frame=Path(last["path"]) if last else None,references=[Path(i["path"]) for i in items if i["media_type"]=="image"] if shot.video_mode=="ref2va" else [],videos=motions)
-                await self.execute(jid, video_handler, self.gpu_slot, external="comfy")
-                if self.director:
-                    selected,accepted=await self.director.video_stage(self,plan,shot,jid,video_handler)
-                    video_jobs[shot.shot_id]=selected
-                    self.director.video_acceptances[shot.shot_id]=accepted
-                video_jobs[shot.shot_id+"_handler"]=video_handler
+                return jid,video_handler
+
+            def fallback(shot,exc):
+                if not self.director:
+                    raise exc
+                self.director.stop_check()
+                self.director.warn(shot,"video","使用关键帧运镜。"+safe_error(exc))
+                video_jobs.pop(shot.shot_id,None)
+
+            # Finish all tails and rewrites before the first H3 dispatch.
+            prepared={}
+            async def prepare_shot(shot):
+                try:
+                    prepared[shot.shot_id]=await prepare_video(shot)
+                except (AgentError,httpx.TransportError,OSError,ValueError) as exc:
+                    fallback(shot,exc)
+            await self.batch(prepare_shot(shot) for shot in plan.shots if shot.shot_id in video_workflows)
+            async def animate(shot):
+                sid=shot.shot_id
+                jid,handler=prepared[sid]
+                try:
+                    await self.execute(jid,handler,self.gpu_slot,external="comfy")
+                    if self.director:
+                        selected,accepted=await self.director.video_stage(self,plan,shot,jid,handler)
+                        if selected:
+                            video_jobs[sid]=selected
+                            self.director.video_acceptances[sid]=accepted
+                    else:
+                        video_jobs[sid]=jid
+                        video_jobs[sid+"_handler"]=handler
+                except (AgentError,httpx.TransportError,OSError,ValueError) as exc:
+                    fallback(shot,exc)
+            await self.batch(animate(shot) for shot in plan.shots if shot.shot_id in prepared)
+            # A video can expose a bad opening that the first review could not
+            # judge. Collect those shots, switch back to Qwen once, then H3 once.
+            if self.director and self.director.redraw_after_video:
+                d=self.director
+                for shot in plan.shots:
+                    sid=shot.shot_id
+                    if sid not in d.redraw_after_video:continue
+                    verdict=d.redraw_after_video.pop(sid)
+                    try:
+                        original=images[sid]
+                        candidate=await d.repaired_image(self,plan,shot,original,self.image_workflows[sid],
+                                                         self.image_reference_inputs[sid],1,verdict,replace_video=True)
+                        decision,checked=await d.review(self,plan,shot,candidate,"image")
+                        if decision["decision"]!="pass":continue
+                        from .acceptance import adopt_checked
+                        accepted=adopt_checked(self.store,checked,evidence={"stage":"image"})
+                        d.remember_stage(shot,"image",candidate,accepted)
+                        images[sid],editorial[sid]=d.save_image_adoption(self,plan,shot,original,candidate,accepted)
+                        warnings=d.report["shot_warnings"][sid]
+                        warnings.pop("image",None)
+                        warnings.pop("video",None)
+                        if not warnings:d.report["shot_warnings"].pop(sid)
+                        video_jobs.pop(sid,None)
+                        d.report["stage_results"][sid].pop("video",None)
+                        replacements.add(sid)
+                    except (AgentError,httpx.TransportError,OSError,ValueError):
+                        d.stop_check()
+                prepared.clear()
+                await self.batch(prepare_shot(shot) for shot in plan.shots if shot.shot_id in replacements)
+                await self.batch(animate(shot) for shot in plan.shots if shot.shot_id in prepared)
         for shot in plan.shots:
             handler=video_jobs.pop(shot.shot_id+"_handler",None)
             if handler and s.quality.video_enabled:
@@ -577,11 +709,7 @@ class Production:
             video_jobs = await upscaler.run(video_jobs,video_acceptance)
             video_acceptance.update(upscaler.assessments)
             for shot in plan.shots:
-                if shot.shot_id in video_jobs and self.director:
-                    source=self.director.video_acceptances[shot.shot_id]
-                    if video_jobs[shot.shot_id]!=source["binding"]["job_id"]:
-                        video_jobs[shot.shot_id],video_acceptance[shot.shot_id]=await self.director.upscale_stage(self,plan,shot,video_jobs[shot.shot_id],source,upscale_workflow)
-                elif shot.shot_id in video_jobs and plan.character_lock_enabled:
+                if shot.shot_id in video_jobs and plan.character_lock_enabled:
                     video_acceptance[shot.shot_id]=require_manual(self.store,video_jobs[shot.shot_id],task_requirements(plan,shot,"upscale"),{"quality":s.quality.model_dump(),"upscale":s.upscale.model_dump()},scope="upscale_visual")
         clip_jobs, requests = {}, []
         for shot in plan.shots:
@@ -591,19 +719,36 @@ class Production:
             payload = {"source_sha256": source["files"][0]["sha256"], "duration": durations[shot.shot_id], "is_video": is_video, "camera": shot.camera, "media": {"width": s.media.width, "height": s.media.height, "fps": s.media.fps, "renderer_version": 2}, "simulated": self.simulated,"native_audio":shot.native_audio}
             if is_video:
                 payload.update(source_job=source_jid, upscale=upscale_policy(s), upscale_generation=shot.upscale_generation)
-                if self.director:
-                    from .clip_repair import replay
-                    payload = replay(self.director, shot, payload)
+            elif self.director and shot.shot_id in video_workflows:
+                payload.update(camera=shot.camera if any(x in shot.camera for x in ("推","拉","平移")) else "缓慢推近",native_audio="mute")
             acceptance = video_acceptance.get(shot.shot_id) if is_video else editorial.get(shot.shot_id,{}).get("assessment")
             if not is_video and not acceptance and s.quality.enabled:
                 acceptance=self.store.quality_reports(plan.project_id,revision).get(shot.shot_id,{}).get("assessment")
             jid = register(plan.project_id, revision, "clip", shot.shot_id, payload, [source_jid])
             attach(self.store,jid,source_jid,acceptance)
             clip_jobs[shot.shot_id] = jid
-            def clip_handler(directory, source=source, duration=durations[shot.shot_id], is_video=is_video, camera=shot.camera,native_audio=shot.native_audio, crop=payload.get("crop_position")):
+            def clip_handler(directory, source=source, duration=durations[shot.shot_id], is_video=is_video, camera=payload["camera"],native_audio=payload["native_audio"], crop=payload.get("crop_position")):
                 options = {"crop_position":crop} if crop else {}
                 return self.media.make_clip(Path(source["path"]), directory / "clip.mp4", duration, is_video, camera,native_audio,**options)
-            requests.append(self.execute(jid, clip_handler, self.edit_slot))
+            async def cut(shot=shot,jid=jid,handler=clip_handler,is_video=is_video):
+                try:
+                    await self.execute(jid,handler,self.edit_slot)
+                except (AgentError,OSError) as exc:
+                    if not self.director or not is_video:raise
+                    self.director.stop_check()
+                    sid=shot.shot_id
+                    self.director.warn(shot,"clip","视频无法剪辑，改用关键帧运镜。"+safe_error(exc))
+                    video_jobs.pop(sid,None)
+                    origin=images[sid]
+                    still=self.store.get(origin)["result"]
+                    data={"source_sha256":still["files"][0]["sha256"],"duration":durations[sid],
+                          "is_video":False,"camera":"缓慢推近","media":s.media.model_dump(),"native_audio":"mute"}
+                    fallback_id=register(plan.project_id,revision,"clip",sid,data,[origin])
+                    attach(self.store,fallback_id,origin,editorial[sid]["assessment"])
+                    await self.execute(fallback_id,lambda directory:self.media.make_clip(
+                        Path(still["path"]),directory/"clip.mp4",durations[sid],False,data["camera"]),self.edit_slot)
+                    clip_jobs[sid]=fallback_id
+            requests.append(cut())
         await self.batch(requests)
         clip_acceptance={}
         clips, dialogue = [], []
@@ -615,20 +760,9 @@ class Production:
                 dialogue.append({**line, "start": line["start"] + offset, "end": line["end"] + offset})
             offset += clip["duration"]
         self.review_partial = {"clips":clips,"dialogue":dialogue,"duration":offset,"dependencies":list(clip_jobs.values())+list(audio_jobs.values()),"clip_acceptance":clip_acceptance}
-        if self.director:
-            for shot in plan.shots:
-                try:
-                    position = self.store.get(clip_jobs[shot.shot_id])["payload"].get("crop_position")
-                    crop = {"mode":"source_fill", "position":position} if position else "center_fill; sampled_subject_visibility_checked_after_crop"
-                    _,clip_acceptance[shot.shot_id]=await self.director.check_stage(self,plan,shot,clip_jobs[shot.shot_id],"clip",context_extra={"rendered_media":s.media.model_dump(),"crop":crop})
-                except AgentError as exc:
-                    detail=exc.problem
-                    if detail["code"]!="director_visual_blocked" or detail["evidence"].get("verdict",{}).get("decision")!="rework":raise
-                    await self.director.repair_rendered_shot(shot,clip_jobs[shot.shot_id],detail,"clip",video=shot.shot_id in video_jobs)
-                    return await self.render(plan,no_voice=no_voice,static_only=static_only,retry_failed=retry_failed,retry_unknown=False,keyframes_only=keyframes_only,_episode_approved=_episode_approved,_clips_only=_clips_only)
         quality = {"enabled": True, "scope": "keyframes_only", "shots": {sid: {k: report[k] for k in ("run_id", "status", "selected_job", "identity_checked")} for sid, report in self.store.quality_reports(plan.project_id, revision).items()}} if s.quality.enabled else {"enabled": False}
         if _clips_only:
-            return {"clips":clips,"dialogue":dialogue,"duration":offset,"dependencies":list(clip_jobs.values())+list(audio_jobs.values()),"clip_acceptance":clip_acceptance}
+            return {**self.review_partial,"video_jobs":video_jobs,"clip_jobs":clip_jobs}
         quality["video_review"]={"enabled":s.quality.video_enabled,"scope":"configured_sampled_frames_no_audio","shots":self.store.video_quality(plan.project_id,revision) if s.quality.video_enabled else {}}
         if plan.character_lock_enabled:
             quality["editorial"] = {"scope": "episode_keyframes", "automatic_check_enabled": s.quality.enabled,

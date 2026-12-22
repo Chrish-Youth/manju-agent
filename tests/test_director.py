@@ -69,7 +69,8 @@ class Harness:
         write_json(root/"config.json",self.settings.model_dump())
         def image(shot,directory):
             self.generations.append((shot.shot_id,shot.positive_prompt))
-            path=directory/"image.png";Image.new("RGB",(180,320),(50+len(self.generations),60,70)).save(path)
+            size=(256,256) if shot.shot_id.startswith("look_") else (180,320)
+            path=directory/"image.png";Image.new("RGB",size,(50+len(self.generations),60,70)).save(path)
             return {"path":str(path),"files":[artifact(path)]}
         self.p=Production(root,self.settings.model_copy(deep=True),simulated=True,image_provider=image,tts_provider=tts_provider)
         def call(**kw):

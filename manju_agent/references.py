@@ -80,12 +80,21 @@ def review_references(root, store, plan, shot):
         if item["purpose"] == "character" and item["target_id"] and item["media_type"] == "image":
             refs[item["target_id"]] = item
     if plan.character_lock_enabled:
-        from .character_lock import locked_item
+        from .character_lock import locked_item, same_lock
         for cast in shot.characters:
             c = next(c for c in plan.characters if c.character_id == cast.character_id)
             identity = next(i for i in plan.visual_identities if i.visual_identity_id == c.visual_identity_id)
-            refs[c.character_id] = locked_item(root, store, identity.reference_lock, "character")
+            if identity.reference_lock:
+                refs[c.character_id] = locked_item(root, store, identity.reference_lock, "character")
+            else:
+                refs.pop(c.character_id, None)
             if cast.outfit_id:
                 outfit = next(o for o in c.outfits if o.outfit_id == cast.outfit_id)
-                refs[f"outfit:{c.character_id}/{cast.outfit_id}"] = locked_item(root, store, outfit.reference_lock, "outfit")
+                key = f"outfit:{c.character_id}/{cast.outfit_id}"
+                if same_lock(identity.reference_lock, outfit.reference_lock):
+                    refs[key] = refs[c.character_id]
+                elif outfit.reference_lock:
+                    refs[key] = locked_item(root, store, outfit.reference_lock, "outfit")
+                else:
+                    refs.pop(key, None)
     return refs

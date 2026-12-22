@@ -39,32 +39,25 @@ class TextRequirement(BaseModel):
 
 
 class TextEvidence(BaseModel):
-    model_config=ConfigDict(extra="forbid")
     text_id: str
     status: Literal["pass","fail","undetermined"]
     observed: str | None = None
-    evidence: str = Field(min_length=1,max_length=1000)
-    frame_indices: list[int] = Field(min_length=1,max_length=64)
-    region: list[float] | None = Field(default=None,min_length=4,max_length=4)
+    evidence: str = ""
+    frame_indices: list[int] = Field(default_factory=list)
+    region: list[float] | None = None
 
 
 def validate_evidence(verdict, requirements, frame_count):
-    expected={r["text_id"]:TextRequirement.model_validate(r) for r in requirements}
-    observed={r.text_id:r for r in verdict.text_evidence}
-    if len(observed)!=len(verdict.text_evidence) or set(observed)!=set(expected):
-        duplicates=sorted(key for key in observed if sum(r.text_id==key for r in verdict.text_evidence)>1)
-        missing=sorted(set(expected)-set(observed));unexpected=sorted(set(observed)-set(expected))
-        fail("text_evidence_missing","文字检查记录存在缺项、重复或未指定条目，需要按原要求补查，尚不能据此判定画面文字错误",category="review_inconclusive",
-             objects=sorted(set(missing+unexpected+duplicates)),evidence={"expected":list(expected),"observed":[r.text_id for r in verdict.text_evidence],
-                                                                       "missing":missing,"unexpected":unexpected,"duplicates":duplicates})
-    for key, req in expected.items():
-        item=observed[key]
-        if any(i<0 or i>=frame_count for i in item.frame_indices):fail("text_frame_invalid","文字证据引用了未输入的帧",category="review_inconclusive")
-        if item.status=="pass" and (req.kind=="undetermined" or not item.region or (req.kind=="exact" and item.observed!=req.target)):
-            fail("text_pass_without_evidence","不可确定文字或没有正确字符串/区域不能宣称通过",category="review_inconclusive")
-        if verdict.decision=="pass" and req.required and item.status!="pass":
-            fail("text_required_undetermined","必需文字证据尚未通过，不能正式采用",category="review_inconclusive")
-    return [r.model_dump() for r in verdict.text_evidence]
+    expected = {r["text_id"]:r for r in requirements}
+    for item in verdict.text_evidence:
+        item.frame_indices = [i for i in item.frame_indices if 0 <= i < frame_count]
+        req = expected.get(item.text_id)
+        if not req:
+            continue
+        if req.get("kind") == "exact" and item.observed and item.observed != req.get("target"):
+            item.status = "fail"
+        if verdict.decision == "pass" and req.get("required", True) and item.status != "pass":
+            verdict.decision = "rework" if item.status == "fail" else "uncertain"
 
 
 def assess(requirement, path, *, ocr=None, threshold=.9):

@@ -12,7 +12,7 @@ VERSION = "review-settings-v1"
 # Default to material. Only explicitly named controls may change under a review.
 SCHEDULING = {
     "limits": ("max_jobs", "max_retries"),
-    "autonomy": ("max_model_calls", "max_gpu_tasks", "max_runtime_seconds", "shot_concurrency"),
+    "autonomy": ("max_model_calls", "max_gpu_tasks", "shot_concurrency"),
     "aliyun": ("timeout_seconds", "api_concurrency", "max_tts_characters_per_run"),
     "comfyui": ("job_timeout_seconds", "poll_seconds"),
 }

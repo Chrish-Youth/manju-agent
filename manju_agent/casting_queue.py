@@ -2,11 +2,60 @@
 from types import SimpleNamespace
 
 from .acceptance import current
-from .character_lock import bind, locked_item, make_lock
+from .character_lock import bind, locked_item, make_lock, single_outfit
 from .diagnostics import fail
 from .director_review import unresolved_review
 from .review_scope import review_block, basis
-from .util import AgentError, digest
+from .util import AgentError, UnknownSubmission, digest
+
+
+def check_pending_look(store, project, shot, payload):
+    """Allow the original reconciliation path, including a repair of the same portrait."""
+    with store.lock:
+        pending=store.db.execute("""
+            SELECT CASE WHEN j.kind='look_candidate' THEN j.input_hash ELSE base.input_hash END
+            FROM jobs j LEFT JOIN jobs base ON base.job_id=json_extract(j.payload,'$.repair_basis_job')
+                AND base.kind='look_candidate' AND base.project_id=j.project_id AND base.logical_id=j.logical_id
+            WHERE j.project_id=? AND j.logical_id=? AND j.kind IN ('look_candidate','image_candidate')
+            AND (j.state IN ('submitting','queued','running','validating','unknown') OR EXISTS (
+                SELECT 1 FROM jobs r WHERE r.project_id=j.project_id AND r.kind='director_review'
+                AND r.state IN ('submitting','queued','running','validating','unknown')
+                AND json_extract(r.payload,'$.source_job')=j.job_id
+            ))""",(project,shot)).fetchall()
+    expected=digest(payload)
+    if any(row[0]!=expected for row in pending):
+        raise UnknownSubmission("同一角色定妆已有未对账的生成或审核请求，不能因构图变化再次提交")
+
+
+def current_casting_report(root, store, plan, report):
+    """Project an old failed outfit attempt onto the current locks for display only."""
+    failed=report.get("casting_problems",{})
+    if not failed or report.get("snapshot_hash")==digest(plan.model_dump()):
+        return report
+    stale={}
+    for key,row in failed.items():
+        if not row.get("outfit_id") or row.get("code")!="strategy_ineffective":
+            continue
+        try:
+            c=next(c for c in plan.characters if c.character_id==row["character_id"])
+            identity=next(i for i in plan.visual_identities if i.visual_identity_id==c.visual_identity_id)
+            current=locked_item(root,store,identity.reference_lock,"character")
+            job=store.get(row["job_id"])
+            refs=job["payload"].get("refs",[])
+            if (job["project_id"]==plan.project_id and job["kind"] in {"look_candidate","image_candidate"}
+                    and job["state"]=="succeeded" and len(refs)==1 and refs[0].get("purpose")=="character"
+                    and refs[0].get("target_id")==c.character_id and refs[0].get("sha256")
+                    and refs[0]["sha256"]!=current["sha256"]):
+                stale[key]=job["logical_id"]
+        except (AgentError, StopIteration, KeyError, OSError):
+            continue
+    if not stale:
+        return report
+    view={**report,"casting_problems":{k:v for k,v in failed.items() if k not in stale}}
+    last=report.get("last_problem") or {}
+    if last.get("code")=="strategy_ineffective" and last.get("objects") and set(last["objects"])<=set(stale.values()):
+        view["historical_blocks"]=[*report.get("historical_blocks",[]),view.pop("last_problem")]
+    return view
 
 
 def audition(d, character, outfit, job_id, *, reference=None, assessment=None, problem=None):
@@ -130,7 +179,13 @@ def candidates(root, store, settings, plan, report, *, decision=None, inputs=Non
                           lock.reference.model_dump(),lock.sha256])
             entry.update(can_confirm=True,confirmation_id=token)
             lock.evidence={"assessment":row["assessment"]["token"],"confirmation_id":token,"source_job":row["job_id"]}
-            ready[token]=(outfit or identity,lock,members if shared else [])
+            combined = None if outfit else single_outfit(plan, c)
+            if combined:
+                review = store.get(row["assessment"]["evidence"]["review_job"])
+                ctx = review["payload"]["context"]
+                if (ctx.get("outfit"), ctx.get("state")) != (combined.description, combined.state):
+                    combined = None
+            ready[token]=(outfit or identity,lock,members if shared else [],combined)
         except (AgentError,KeyError,OSError,TypeError,ValueError) as exc:
             entry["message"]=str(exc) if isinstance(exc,AgentError) else "候选证据不完整，请重新检查。"
     if decision is None:
@@ -147,10 +202,12 @@ def candidates(root, store, settings, plan, report, *, decision=None, inputs=Non
                 or choice["confirm"] is not True or not isinstance(choice["confirmation_id"],str)
                 or choice["confirmation_id"] not in ready):
             raise AgentError("候选已改变、重复或未经明确确认。")
-        slot,lock,members=ready.pop(choice["confirmation_id"])
+        slot,lock,members,combined=ready.pop(choice["confirmation_id"])
         if choice["confirm_shared"] is not bool(members):
             raise AgentError("共享同一张脸需要单独明确确认。")
         slot.reference_lock=lock
+        if combined and not combined.reference_lock:
+            combined.reference_lock=lock.model_copy(deep=True)
         for member in members:
             member.shared_identity_confirmed=True
             member.shared_identity_actor="user"

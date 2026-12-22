@@ -13,7 +13,7 @@ from .util import AgentError, digest, read_json, write_json
 BASE_FIELDS = ("integrated_multimodal_description","overall_soundscape","non_diegetic_music")
 REF_FIELDS = ("subject_definitions","summary","retention_analysis","detailed_description","overall_soundscape","non_diegetic_music")
 RULE_DIR = Path(__file__).parent / "prompt_rules"
-REWRITER_VERSION="h3-structured-v2"
+REWRITER_VERSION="h3-structured-v3"
 
 
 def timing(seconds):
@@ -67,11 +67,6 @@ def assemble(mode, duration, fields, labels):
     for number in re.findall(r"\b(\d+(?:\.\d+)?) seconds?\b",text):
         if float(number)>duration+0.006:
             raise AgentError("提示词秒数超过最终视频时长")
-    # A language check catches an unrewritten Chinese body while permitting
-    # original dialogue/visible text inside the guide's explicit quote forms.
-    ordinary=re.sub(r"<d>.*?</d>|\"[^\"]*\"", "", text,flags=re.S)
-    if re.search(r"[\u4e00-\u9fff]",ordinary):
-        raise AgentError("H3 正文须按官方规则重写为英文；对白与可见文字保留原文")
     if mode == "first_frame":
         if len(labels) != 1:
             raise AgentError("首帧模式必须实际输入一张首帧")
@@ -81,6 +76,59 @@ def assemble(mode, duration, fields, labels):
             raise AgentError("首尾帧模式缺少实际首帧或尾帧")
         text = f"How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot 1) aligns with the {duration:.2f}-second mark of the target video.\n\n" + text
     return text
+
+
+_PROTECTED = re.compile(r"""(<d>.*?</d>|"[^"]*"|“[^”]*”|‘[^’]*’|(?<!\w)'[^']*'(?!\w)|「[^」]*」|『[^』]*』)""", re.S)
+_HAN = re.compile(r'[\u4e00-\u9fff]+')
+
+def _clean_field(value):
+    parts = _PROTECTED.split(value)
+    for i in range(0, len(parts), 2):
+        def gloss(match):
+            gloss = match.group(1).strip()
+            if match.string[:match.start()].rstrip().lower().endswith(gloss.lower()):
+                return ""
+            return " " + gloss + " "
+        parts[i] = re.sub(r'[\u4e00-\u9fff]+\s*[(（]([a-zA-Z][a-zA-Z \x27’-]*)[)）]', gloss, parts[i])
+    return "".join(parts).strip()
+
+
+def _english_fields(client, model, body, directory):
+    """Correct only ordinary prose. Keep the original reply and quoted text intact."""
+    body = {k:_clean_field(v) for k,v in body.items()}
+    def words():
+        return list(dict.fromkeys(_HAN.findall(_PROTECTED.sub("", "\n".join(body.values())))))
+    pending = words()
+    if not pending:
+        return body, []
+    repair = directory / "translations.json"
+    if not repair.exists():
+        # A partial reply must not start a fresh translation on every resume.
+        write_json(repair, {})
+        try:
+            response = client.call(model=model, temperature=0, max_tokens=1000, messages=[
+                {"role":"system","content":[{"text":"Translate only the supplied terms in a video direction. Return a JSON object mapping each original term to its concise English equivalent."}]},
+                {"role":"user","content":[{"text":json.dumps(pending,ensure_ascii=False)}]}])
+            from .aliyun import choice_text
+            translated = json.loads(choice_text(response["output"]["choices"][0]))
+            if isinstance(translated, dict):
+                write_json(repair, translated)
+        except (AgentError, ValueError, IndexError, TypeError, KeyError) as exc:
+            if isinstance(exc, AgentError) and exc.problem.get("code")=="director_stopped":
+                raise
+    translated = read_json(repair)
+    def replace(match):
+        word = translated.get(match[0])
+        if isinstance(word,str) and re.fullmatch(r"[A-Za-z][A-Za-z '\u2019-]{0,120}",word):
+            return " "+word+" "
+        return match[0]
+    for key,value in body.items():
+        body[key] = "".join(part if i%2 else _HAN.sub(replace,part)
+                            for i,part in enumerate(_PROTECTED.split(value)))
+    residual = words()
+    if sum(map(len,residual)) > 16:
+        raise AgentError("H3 正文仍有大段未翻译内容，无法用作动态指令")
+    return body, (["H3 指令含少量未译词，已继续生成"] if residual else [])
 
 
 def rewrite(client, model, context, labels, directory, *, images=False):
@@ -109,12 +157,17 @@ def rewrite(client, model, context, labels, directory, *, images=False):
         if saved.get("finish_reason")=="length":
             raise ValueError("truncated")
         body=json.loads(saved["text"])
+        if not isinstance(body,dict) or set(body)!=set(fields) or not all(isinstance(v,str) for v in body.values()):
+            raise ValueError("fields")
+        body,warnings=_english_fields(client,model,body,directory)
+        if warnings:
+            print("[warning] "+warnings[0],flush=True)
         prompt=assemble(context["mode"],context["duration"],body,labels)
     except (ValueError,KeyError,TypeError) as exc:
         raise AgentError("H3 提示词返回格式无效；请查看已保存原文，更换支持 JSON 的编剧模型") from exc
     path=directory / "h3-prompt.json"
-    write_json(path,{"prompt":prompt,"fields":body,"context":context,"guide_hash":guide_hash,"rewriter_version":REWRITER_VERSION,"request_id":saved.get("request_id")})
-    return {"path":str(path),"prompt":prompt,"files":[artifact(path),artifact(manifest)]}
+    write_json(path,{"warnings":warnings,"prompt":prompt,"fields":body,"context":context,"guide_hash":guide_hash,"rewriter_version":REWRITER_VERSION,"request_id":saved.get("request_id")})
+    return {"warnings":warnings,"path":str(path),"prompt":prompt,"files":[artifact(path),artifact(manifest)]}
 
 
 def correction_prompt(payload, issues):

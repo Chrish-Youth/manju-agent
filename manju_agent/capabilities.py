@@ -225,7 +225,9 @@ class Catalog:
             # Some earlier executors saved the one record, others the history map.
             record=saved.get(job["prompt_id"],saved)
             prompt=record.get("prompt",[])
-            if len(prompt)>2 and digest(prompt[2])==digest(api) and record.get("status",{}).get("status_str")=="success":
+            from .comfy import same_graph, record_job_id, matches_submission
+            if (record_job_id(record) == job["job_id"] and prompt[1] == job["prompt_id"]
+                    and same_graph(prompt[2], api) and record.get("status",{}).get("status_str")=="success"):
                 proof="saved_graph_and_history_audited";artifacts += [artifact(graph),artifact(history)]
         # Hash submitted-input receipts too. Legacy files may lack these, which
         # is reported rather than reconstructed as if observed at execution.
@@ -243,7 +245,11 @@ class Catalog:
         submission=directory/"submission.json";mapping="not_recorded"
         if submission.is_file():
             submitted=read_json(submission)
-            valid=submitted.get('input_hash')==job['input_hash'] and submitted.get('graph_sha256')==digest(read_json(graph)) and submitted.get('history_graph_sha256')==submitted.get('graph_sha256') and submitted.get('input_evidence')=='local_uploads_hashed'
+            valid = (proof != "legacy_missing" and submitted.get("input_hash") == job["input_hash"]
+                     and matches_submission(submitted,api)
+                     and submitted.get("prompt_id",job["prompt_id"])==job["prompt_id"]
+                     and submitted.get("attempt",job["attempts"])==job["attempts"]
+                     and submitted.get("input_evidence") == "local_uploads_hashed")
             files=submitted.get('resolved_files',[])
             valid=valid and all(Path(f['path']).is_file() and file_hash(Path(f['path']))==f['sha256'] for f in files)
             mapping="saved_input_graph_history_verified" if valid else "incomplete_or_changed"
@@ -292,7 +298,10 @@ def workflow_for(settings,root,wanted):
 def require_job(d,p,job):
     if p.simulated or job["kind"] not in GPU_KINDS:return
     name,workflow=workflow_for(p.settings,p.root,job["payload"].get("workflow_hash"))
-    env=environment(workflow,p.settings,p.comfy)
+    env=p.environments.get(workflow.hash)
+    if env is None:
+        env=environment(workflow,p.settings,p.comfy)
+        p.environments[workflow.hash]=env
     shot=next((s for s in d.plan.shots if s.shot_id==job["logical_id"]),None)
     case=case_for(d.plan,shot,job["kind"]) if shot else "casting_candidate"
     requested=actual_profile(p.root,p.store,p.media,job)
@@ -328,5 +337,6 @@ def precheck(d,*,static_only=False,keyframes_only=False):
         capability=registered[name][1]
         if capability:workflow.require(capability)
         env=environment(workflow,d.production_settings,p.comfy)
+        p.environments[workflow.hash]=env
         readiness=catalog.route_readiness(workflow,env)
         d.report.setdefault("route_readiness",{})[name]=readiness
