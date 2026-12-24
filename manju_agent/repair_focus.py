@@ -20,7 +20,7 @@ def targets(shot, issues, duration=None):
         if code == "wrong_scene_prop":
             value["scene_id"] = shot.scene_id
             value["props"] = [prop] if prop else sorted(props)
-        if character or code in {"identity_mismatch", "missing_subject", "wrong_state", "motion_drift"}:
+        if character or code in {"identity_mismatch", "missing_subject", "extra_subject", "wrong_state", "motion_drift"}:
             value["characters"] = [character] if character else sorted(cast)
         if duration is not None and issue.get("at_seconds") is not None:
             # Review times are segment-local. make_clip starts at source frame
@@ -43,7 +43,7 @@ def intent(shot, verdict, recipe, duration=None):
 
 
 def instructions(shot, focus, references):
-    """H3 uses English body text. Refer to objects by frozen, schema-checked IDs."""
+    """Keep IDs in repair evidence. H3 sees only timing, actions and real reference labels."""
     directions = []
     continuity = shot.continuity
     cast = {c.character_id:c.outfit_id for c in shot.characters}
@@ -54,39 +54,10 @@ def instructions(shot, focus, references):
             when = f"around {start:g} seconds" if start == end else f"from {start:g} to {end:g} seconds"
             parts.append(f"Focus {when} and maintain continuity on both sides")
         if "scene_id" in target:
-            if continuity and continuity.end.scene_id != shot.scene_id:
-                parts.append("follow only the prescribed scene change from " + shot.scene_id + " to " + continuity.end.scene_id)
-            else:
-                parts.append("retain the specified setting " + shot.scene_id)
-        for cid in target.get("characters", []):
-            text = "track character " + cid
-            if cast[cid]:
-                text += " in the assigned starting outfit " + cast[cid]
-                if continuity:
-                    end = continuity.end.outfits.get(cid)
-                    if end and end != cast[cid]:
-                        text += " with only the prescribed transition to " + end
-            parts.append(text)
-        for pid in target.get("props", []):
-            text = "track the original prop " + pid
-            if continuity:
-                start = continuity.start.prop_owners.get(pid)
-                end = continuity.end.prop_owners.get(pid)
-                if start and end:
-                    if start == end:
-                        text += " with the assigned owner " + start + " at both endpoints"
-                    else:
-                        text += " through the prescribed transfer from " + start + " to " + end
-                elif start:
-                    text += " initially held by " + start
-                elif end:
-                    text += " held at the end by " + end
-                if pid in continuity.start.prop_states and pid in continuity.end.prop_states:
-                    if continuity.start.prop_states[pid] != continuity.end.prop_states[pid]:
-                        text += " with only the specified change in its physical state"
-                    else:
-                        text += " preserving its specified physical state"
-            parts.append(text)
+            change = continuity and continuity.end.scene_id != shot.scene_id
+            parts.append("follow the scripted scene transition" if change else "retain the original setting")
+        if target.get("props"):
+            parts.append("preserve the specified props, including any scripted handoffs and state changes")
         people = set(target.get("characters", []))
         ids = set(target.get("props", [])) | people
         if target.get("scene_id"):
@@ -103,9 +74,8 @@ def instructions(shot, focus, references):
             directions.append(". ".join(parts) + ".")
     if not directions:
         return ""
-    return (" " + " ".join(directions) +
-            " Preserve the original action, endpoint poses and timing. Allow only the scripted state changes."
-            " Object identifiers are tracking labels and must never appear as captions.")
+    return (" " + " ".join(dict.fromkeys(directions)) +
+            " Preserve the original action, endpoint poses and timing. Allow only the scripted state changes.")
 
 
 def manual_target(item):

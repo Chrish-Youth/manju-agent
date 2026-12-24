@@ -27,6 +27,108 @@ function desk(items){
 }
 const item={review_id:'bound-v1',shot_id:'s5',index:5,stage:'clip',status:'pending',can_decide:true,media:'/media/current',action:'look toward monitor',
   references:[{url:'/media/locked',label:'人物定妆基准'}],issues:[{title:'人物长相与定妆基准不一致',expected:'原定妆五官',evidence:'模型认为鼻形和下颌不一致'}],model_summary:'original negative model verdict'};
+
+function portraitDesk(){
+  const {ctx,state,nodes,calls}=desk([]);
+  Object.assign(ctx,{sectionCharacter:"",sectionKey:"",icon:()=>new Element("i"),facts:()=>{},characterShots:()=>[],
+    perform:async(...args)=>{calls.push(args);return true;},window:{confirm:()=>true}});
+  for(const script of ["production","casting"])vm.runInContext(fs.readFileSync(path.join(__dirname,"../manju_agent/web/"+script+".js"),"utf8"),ctx);
+  const role=(id,other)=>({character_id:id,visual_identity_id:id,name:id,appearance:"黑发",forbidden_identities:[other],
+    outfits:[{outfit_id:"sweater",description:"针织衫",state:"干燥"}]});
+  const image=(project,id,name)=>({asset_id:name,name,kind:"character",version:1,media_type:"image",url:"/"+name,
+    source_job:name,casting_origin:{project_id:project,character_id:id,visual_identity_id:id}});
+  Object.assign(state,{casting_scope:"current",production_strategy:"autonomous",character_lock_enabled:true,
+    characters:[role("a","b"),role("b","a")],visual_identities:[{visual_identity_id:"a"},{visual_identity_id:"b"}],shots:[],
+    casting_tasks:[{character_id:"b",outfit_id:"",can_confirm:false,alternatives:[0,1].map(i=>({
+      media:"/failed"+i,job_id:"failed"+i,token:"choice"+i,redraw:i,summary:"背景",issues:[]}))}],
+    library:[image("old","b","foreign"),image("fixture","a","otherRole"),image("fixture","b","manual"),
+      {asset_id:"unscoped",kind:"character",media_type:"image",url:"/old",version:1}]});
+  const body=nodes["section-body"],side=nodes["section-inspector"];
+  ctx.renderSection=()=>{body.replaceChildren();nodes["section-actions"].replaceChildren();ctx.buildCasting();};
+  ctx.renderSection();
+  return {ctx,state,nodes,calls,body,side};
+}
+test("casting desk opens failed role only, switches roles and submits the exact retry",async()=>{
+  const {ctx,body,side,calls}=portraitDesk();
+  assert.deepEqual(body.querySelectorAll("img").map(i=>i.src),["/failed0","/failed1","/manual"]);
+  assert.doesNotMatch(side.text(),/共用一张脸/);
+  assert.match(body.text(),/上传参考并选用/);
+  const buttons=body.querySelectorAll("button");
+  await buttons.filter(b=>b.textContent==="选用这张")[1].onclick();
+  assert.equal(calls[0][0],"adopt-portrait");
+  assert.equal(calls[0][1].token,"choice1");
+  assert.equal(calls[0][1].character_id,"b");
+  assert.equal(calls[0][1].include_outfit,false);
+  await buttons.find(b=>b.textContent==="重新生成一张").onclick();
+  assert.equal(calls[1][0],"generate-look");assert.equal(calls[1][1].regenerate,true);
+  assert.equal(calls[1][1].casting_scope,"current");
+  buttons.find(b=>b.className==="roster-row").onclick();
+  assert.deepEqual(body.querySelectorAll("img").map(i=>i.src),["/otherRole"]);
+  assert.equal(ctx.sectionCharacter,"a");
+});
+test("portrait details pin both confirmation and supplemental actions to the original project revision",async()=>{
+  const {state,body,side,calls}=portraitDesk();
+  body.querySelectorAll("button").find(b=>b.textContent==="查看版本与更多操作").onclick();
+  const buttons=side.querySelectorAll("button");
+  state.project_id="other";state.casting_scope="new";
+  await buttons.find(b=>b.textContent.startsWith("确认此人物身份")).onclick();
+  await buttons.find(b=>b.textContent.startsWith("补充半身")).onclick();
+  assert.deepEqual(calls.map(c=>c[0]),["confirm-identity","supplement-identity"]);
+  for(const [,payload] of calls){
+    assert.equal(payload.project_id,"fixture");assert.equal(payload.casting_scope,"current");
+    assert.equal(payload.character_id,"b");assert.equal(payload.reference.asset_id,"manual");
+  }
+});
+test("only an explicit library action may select a foreign portrait",async()=>{
+  const {ctx,body,side,calls}=portraitDesk();
+  body.replaceChildren();
+  vm.runInContext('libraryMode=true;librarySelected="foreign@1";buildLibrary()',ctx);
+  assert.match(body.text(),/foreign/);
+  const use=side.querySelectorAll("button").find(b=>b.textContent.startsWith("选用为 b"));
+  ctx.window.confirm=()=>false;await use.onclick();assert.equal(calls.length,0);
+  ctx.window.confirm=()=>true;await use.onclick();
+  assert.equal(calls[0][0],"use-library-portrait");assert.equal(calls[0][1].reference.asset_id,"foreign");
+  assert.equal(calls[0][1].character_id,"b");
+  assert.doesNotMatch(body.text(),/foreign/);
+});
+test("explicit batch keeps consent across role switches without displaying another portrait",async()=>{
+  const {ctx,state,calls}=portraitDesk();
+  state.casting_tasks=["a","b"].map(id=>({character_id:id,name:id,media:"/"+id,can_confirm:true,confirmation_id:"confirm-"+id}));
+  const open=role=>{
+    const panel=ctx.el("section");ctx.renderCastingQueue(panel,role);
+    assert.deepEqual(panel.querySelectorAll("img").map(i=>i.src),["/"+role]);
+    const box=panel.querySelectorAll("input")[0];box.checked=true;box.onchange();
+    return panel.querySelectorAll("button").find(b=>b.textContent.startsWith("保存本批确认"));
+  };
+  assert.equal(open("a").disabled,true);
+  const save=open("b");assert.equal(save.disabled,false);await save.onclick();
+  assert.equal(calls[0][0],"confirm-casting-batch");
+  assert.deepEqual(Array.from(calls[0][1].confirmations,i=>i.confirmation_id),["confirm-a","confirm-b"]);
+});
+test("uploaded reference remains scoped to the selected role and uses the dedicated command",async()=>{
+  const {ctx,nodes,calls,body}=portraitDesk();
+  const file=nodes["reference-file"]=new Element("input");
+  file.click=()=>{};
+  ctx.FileReader=class{readAsDataURL(){this.result="data:image/png;base64,YWJj";this.onload();}};
+  body.querySelectorAll("button").find(b=>b.textContent==="上传参考并选用").onclick();
+  await file.onchange({target:{files:[{name:"face.png",size:3}]}});
+  const [cmd,data]=calls[0];assert.equal(cmd,"upload-portrait");
+  assert.equal(data.project_id,"fixture");assert.equal(data.character_id,"b");
+  assert.equal(data.casting_scope,"current");assert.equal(data.content,"YWJj");
+});
+test('nonblocking warnings select the exact stage without granting approval or running production',async()=>{
+  const warning={...item,category:'delivery_warning',blocking:false,can_decide:false,problem:'身份不符',severity:'critical'};
+  const app=desk([{...warning,stage:'image'}, {...warning,stage:'video',review_id:'video-id'}]);
+  app.state.shots=[{shot_id:'s5',image:'/frame',clip:'/clip'}];app.state.output='/film';
+  app.ctx.warningText=({severity,summary})=>severity+' '+summary;
+  await app.ctx.openHumanReview('s5','video-id');app.render();
+  assert.match(app.nodes['section-description'].text(),/2 项待复看/);
+  assert.match(app.nodes['section-inspector'].text(),/critical 身份不符/);
+  assert.equal(app.nodes['section-body'].querySelectorAll('video')[0].src,'/clip');
+  assert.doesNotMatch(app.nodes['section-actions'].text(),/继续制作/);
+  assert.doesNotMatch(app.nodes['section-inspector'].text(),/审核通过|人工不通过/);
+  assert.deepEqual(app.calls,[['view','review']]);
+});
 test('review page shows actual comparison and visible pass/reject without a task dialog',()=>{
   const app=desk([item]);app.render();const body=app.nodes['section-body'].text(),aside=app.nodes['section-inspector'].text();
   assert.match(body,/镜头 05/);assert.match(body,/当前待审版本/);assert.match(body,/人物定妆基准/);
@@ -217,6 +319,19 @@ test('a budget-held cut stays inspectable and can return to recovery without acc
   assert.ok(app.nodes['section-body'].querySelectorAll('video')[0].controls);
   await resume.onclick();
   assert.deepEqual(app.calls,[['repair-preview']]);
+});
+
+test('recovery links target distinct warnings on the same shot without dispatching work',async()=>{
+  const {app,body,ctx}=recoveryDesk(null);
+  app.state.recovery_tasks=['frame','motion'].map(review_id=>({
+    kind:'delivery_warning',action:'review-warning',shot_id:'s1',review_id,message:'待复看 '+review_id}));
+  app.state.human_reviews=app.state.recovery_tasks.map(t=>({...t,can_decide:false,status:'pending'}));
+  vm.runInContext('renderRecoveryTasks($("panel-body"))',ctx);
+  const links=body.querySelectorAll('button').filter(b=>b.textContent==='复看此项');
+  assert.equal(links.length,2);
+  await links[1].onclick();
+  assert.equal(vm.runInContext('humanReviewSelected',ctx),'motion');
+  assert.deepEqual(app.calls,[['view','review']]);
 });
 
 test('only unresolved attempts get a lookup button, while the recovered attempt remains visible',async()=>{

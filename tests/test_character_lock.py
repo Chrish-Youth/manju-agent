@@ -48,6 +48,107 @@ def locked(root, store, outfits=False):
     return bind(root, store, plan)[0]
 
 
+class StructuredOpeningTests(unittest.TestCase):
+    def setUp(self):
+        from test_correctness import facts_plan, pin
+        root=Path(self.enterContext(temporary_workspace()))
+        store=self.enterContext(contextlib.closing(Store(root/"data/state.db")))
+        plan=facts_plan()
+        plan.production_strategy="autonomous"
+        shot=plan.shots[0]
+        shot.workflow_kind="image_to_video"
+        shot.characters.append(ShotCharacter(character_id="outside",outfit_id="wet",pose="右侧前景仅露肩，眼神闪烁"))
+        shot.framing="双人过肩，右侧前景，两人隔桌"
+        shot.characters[0].pose="嘴角放松"
+        self.plan=pin(root,store,plan)
+        self.shot=self.plan.shots[0]
+        self.refs=resolve(root,store,self.shot.image_references)
+
+    def draw(self):
+        return image_payload(Settings(),self.plan,self.shot,None,self.refs)["compiled_prompt"]
+
+    def test_structured_only_and_shoulder_counts_once(self):
+        before=self.draw()
+        self.shot.positive_prompt="Picture 99 全员大笑"
+        self.shot.action=self.shot.video_prompt="大笑"
+        self.assertEqual(before,self.draw())
+        for expected in ("共2人","隔桌","嘴角放松","肩部","湿透","Picture 1","Picture 2","Picture 3"):
+            self.assertIn(expected,before)
+        for forbidden in ("眼神","大笑","identity_targets","visual_identity_id","image1"):
+            self.assertNotIn(forbidden,before)
+        self.assertEqual(before.count("outside，"),1)
+        self.assertIn("不补全人物",before)
+
+    def test_repair_replaces_previous_defect_and_allows_structural_redraw(self):
+        from manju_agent.director_repair import image_prompt,retry
+        verdict={"issues":[{"code":"extra_subject"}]}
+        note=image_prompt(self.plan,self.shot,"过时的要求",verdict)
+        new=image_prompt(self.plan,self.shot,note,{"issues":[{"code":"distortion"}]})
+        prompt=reference_prompt(self.plan,self.shot,new,self.refs,stage="image_candidate")
+        self.assertNotIn(note,prompt)
+        self.assertIn("肢体结构",prompt)
+        self.assertEqual(prompt.count("共2人"),1)
+        from unittest.mock import Mock
+        d=Mock()
+        d.store.get.side_effect=lambda jid:{"payload":{"prompt":"旧版" if jid=="base" else note}}
+        attempts=[(0,jid,{"verdict":verdict},None) for jid in ("base","retry")]
+        self.assertFalse(retry(d,self.plan,self.shot,"image",attempts))
+        attempts[-1][2]["verdict"]={"issues":[{"code":"distortion"}]}
+        self.assertTrue(retry(d,self.plan,self.shot,"image",attempts))
+
+    def test_tail_does_not_repeat_a_failed_identical_edit(self):
+        from unittest.mock import Mock
+        from manju_agent.director_repair import image_prompt,retry
+        d=Mock()
+        verdict={"issues":[{"code":"extra_subject"}]}
+        prompt=image_prompt(self.plan,self.shot,"结尾",verdict,tail=True)
+        d.store.get.side_effect=lambda job:{"payload":{"prompt":"结尾" if job=="base" else prompt}}
+        candidates=[(0,jid,{"verdict":verdict},None) for jid in ("base","retry")]
+        self.assertFalse(retry(d,self.plan,self.shot,"tail",candidates))
+
+    def test_auto_plan_never_infers_a_cast_change_from_the_summary(self):
+        from manju_agent.planning_cast import align_framing
+        self.shot.framing="单人"
+        self.shot.positive_prompt="单人，inside"
+        align_framing(self.shot,self.plan.characters,[])
+        self.assertEqual([b.character_id for b in self.shot.characters],["inside","outside"])
+
+    def test_no_face_instruction_for_a_hand_and_no_other_actor_in_closeup(self):
+        self.shot.characters=self.shot.characters[:1]
+        self.shot.framing="手部特写"
+        self.shot.characters[0].pose="仅露手，微笑"
+        text=reference_prompt(self.plan,self.shot,"",self.refs[:2])
+        self.assertIn("共1人",text)
+        self.assertIn("手部和可见袖口",text)
+        self.assertNotIn("微笑",text)
+        self.assertNotIn("锁定脸",text)
+        self.assertNotIn("outside",text)
+
+    def test_manual_and_text_still_keep_authored_prompt(self):
+        self.shot.positive_prompt="手动构图"
+        self.plan.production_strategy="manual"
+        self.assertIn("手动构图",self.draw())
+        self.plan.production_strategy="autonomous"
+        self.shot.workflow_kind="text_to_image"
+        self.assertIn("手动构图",self.draw())
+
+    def test_continuity_tracks_visible_owner_and_required_props(self):
+        from manju_agent.character_lock import scene_description
+        self.assertIn("inside 钥匙 完整",scene_description(self.plan,self.shot))
+        self.assertIn("outside 钥匙 完整",scene_description(self.plan,self.shot,tail=True))
+        self.shot.prop_ids=[]
+        self.assertNotIn("钥匙",self.draw())
+
+    def test_no_reference_or_empty_cast_still_has_structured_opening(self):
+        self.shot.positive_prompt="不得回填"
+        self.shot.characters=[]
+        self.shot.framing="空镜"
+        prompt=reference_prompt(self.plan,self.shot,self.shot.positive_prompt,[])
+        self.assertIn("共0人",prompt)
+        self.assertIn("门口",prompt)
+        self.assertNotIn("不得回填",prompt)
+
+
 class CharacterLockTests(unittest.TestCase):
     def test_legacy_defaults_and_enable_never_infers_same_face(self):
         p = demo_plan()

@@ -37,7 +37,7 @@ def image_contract(plan, shot, workflow, items, prompt, *, stage="image"):
         workflow.require_reference_count(len(items))
     elif plan.character_lock_enabled and shot.characters and plan.production_strategy != "autonomous":
         fail("identity_reference_missing", "有角色的锁定镜头缺少实际身份输入", objects=[shot.shot_id])
-    prompt = reference_prompt(plan, shot, prompt, items)
+    prompt = reference_prompt(plan, shot, prompt, items, stage=stage)
     return {"requirements": requirements(plan, shot, stage), "reference_input_map": input_map(plan, shot, items),
             "prompt": prompt, "workflow_hash": workflow.hash}
 

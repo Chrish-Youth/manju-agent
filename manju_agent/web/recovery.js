@@ -1,6 +1,6 @@
 /* Project actions always use server-bound identifiers. No arbitrary file paths or retry-all. */
 "use strict";
-const recoveryLabels={visual:"视觉争议",casting:"角色定妆",planning:"分镜核对",budget:"预算不足",
+const recoveryLabels={delivery_warning:"待复看",visual:"视觉争议",casting:"角色定妆",planning:"分镜核对",budget:"预算不足",
   execution:"制作检查",listening:"成片听审",unknown:"提交待核对",recovery:"已有提交依据"};
 
 function recoveryPanel(type,title){
@@ -115,6 +115,7 @@ function renderRecoveryTasks(body){
     else if(item.action==="retry-plan")row.append(recoveryCommand("继续分镜校验","retry-plan",()=>({
       project_id:state.project_id,scope:state.planning_review.scope})));
     else if(item.action==="human-review")row.append(button("逐镜审核",()=>{closePanel();openHumanReview();}));
+    else if(item.action==="review-warning")row.append(button("复看此项",()=>{closePanel();openHumanReview(item.shot_id,item.review_id);}));
     else if(item.action==="casting")row.append(button("查看角色候选",()=>{closePanel();libraryMode=false;changeView("characters");}));
     else if(item.action==="episode-budget")row.append(button("核对本集额度",openProjectBudget));
     else if(item.action==="resume-preview")row.append(button("预览并继续返工",openResumePreview));

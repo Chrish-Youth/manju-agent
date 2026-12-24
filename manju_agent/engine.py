@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from pathlib import Path
@@ -11,22 +12,23 @@ from .aliyun import AliyunClient
 from .comfy import ComfyClient
 from .media import Media, artifact
 from .models import Plan, Settings
+from . import opening
 from .quality import KeyframeQuality
 from .references import resolve, fingerprint
 from .character_lock import (bind as bind_cast, image_payload, reference_prompt, input_map, endpoint_references,
-                             endpoint_shot, scene_description, opening_pose)
+                             endpoint_shot, scene_description, structured_opening, partial_view)
 from .keyframe_edit import report_for
-from .h3 import timing, rules, reference_labels, rewrite,REWRITER_VERSION
+from .h3 import timing, rules, reference_labels, rewrite,REWRITER_VERSION,PROMPT_REJECTED
 from .video_quality import VideoQuality
 from .upscale import VideoUpscale, prepare as prepare_upscale, policy as upscale_policy
 from .store import Store
-from .tts import tts_payload, synthesize_job, voice_for
-from .episode_limits import check_duration, check_timeline, shot_duration, voice_recovery
+from .tts import tts_payload, synthesize_job, voice_for, reusable_voice
+from .episode_limits import check_duration, check_timeline, timed_duration, dialogue_times, voice_recovery
 from .util import AgentError, UnknownSubmission, digest, safe_error, write_json, read_json
 from .workflows import Workflow
 from .contracts import image_contract, validate_video, validate_targets, requirements as task_requirements
 from .acceptance import attach, record, require_manual, output_sha
-from .diagnostics import from_exception, fail
+from .diagnostics import from_exception, fail, submission_unknown, optional_repair_failed, VIDEO_SOURCE_ERRORS
 
 
 class Production:
@@ -51,6 +53,7 @@ class Production:
         self.image_reference_inputs = {}
         self._loop = None
         self.director = None
+        self.dispatch_block = None
         self.validation_budget=validation_budget
         if validation_budget is not None and not simulated:
             from .validation_budget import SCOPE
@@ -82,9 +85,11 @@ class Production:
             if payload.get("redraw"):
                 jid=digest([project,kind,logical,digest(payload)])[:32]
                 known=self.store.db.execute("SELECT 1 FROM jobs WHERE job_id=? AND attempts>0",(jid,)).fetchone()
-                if not known and not self.director.budget.can_redraw(
-                        self.director.voice_usage.used,logical,replace_video="replace_video" in payload):
-                    fail("director_repair_budget","剩余额度留给后续镜头首次生产")
+                if not known:
+                    reason=self.director.budget.redraw_blocker(
+                        self.director.voice_usage.used,logical,replace_video="replace_video" in payload)
+                    if reason:
+                        fail("director_repair_budget",reason)
             return self.store.ensure(project,revision,kind,logical,payload,deps,max_jobs=self.director.budget.job_limit(self.director.production_settings))
         jid=digest([project,kind,logical,digest(payload)])[:32]
         exists=self.store.db.execute("SELECT 1 FROM jobs WHERE job_id=?",(jid,)).fetchone()
@@ -93,7 +98,36 @@ class Production:
         return self.store.ensure(project,revision,kind,logical,payload,deps)
 
     async def execute(self, jid, handler, slot, *, external=None):
+        try:
+            return await self._execute(jid,handler,slot,external=external)
+        except AgentError as exc:
+            if self.director:
+                exc.problem["evidence"].setdefault("job_id",jid)
+                if submission_unknown(exc):
+                    self.dispatch_block = exc
+                elif exc.problem["code"] in {"director_budget_exhausted","director_job_budget",
+                        "budget_bundle_exhausted","validation_budget_exhausted","validation_bundle_exhausted",
+                        "validation_gpu_time_exhausted"} and self.dispatch_block is None:
+                    self.dispatch_block = exc
+            raise
+
+    def rejected_prompt(self, exc):
+        """A saved but unusable H3 instruction, now or in an earlier run."""
+        jid=exc.problem["evidence"].get("job_id")
+        job=jid and self.store.get(jid)
+        if not job or job["kind"]!="video_prompt" or job["state"]!="failed" or submission_unknown(exc):
+            return False
+        if exc.problem["code"]==PROMPT_REJECTED:
+            return True
+        # Without retry_failed, execute() reports the earlier failure in general terms.
+        with self.store.lock:
+            row=self.store.db.execute("SELECT detail FROM problems WHERE job_id=? ORDER BY rowid DESC LIMIT 1",(jid,)).fetchone()
+        return exc.problem["code"]=="agent_error" and bool(row) and json.loads(row[0]).get("code")==PROMPT_REJECTED
+
+    async def _execute(self, jid, handler, slot, *, external=None):
         async with slot:
+            if self.director and self.dispatch_block is not None:
+                raise self.dispatch_block
             if self.cancel_path and self.cancel_path.exists():
                 raise AgentError("项目已请求取消；已完成素材保留")
             if self.store.reusable(jid):
@@ -112,7 +146,7 @@ class Production:
             if external=="vision" and uncertain and job["kind"]=="prompt_semantic_review":
                 from .reconciliation import local_receipt
                 recover_vision=local_receipt(self.root,self.store,job)
-            if recover_vision and job["kind"]=="director_review":
+            if recover_vision and job["kind"] in {"director_review","video_prompt"}:
                 from .reconciliation import local_receipt
                 if not local_receipt(self.root,self.store,job):
                     raise UnknownSubmission("无法核实当前视觉回执与采样的对应关系，保留原请求。")
@@ -126,6 +160,8 @@ class Production:
                 if service and service!=self.settings.comfyui.base_url:
                     raise UnknownSubmission("原任务使用的 ComfyUI 服务已改变，请恢复原地址后核对。")
                 status,_=await asyncio.to_thread(self.comfy.prompt_status,job["prompt_id"],attempt_dir)
+                if status=="missing" and self.director and uncertain:
+                    raise UnknownSubmission("原 ComfyUI 提交暂时查不到结果，保留任务编号，先对账。")
                 if status in {"missing","error"}:
                     if status=="missing":
                         # Only this expired submission may retry without the global retry flag.
@@ -236,9 +272,16 @@ class Production:
                 if self.validation_budget and external=="comfy" and (directory/"submission-error.json").is_file() and not self.store.get(jid)["prompt_id"]:
                     try:self.validation_budget.release_rejected_followups("dispatch:"+jid+":"+str(attempt)+":"+str(transient),directory/"submission-error.json")
                     except (AgentError,OSError,ValueError):pass  # Keep the original failure, conservatively retain unproven reservations.
-                is_unknown = isinstance(exc, (UnknownSubmission, httpx.TransportError)) and external is not None
+                is_unknown = submission_unknown(exc) or (isinstance(exc,httpx.TransportError) and external is not None)
                 known_unsubmitted=isinstance(exc,httpx.TransportError) and external=="comfy" and not continuing and self.store.get(jid)["attempts"]==job["attempts"] and not self.store.get(jid)["prompt_id"]
                 if known_unsubmitted:is_unknown=False
+                if is_unknown and (not isinstance(exc,UnknownSubmission) or exc.problem["code"]!="submission_unknown"):
+                    pending=UnknownSubmission(safe_error(exc))
+                    if isinstance(exc,AgentError):
+                        pending.problem["evidence"].update(exc.problem["evidence"])
+                        pending.problem["evidence"]["original_code"]=exc.problem["code"]
+                    pending.problem["evidence"]["job_id"]=jid
+                    exc=pending
                 if self.validation_budget and known_unsubmitted:
                     self.validation_budget.reconcile(jid,state="failed",evidence={"known_not_submitted":True,"reason":"dispatch_marker_unchanged"})
                 self.store.update(jid, "unknown" if is_unknown else "failed", error=safe_error(exc))
@@ -248,6 +291,11 @@ class Production:
                 self.store.put_problem(problem,jid)
                 write_json(directory / "problem.json", problem)
                 self.progress(job, "待核对" if is_unknown else "失败")
+                if is_unknown:
+                    raise exc
+                if known_unsubmitted:
+                    raise AgentError(safe_error(exc),code=problem["code"],category=problem["category"],
+                                     evidence=problem["evidence"]) from exc
                 raise
             finally:
                 SCOPE.reset(validation_scope)
@@ -259,7 +307,13 @@ class Production:
         results = await asyncio.gather(*requests, return_exceptions=True)
         errors = [r for r in results if isinstance(r, BaseException)]
         if errors:
-            if isinstance(errors[0],AgentError):
+            if self.director:
+                unknown=next((e for e in errors if submission_unknown(e)),None)
+                if unknown is not None:
+                    raise unknown
+                if self.dispatch_block is not None:
+                    raise self.dispatch_block
+            if self.director or isinstance(errors[0],AgentError):
                 raise errors[0]
             raise AgentError(f"本阶段 {len(errors)} 个任务未完成：{safe_error(errors[0])}")
         return results
@@ -294,7 +348,7 @@ class Production:
             audio_jobs[line.line_id] = jid
             recovery = None if self.simulated else voice_recovery(self.store, plan.project_id, jid, self.store.get(jid))
             if not self.simulated and not recovery and not self.store.reusable(jid):
-                cached = self.store.reusable_payload("tts", payload, exclude=jid)
+                cached = reusable_voice(self.store, payload, exclude=jid)
                 if cached:
                     self.store.update(jid, "succeeded", result=cached["result"] | {"reused_from": cached["job_id"]})
             if not self.store.reusable(jid) and (not recovery or self.retry_unknown):
@@ -448,10 +502,11 @@ class Production:
             validate_targets(plan,shot,refs)
             jid = register(plan.project_id, revision, "image", shot.shot_id, payload)
             images[shot.shot_id] = jid
-            def image_handler(directory, shot=shot, jid=jid, shot_workflow=shot_workflow):
+            def image_handler(directory, shot=shot, jid=jid, shot_workflow=shot_workflow, payload=payload):
                 if self.simulated:
                     from .text_contracts import composite_result
-                    return composite_result(self.image_provider(shot, directory),shot.text_requirements,directory,self.settings.media.font_file)
+                    draw=shot.model_copy(update={"positive_prompt":payload["compiled_prompt"]}) if structured_opening(plan,shot) else shot
+                    return composite_result(self.image_provider(draw, directory),shot.text_requirements,directory,self.settings.media.font_file)
                 return self.render_image(plan,shot,jid,shot_workflow,shot.positive_prompt,shot.seed,directory)
             pending.append((jid, image_handler, self.gpu_slot, None if self.simulated else "comfy"))
         if not no_voice:
@@ -501,18 +556,18 @@ class Production:
             write_json(gallery,{"shots":{sid:self.store.get(jid)["result"] for sid,jid in images.items()},"scope":"keyframes_only", "editorial": editorial})
             return {"path":str(gallery),"keyframes_only":True,"awaiting_keyframe_confirmation":bool(awaiting),"files":[artifact(gallery)]}
         line_lookup = {line.line_id: line for line in plan.dialogue}
+        speakers = {cid:f"S{i}" for i,cid in enumerate(dict.fromkeys(
+            line.speaker_id for line in plan.dialogue if line.delivery=="on_screen"), 1)}
         durations, local_dialogues = {}, {}
         for shot in plan.shots:
-            cursor = s.media.dialogue_lead_seconds
-            lines = []
-            for lid in shot.dialogue_ids if not no_voice else []:
-                result = self.store.get(audio_jobs[lid])["result"]
-                start, end = cursor, cursor + result["duration"]
-                lines.append({"line_id": lid, "speaker_id": line_lookup[lid].speaker_id, "text": line_lookup[lid].text, "audio_path": result["path"], "start": start, "end": end})
-                cursor = end + s.media.dialogue_gap_seconds
-            actual = max(shot.estimated_duration_seconds, cursor - s.media.dialogue_gap_seconds + s.media.dialogue_tail_seconds if lines else 0)
-            durations[shot.shot_id] = shot_duration(actual, s.media.fps, shot.shot_id in video_workflows)
-            local_dialogues[shot.shot_id] = lines
+            audio = {lid:self.store.get(audio_jobs[lid])["result"] for lid in shot.dialogue_ids} if not no_voice else {}
+            line_times = list(dialogue_times((line_lookup[lid] for lid in audio), s.media,
+                                             {lid:r["duration"] for lid,r in audio.items()}))
+            sid = shot.shot_id
+            durations[sid] = timed_duration(shot, s.media, line_times, sid in video_workflows)
+            local_dialogues[sid] = [dict(line_id=line.line_id, speaker_id=line.speaker_id, text=line.text,
+                                         audio_path=audio[line.line_id]["path"], start=start, end=end)
+                                    for line,start,end in line_times]
         if self.director:
             self.director.check_shot_timing(durations)
         check_timeline(s.limits.max_project_seconds, durations)
@@ -523,7 +578,6 @@ class Production:
             raise AgentError(f"配音及 H3 帧网格对齐后动态镜头超过 {s.comfyui.max_video_seconds} 秒预算；请拆镜头或改为静态运镜")
         video_jobs = {}
         if video_workflow:
-            replacements=set()
             async def prepare_video(shot):
                 duration = durations[shot.shot_id]
                 source = self.store.get(images[shot.shot_id])["result"]
@@ -550,7 +604,7 @@ class Production:
                         if len(end_refs)>3:
                             raise AgentError("尾帧编辑最多3张参考，包括实际首帧；请减少绑定参考")
                         tail_seed = (shot.seed+shot.tail_generation) % (2**63-1) if shot.tail_generation else shot.seed
-                        ejid=self.ensure(plan.project_id,revision,"end_frame",shot.shot_id,{"prompt":end_prompt,"compiled_prompt":reference_prompt(plan,end_shot,end_prompt,end_refs),"refs":fingerprint(end_refs),"requirements":task_requirements(plan,shot,"end_frame"),"first_frame_job":images[shot.shot_id],"aspect_ratio":plan.aspect_ratio,"megapixels":s.comfyui.megapixels,"seed":tail_seed,**({"generation":shot.tail_generation} if shot.tail_generation else {}),"workflow_hash":ew.hash,"service":s.comfyui.base_url},[images[shot.shot_id]])
+                        ejid=self.ensure(plan.project_id,revision,"end_frame",shot.shot_id,{"prompt":end_prompt,"compiled_prompt":reference_prompt(plan,end_shot,end_prompt,end_refs,stage="end_frame"),"refs":fingerprint(end_refs),"requirements":task_requirements(plan,shot,"end_frame"),"first_frame_job":images[shot.shot_id],"aspect_ratio":plan.aspect_ratio,"megapixels":s.comfyui.megapixels,"seed":tail_seed,**({"generation":shot.tail_generation} if shot.tail_generation else {}),"workflow_hash":ew.hash,"service":s.comfyui.base_url},[images[shot.shot_id]])
                         attach(self.store,ejid,images[shot.shot_id],editorial.get(shot.shot_id,{}).get("assessment"))
                         last=await self.execute(ejid,lambda directory,shot=end_shot,ejid=ejid,ew=ew,end_refs=end_refs,end_prompt=end_prompt,seed=tail_seed:self.render_image(plan,shot,ejid,ew,end_prompt,seed,directory,refs=end_refs),self.gpu_slot,external="comfy")
                         deps.append(ejid)
@@ -578,24 +632,43 @@ class Production:
                 _,rule_hash=rules(shot.video_mode)
                 model=s.quality.vision_model or s.aliyun.llm_model
                 self.aliyun.ready("H3提示词",model)
-                visible={r.character_id:r for r in shot.characters}
-                opening=opening_pose(shot.positive_prompt)
-                # Older plans sometimes describe the entire motion in the image prompt.
-                motion=shot.video_prompt or (shot.positive_prompt if opening!=shot.positive_prompt else shot.action)
-                context={"mode":shot.video_mode,"duration":duration,"action":shot.action,"camera":shot.camera,
-                         "framing":shot.framing,"intent":motion,
-                         "keyframe_description":opening,"style":plan.style,
-                         "scene":scene_description(plan,shot),
-                         "subjects":[{"character_id":c.character_id,"name":c.name,"appearance":c.appearance,"pose":opening_pose(visible[c.character_id].pose),
-                                      "outfits":[o.model_dump(exclude={"reference_lock"}) for o in c.outfits
+                anchored = s.quality.vision_model and shot.video_mode!="ref2va"
+                view = opening.shot_view(plan,shot) if structured_opening(plan,shot) else shot
+                visible={r.character_id:r for r in view.characters}
+                # Do not strip a real entrance after the opening frame.
+                entering = shot.continuity and set(shot.continuity.end.visible_characters or ()) - visible.keys()
+                names = opening.offscreen_names(plan,shot) if structured_opening(plan,shot) and not entering else ()
+                context={"mode":shot.video_mode,"duration":duration,"action":opening.offscreen(shot.action,names),"camera":shot.camera,
+                         "framing":view.framing,"intent":opening.offscreen(shot.video_prompt or shot.action,names),"style":plan.style,
+                         "keyframe_description":"" if anchored or structured_opening(plan,shot) else shot.positive_prompt,
+                         "scene":"Keep the actual opening layout." if anchored else scene_description(plan,shot),
+                         "subjects":[{"character_id":c.character_id,"name":c.name,
+                                      **({"visible_part":part} if (part:=partial_view(view,visible[c.character_id],c.name))
+                                         else {"appearance":c.appearance} if anchored else
+                                         {"appearance":c.appearance,"pose":visible[c.character_id].pose}),
+                                      "outfits":[] if anchored else [o.model_dump(exclude={"reference_lock"}) for o in c.outfits
                                                  if o.outfit_id==visible[c.character_id].outfit_id]}
                                      for c in plan.characters if c.character_id in visible],
                          "writer_input":"actual_images_and_descriptions" if s.quality.vision_model else "descriptions_only",
                          "soundscape":shot.soundscape,"music":shot.music_prompt,"native_audio":shot.native_audio,
-                         "dialogue_external":True,"references":[{k:i.get(k) for k in ("label","purpose","target_id","description","sha256","asset_id","version")} for i in labels]}
-                if len(visible)!=1:
-                    context["props"]=[p.model_dump() for p in plan.props if p.prop_id in shot.prop_ids]
+                         "dialogue_external":not shot.allow_native_dialogue,"references":[{k:i.get(k) for k in ("label","purpose","target_id","description","sha256","asset_id","version")} for i in labels]}
+                if context["dialogue_external"]:
+                    context["dialogue"] = [dict(line_id=line["line_id"], speaker_id=line["speaker_id"],
+                                                delivery=line_lookup[line["line_id"]].delivery,
+                                                text=line["text"], start=line["start"], end=line["end"])
+                                           for line in local_dialogues[shot.shot_id]]
+                    if shot.native_audio=="mute" and plan.production_strategy!="manual":
+                        subjects={s["character_id"]:s for s in context["subjects"]}
+                        turns = [line for line in context["dialogue"] if line["delivery"]=="on_screen"
+                                 and line["speaker_id"] in visible and line["text"].strip() and line["end"]>line["start"]]
+                        for i,line in enumerate(turns,1):
+                            cid=line["speaker_id"]
+                            subjects[cid]["speaker"]=speakers[cid]
+                            line.update(slot=f"[[D{i}]]",speaker=speakers[cid])
                 if shot.continuity:
+                    if plan.story_facts:
+                        context["events"]=[opening.offscreen(e.description,names) for e in plan.story_facts.events
+                                           if e.event_id in shot.continuity.event_ids]
                     context["changes"]=[c.model_dump(exclude={"provenance"}) for c in shot.continuity.changes]
                 if shot.video_mode=="ref2va" and plan.character_lock_enabled:
                     for ref,slot in zip(context["references"],input_map(plan,shot,items)):
@@ -636,25 +709,40 @@ class Production:
                 return jid,video_handler
 
             def fallback(shot,exc):
-                if not self.director:
+                if (not self.director or submission_unknown(exc) or
+                        exc.problem["code"] not in VIDEO_SOURCE_ERRORS):
                     raise exc
                 self.director.stop_check()
-                self.director.warn(shot,"video","使用关键帧运镜。"+safe_error(exc))
+                self.director.warn(shot,"video","使用关键帧运镜。"+safe_error(exc),
+                                   prepared.get(shot.shot_id,(None,))[0])
                 video_jobs.pop(shot.shot_id,None)
 
             # Finish all tails and rewrites before the first H3 dispatch.
             prepared={}
-            async def prepare_shot(shot):
-                try:
-                    prepared[shot.shot_id]=await prepare_video(shot)
-                except (AgentError,httpx.TransportError,OSError,ValueError) as exc:
-                    fallback(shot,exc)
-            await self.batch(prepare_shot(shot) for shot in plan.shots if shot.shot_id in video_workflows)
+            originals={}
+            async def prepare_shots(shots):
+                """Isolate unusable replies. Only an explicit retry may pay for a new one."""
+                rejected={}
+                async def prepare_shot(shot):
+                    try:
+                        prepared[shot.shot_id]=await prepare_video(shot)
+                    except AgentError as exc:
+                        if self.director and self.rejected_prompt(exc):
+                            rejected[shot.shot_id]=exc
+                        # Only an optional reshoot can return to a previous pair.
+                        elif shot.shot_id not in originals or not optional_repair_failed(exc):
+                            raise
+                await self.batch(prepare_shot(shot) for shot in shots)
+                return rejected
+            rejected=await prepare_shots(shot for shot in plan.shots if shot.shot_id in video_workflows)
             async def animate(shot):
                 sid=shot.shot_id
                 jid,handler=prepared[sid]
                 try:
-                    await self.execute(jid,handler,self.gpu_slot,external="comfy")
+                    if sid in originals:
+                        await self.director.execute_candidate(self,shot,"video",originals[sid][1],jid,handler)
+                    else:
+                        await self.execute(jid,handler,self.gpu_slot,external="comfy")
                     if self.director:
                         selected,accepted=await self.director.video_stage(self,plan,shot,jid,handler)
                         if selected:
@@ -663,40 +751,92 @@ class Production:
                     else:
                         video_jobs[sid]=jid
                         video_jobs[sid+"_handler"]=handler
-                except (AgentError,httpx.TransportError,OSError,ValueError) as exc:
+                except AgentError as exc:
+                    if sid in originals and optional_repair_failed(exc):
+                        return
                     fallback(shot,exc)
             await self.batch(animate(shot) for shot in plan.shots if shot.shot_id in prepared)
-            # A video can expose a bad opening that the first review could not
-            # judge. Collect those shots, switch back to Qwen once, then H3 once.
+            if rejected:
+                numbers="、".join(str(i) for i,shot in enumerate(plan.shots,1) if shot.shot_id in rejected)
+                fail("video_prompt_incomplete",f"第 {numbers} 镜的视频提示词不合格，未生成视频。已完成的镜头已保存。"
+                     "如需重新生成提示词，请在继续制作时勾选“重试已知失败的任务”，可能产生费用。",
+                     category="generation_content",objects=[shot.shot_id for shot in plan.shots if shot.shot_id in rejected],
+                     actions=["retry_failed"],evidence={"problems":{sid:exc.problem for sid,exc in rejected.items()}})
+            # Only confirmed opening defects can use the existing paired redraw path.
             if self.director and self.director.redraw_after_video:
+                from .acceptance import adopt_checked
+                from .director_repair import compare, improved
                 d=self.director
                 for shot in plan.shots:
                     sid=shot.shot_id
-                    if sid not in d.redraw_after_video:continue
+                    if sid not in d.redraw_after_video or sid not in video_jobs:continue
                     verdict=d.redraw_after_video.pop(sid)
+                    warnings=d.report["shot_warnings"][sid]
+                    edit=editorial[sid]
+                    coverage=d.report["review_coverage"][sid].copy()
+                    attempt=None
                     try:
-                        # Redraw from the selected frame, but keep adoption under the base image.
-                        source_job=editorial[sid]["source_job"]
-                        candidate=await d.repaired_image(self,plan,shot,images[sid],self.image_workflows[sid],
-                                                         self.image_reference_inputs[sid],1,verdict,replace_video=True)
+                        candidate=await d.repaired_image(self,plan,shot,edit["source_job"],self.image_workflows[sid],
+                                                         self.image_reference_inputs[sid],1,verdict,
+                                                         previous=images[sid],replace_video=True,checked=d.video_acceptances[sid])
+                        if candidate is None:
+                            warnings["video"]["summary"]+="（重绘提示未改变，保留原候选。）"
+                            warnings["video"]["route"]="stop"
+                            continue
+                        attempt=d.report["repair_attempts"].get(candidate)
                         decision,checked=await d.review(self,plan,shot,candidate,"image")
-                        if decision["decision"]!="pass":continue
-                        from .acceptance import adopt_checked
+                        compare(d.report,shot,"image",candidate,checked)
+                        if decision["decision"]!="pass":
+                            d.report["review_coverage"][sid]=coverage
+                            warnings["video"]["summary"]+="（补画未通过，保留原候选。）"
+                            continue
                         accepted=adopt_checked(self.store,checked,evidence={"stage":"image"})
-                        d.remember_stage(shot,"image",candidate,accepted)
-                        images[sid],editorial[sid]=d.save_image_adoption(self,plan,shot,source_job,candidate,accepted)
-                        warnings=d.report["shot_warnings"][sid]
-                        warnings.pop("image",None)
-                        warnings.pop("video",None)
-                        if not warnings:d.report["shot_warnings"].pop(sid)
-                        video_jobs.pop(sid,None)
-                        d.report["stage_results"][sid].pop("video",None)
-                        replacements.add(sid)
-                    except (AgentError,httpx.TransportError,OSError,ValueError):
+                    except (AgentError,httpx.TransportError,OSError,ValueError) as exc:
                         d.stop_check()
+                        if attempt:
+                            attempt["outcome"]="submission_unknown" if submission_unknown(exc) else "review_incomplete"
+                        if not optional_repair_failed(exc):
+                            raise
+                        d.report["review_coverage"][sid]=coverage
+                        warnings["video"]["summary"]+="（补画未完成："+safe_error(exc)[:120]+"）"
+                        if not attempt:
+                            warnings["video"]["route"]="stop"
+                        continue
+                    # Keep only the adopted pair until the new video improves on it.
+                    originals[sid]=(edit,d.video_acceptances.pop(sid),d.report["stage_results"][sid].copy(),
+                                    coverage,warnings.copy())
+                    video_jobs.pop(sid)
+                    images[sid],editorial[sid]=candidate,{**edit,"assessment":accepted}
+                    d.report["stage_results"][sid].pop("video",None)
+                    d.remember_stage(shot,"image",candidate,accepted)
                 prepared.clear()
-                await self.batch(prepare_shot(shot) for shot in plan.shots if shot.shot_id in replacements)
+                # A rejected reshoot simply keeps its previous pair below.
+                await prepare_shots(shot for shot in plan.shots if shot.shot_id in originals)
                 await self.batch(animate(shot) for shot in plan.shots if shot.shot_id in prepared)
+                for shot in plan.shots:
+                    sid=shot.shot_id
+                    if sid not in originals:continue
+                    edit,old_video,stages,coverage,warnings=originals[sid]
+                    replacement=d.video_acceptances.get(sid,{}).get("evidence",{}).get("verdict")
+                    # Replaying an existing pair does not create a repair this run.
+                    attempt=d.report["repair_attempts"].get(images[sid],{"outcome":"reused"})
+                    if replacement and improved(old_video["evidence"]["verdict"],replacement):
+                        images[sid],editorial[sid]=d.save_image_adoption(
+                            self,plan,shot,edit["source_job"],images[sid],editorial[sid]["assessment"])
+                        attempt["adopted"]=True
+                    else:
+                        if attempt["outcome"]=="awaiting_review":
+                            attempt["outcome"]="review_incomplete"
+                        attempt["adopted"]=False
+                        for entry in d.report["repair_attempts"].values():
+                            if entry["shot_id"]==sid and entry["stage"] in stages:
+                                entry["adopted"]=entry["candidate_job"]==stages[entry["stage"]]["job_id"]
+                        images[sid],editorial[sid]=edit["selected_job"],edit
+                        d.report["stage_results"][sid]=stages
+                        d.report["review_coverage"][sid]=coverage
+                        warnings["video"]["summary"]+="（补拍未改善，保留原候选。）"
+                        d.report.setdefault("shot_warnings",{})[sid]=warnings
+                        video_jobs[sid],d.video_acceptances[sid]=old_video["binding"]["job_id"],old_video
         for shot in plan.shots:
             handler=video_jobs.pop(shot.shot_id+"_handler",None)
             if handler and s.quality.video_enabled:
@@ -739,11 +879,12 @@ class Production:
             async def cut(shot=shot,jid=jid,handler=clip_handler,is_video=is_video):
                 try:
                     await self.execute(jid,handler,self.edit_slot)
-                except (AgentError,OSError) as exc:
-                    if not self.director or not is_video:raise
+                except AgentError as exc:
+                    if (not self.director or not is_video or submission_unknown(exc)
+                            or exc.problem["code"] not in VIDEO_SOURCE_ERRORS):raise
                     self.director.stop_check()
                     sid=shot.shot_id
-                    self.director.warn(shot,"clip","视频无法剪辑，改用关键帧运镜。"+safe_error(exc))
+                    self.director.warn(shot,"clip","视频无法剪辑，改用关键帧运镜。"+safe_error(exc),jid)
                     video_jobs.pop(sid,None)
                     origin=images[sid]
                     still=self.store.get(origin)["result"]

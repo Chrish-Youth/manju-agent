@@ -49,6 +49,14 @@ class Dialogue(BaseModel):
     emotion: str = "自然地说话"
     generation: int = Field(default=0, ge=0)
     delivery: Literal["on_screen", "off_screen", "voiceover", "narration"] = "on_screen"
+    pause_before_seconds: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def compatible_dump(self, handler):
+        data = handler(self)
+        if self.pause_before_seconds is None:
+            data.pop("pause_before_seconds", None)
+        return data
 
 
 class AssetRef(BaseModel):

@@ -23,6 +23,10 @@ def binding(store, jid, requirements, policy, *, scope):
 
 def record(store, jid, requirements, policy, *, scope, status, actor, evidence=None):
     value = binding(store, jid, requirements, policy, scope=scope)
+    if scope in {"identity_visual","outfit_visual"}:
+        correction=(evidence or {}).get("verdict",{}).get("portrait_correction")
+        if correction:
+            value["portrait_correction"]=correction
     token = digest(value)
     report = {"token": token, "binding": value, "status": status, "actor": actor,
               "evidence": evidence or {}, "at": time.time()}
@@ -47,6 +51,10 @@ def current(store, report):
         # validate_adoption also verifies every bound human-review file.
         from .judgment import validate_adoption
         validate_adoption(report)
+        if "portrait_correction" in b:
+            from .portrait_review import valid_correction
+            if not valid_correction(store,report):
+                return False
         # Old quality assessments did not embed their verdict. Reparse their
         # linked local report before a downstream gate can borrow that pass.
         run_id=report.get("evidence",{}).get("run_id")

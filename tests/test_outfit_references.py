@@ -42,7 +42,9 @@ class OutfitReferenceTests(unittest.TestCase):
         facts.outfits.append(facts.outfits[0].model_copy(update={"entity_id":"third", "outfit_id":"coat", "provenance":creative}))
         h.plan.shots[0].characters.append(ShotCharacter(character_id="outside", outfit_id="wet"))
         approve_semantics(h.plan)
-        h.run(keyframes_only=True)
+        # Model an existing episode with separate identity and reviewed clothing portraits.
+        with patch("manju_agent.director.single_outfit",return_value=None):
+            h.run(keyframes_only=True)
         cls.frozen = h.d.plan.model_copy(deep=True)
         cls.workflow = Workflow(cls.root/"workflows/reference-image.json")
 
@@ -69,8 +71,8 @@ class OutfitReferenceTests(unittest.TestCase):
         self.assertEqual(payload["compiled_prompt"],sent["prompt"])
         self.assertEqual(payload["reference_input_map"],sent["reference_input_map"])
         self.assertEqual([r["identity_targets"] for r in sent["reference_input_map"]],[["inside"],["outside"]])
-        self.assertIn("Picture 1 is the approved portrait",sent["prompt"])
-        self.assertIn("Picture 2 is the approved portrait",sent["prompt"])
+        self.assertRegex(sent["prompt"],r"inside，.*Picture 1锁定脸和服装.*干燥")
+        self.assertRegex(sent["prompt"],r"outside，.*Picture 2锁定脸和服装.*湿透")
         self.assertNotIn(items[0]["sha256"],sent["prompt"])
         refs = review_references(self.root,self.store,p,s)
         self.assertEqual(set(refs),{"inside","outfit:inside/dry","outside","outfit:outside/wet"})
@@ -115,7 +117,10 @@ class OutfitReferenceTests(unittest.TestCase):
         mapping=input_map(self.plan,end,[first,*items])
         self.assertEqual([(r["label"],r.get("identity_targets")) for r in mapping],
                          [("Picture 1",None),("Picture 2",["outside"]),("Picture 3",["inside"])])
-        self.assertIn("Picture 3 is the approved portrait",reference_prompt(self.plan,end,"end",[first,*items]))
+        prompt=reference_prompt(self.plan,end,"end",[first,*items],stage="end_frame")
+        self.assertTrue(prompt.startswith("end\n"))
+        self.assertRegex(prompt,r"inside，.*Picture 3锁定脸和服装")
+        self.assertIn("Picture 1 composition",prompt)
 
     def test_garment_only_or_missing_receipt_keeps_original_and_never_discards_extra_guides(self):
         c = self.plan.characters[0]
@@ -126,12 +131,15 @@ class OutfitReferenceTests(unittest.TestCase):
         roles=input_map(p,s,items)
         self.assertNotIn("identity_targets",roles[1])
         self.assertEqual(roles[2]["identity_targets"],["outside"])
+        # A manual lock without supporting evidence must retain both original inputs.
+        self.plan.characters[1].outfits[0].reference_lock.actor="user"
         self.plan.characters[1].outfits[0].reference_lock.evidence={}
         with self.assertRaisesRegex(AgentError,"需要 4 张参考"):
             self.bound()
 
     def test_untrusted_or_unavailable_proof_never_counts_as_a_full_portrait(self):
         lock = self.plan.characters[0].outfits[0].reference_lock
+        lock.actor="user"
         token = lock.evidence["assessment"]
         original = self.store.assessment
         for case in ("missing","unknown","stale","wrong_actor","obscured","wrong_state","group","conflict"):
@@ -148,6 +156,17 @@ class OutfitReferenceTests(unittest.TestCase):
                 with patch.object(self.store,"assessment",lambda t:record if t==token else original(t)):
                     _,_,items=self.bound()
                     self.assertEqual([i["purpose"] for i in items],["character","outfit","outfit"])
+
+    def test_missing_automatic_approval_releases_only_the_untrusted_actors_slots(self):
+        self.plan.characters[0].outfits[0].reference_lock.evidence={}
+        with self.assertRaises(AgentError) as blocked:
+            bind(self.root,self.store,self.plan)
+        self.assertEqual(blocked.exception.problem["code"],"casting_blocked")
+        plan,errors=bind(self.root,self.store,self.plan,strict=False)
+        self.assertTrue(errors)
+        self.assertIsNone(plan.characters[0].outfits[0].reference_lock)
+        self.assertIsNotNone(plan.characters[1].outfits[0].reference_lock)
+        self.assertIsNotNone(self.plan.characters[0].outfits[0].reference_lock)
 
     def test_changed_lock_blocks_and_changed_costume_requirement_invalidates_compaction(self):
         self.plan.characters[0].outfits[0].state="changed"
@@ -208,7 +227,8 @@ class OutfitReferenceTests(unittest.TestCase):
             self.assertEqual(count, 2)
             self.assertEqual([(r["label"], r["identity_targets"]) for r in refs],
                              [("<Picture 1>", ["inside"]), ("<Picture 2>", ["outside"])])
-            for stage in ("image", "video", "clip", "export"):
+            self.assertFalse(any(ctx["stage"] in {"clip","export"} for ctx,_,_ in h.reviews))
+            for stage in ("image", "video"):
                 _, _, checks = next(r for r in h.reviews if r[0]["stage"] == stage
                                     and r[0]["requirements"]["shot_id"] == shot.shot_id)
                 self.assertTrue({"inside","outfit:inside/dry","outside","outfit:outside/wet"} <= set(checks))

@@ -116,6 +116,12 @@ def _local_receipt(store,job,path):
                 and request.get("model")==payload["model"] and response.get("finish_reason")!="length")
     if job["kind"] in {"image_review","video_review","video_prompt"} and reply.is_file():
         response=read_json(reply)
+        if job["kind"]=="video_prompt":
+            # The main reply cannot settle a later, interrupted format/translation call.
+            for name in ("format-response.json","translations.json"):
+                extra=path/name
+                if extra.is_file() and read_json(extra).get("state")=="pending":
+                    return False
         if job["kind"]=="video_review":
             request=read_json(path/"request.json")
             if request.get("context_hash")!=digest(payload["context"]) or request.get("source_sha256")!=payload["source"]:
@@ -145,7 +151,9 @@ def _local_receipt(store,job,path):
     frames=data["frames"]
     from .review_regions import catalog
     context={**payload["context"],"sample_coverage":data["coverage"],"frame_catalog":catalog(frames)}
-    if (digest(context)!=request["context_hash"] or not frames
+    bound=(request["basis_hash"]==digest([payload["context"],data["coverage"],frames,request["context_hash"]])
+           if "basis_hash" in request else digest(context)==request["context_hash"])
+    if (not bound or not frames
             or any(file_hash(Path(f["path"]))!=f["sha256"] for f in frames)):
         return False
     raw=path/"raw-response.json"

@@ -6,7 +6,7 @@ import math
 from threading import Lock
 
 from .diagnostics import fail
-from .tts import tts_payload, voice_for
+from .tts import tts_payload, voice_for, reusable_voice
 from .util import digest
 
 
@@ -19,18 +19,32 @@ def shot_duration(seconds, fps, dynamic):
     return seconds
 
 
+def dialogue_times(lines, media, lengths):
+    """One local clock for admission, acting, subtitles and mixing."""
+    cursor = 0.0
+    for index, line in enumerate(lines):
+        delay = line.pause_before_seconds
+        if delay is None:
+            delay = media.dialogue_gap_seconds if index else media.dialogue_lead_seconds
+        start = cursor + delay
+        cursor = start + lengths[line.line_id]
+        yield line, start, cursor
+
+
+def timed_duration(shot, media, line_times, dynamic):
+    voice_end = line_times[-1][2] + media.dialogue_tail_seconds if line_times else 0
+    return shot_duration(max(shot.estimated_duration_seconds, voice_end), media.fps, dynamic)
+
+
 def timeline(plan, settings, cached, *, static_only, with_voice):
     media = settings.media
     durations = {}
+    dialogue = {line.line_id: line for line in plan.dialogue}
     for shot in plan.shots:
-        seconds = shot.estimated_duration_seconds
-        if with_voice and shot.dialogue_ids:
-            voice = media.dialogue_lead_seconds + media.dialogue_tail_seconds
-            voice += media.dialogue_gap_seconds * (len(shot.dialogue_ids) - 1)
-            voice += math.fsum(cached.get(line, 0) for line in shot.dialogue_ids)
-            seconds = max(seconds, voice)
+        lines = [dialogue[lid] for lid in shot.dialogue_ids] if with_voice else []
+        line_times = list(dialogue_times(lines, media, {line.line_id: cached.get(line.line_id, 0) for line in lines}))
         dynamic = not static_only and shot.workflow_kind != "text_to_image"
-        durations[shot.shot_id] = shot_duration(seconds, media.fps, dynamic)
+        durations[shot.shot_id] = timed_duration(shot, media, line_times, dynamic)
     return durations
 
 
@@ -105,7 +119,7 @@ def voice_demand(store, settings, plan, simulated):
             continue
         saved = store.get(key) if job and store.reusable(key, invalidate=False) else None
         if not saved and not simulated:
-            saved = store.reusable_payload("tts", payload, exclude=key, invalidate=False)
+            saved = reusable_voice(store, payload, exclude=key)
         if saved:
             reused[line.line_id] = saved["result"]["duration"]
         else:

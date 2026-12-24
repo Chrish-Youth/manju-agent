@@ -19,7 +19,7 @@ VERSION = "human-shot-review-v1"
 STAGES = {"image", "tail", "video", "upscale", "clip", "export"}
 EXTRAS = {"rendered_media", "crop", "segment", "previous_segment", "previous_requirements",
           "episode_shots", "sampling_issues", "audio_content", "lip_sync"}
-LABELS = {"identity_mismatch":"人物长相与定妆基准不一致", "missing_subject":"缺少应出场的人物",
+LABELS = {"identity_mismatch":"人物长相与定妆基准不一致", "missing_subject":"缺少应出场的人物", "extra_subject":"出现多余人物",
           "wrong_state":"服装或人物状态不符", "wrong_scene_prop":"场景或道具不符",
           "motion_drift":"动作或画面衔接不符", "distortion":"画面存在畸变",
           "unclear":"模型看不清，无法作出可靠判断", "prompt_conflict":"画面与分镜要求冲突"}
@@ -225,14 +225,26 @@ def clip_options(store, report, shot, clip, item):
 
 def entries(root,store,settings,plan,report,*,inputs=None,rejections=None):
     """Only current, known, completed visual outputs are approvable."""
+    from .director_repair import visible_problems
     if not report or report.get("snapshot_hash")!=digest(plan.model_dump()):return []
     inputs=inputs or review_scope.ReviewInputs(root,settings)
     d=SimpleNamespace(root=root,production_settings=settings,report=report,plan=plan)
     p=SimpleNamespace(root=root,store=store,settings=settings)
     result=[]
+    problems=visible_problems(report)
     for index,shot in enumerate(plan.shots,1):
-        for problem in report.get("remaining_problems",[]):
+        for problem in problems:
             if shot.shot_id not in problem.get("objects",[]):continue
+            if problem.get("category")=="delivery_warning":
+                evidence=problem["evidence"]
+                result.append({"shot_id":shot.shot_id,"index":index,"action":shot.action,"framing":shot.framing,
+                    "category":"delivery_warning","status":"pending","can_decide":False,"blocking":False,
+                    "stage":problem["stage"],"severity":problem["severity"],"code":problem["code"],
+                    "problem":problem["message"],"job_id":evidence.get("job_id"),
+                    "review_id":digest([report["snapshot_hash"],problem]),
+                    "issues":[{**i,"title":LABELS.get(i["code"],i["code"])} for i in evidence.get("issues",[])],
+                    "disabled_reason":"此项只供复看，可在分镜中重做。不会自动通过或触发生成。"})
+                continue
             evidence=problem.get("evidence",{});checked=evidence.get("assessment")
             token=checked.get("token") if isinstance(checked,dict) else checked
             checked=store.assessment(token) if isinstance(token,str) else None
@@ -407,7 +419,7 @@ def retain_batch(d, previous):
     if exact and previous.get("casting_problems"):
         d.report["casting_problems"]=previous["casting_problems"]
     batch=active_batch(previous)
-    if not batch.get("remaining_problems"):
+    if not any(p.get("category")!="delivery_warning" for p in batch.get("remaining_problems",[])):
         return
     if not exact:
         # Only an exact replay of recorded rejections may cross revisions.
@@ -429,7 +441,8 @@ def review_queue(root, store, settings, plan, report, *, inputs=None):
     """
     from .models import Plan
     report=active_batch(report)
-    if not report.get("remaining_problems"):
+    from .director_repair import visible_problems
+    if not visible_problems(report):
         return []
     inputs=inputs or review_scope.ReviewInputs(root,settings)
     if not review_scope.review_block(root, store, settings, plan, report, inputs=inputs):

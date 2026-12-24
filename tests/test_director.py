@@ -45,6 +45,12 @@ def fake_visual(context,value=PASS):
     checks=[{"category":c,"status":"uncertain" if value.get("decision")=="uncertain" else "fail" if missing and c=="person_count" else "pass","evidence":"explicit injected coverage fixture","frame_indices":indices,"evaluation_scope":contract.get("check_scopes",{}).get(c)} for c in contract["required_checks"]]
     result={**value,"subjects":subjects,"checks":checks,"person_count":0 if missing else max(value.get("person_count") or 0,len(subjects))}
     if context.get('casting_audition'):result['identity_passed']=None
+    if context.get("casting_audition") or context["stage"]=="outfit":
+        result.setdefault("portrait", {
+            "single_view":"match", "gender_age":"match", "hair":"match", "appearance":"match", "anatomy":"match",
+            "clothing_type":"match", "clothing_color":"match", "clothing_state":"match", "specified_details":"match",
+            "background":"match", "affected_parts":[], "variations":[],
+            "reason":{"pass":"compliant","uncertain":"uncertain","rework":"defect"}[value["decision"]]})
     return result
 
 
@@ -305,11 +311,16 @@ class DirectorTests(unittest.TestCase):
                     lost.append(json.loads(request.content));raise httpx.ReadTimeout("injected uncertain POST",request=request)
                 return normal(request)
             try:
-                self.assertEqual(h.dynamic(transport_hook=unknown)["result_state"],"needs_review")
+                with self.assertRaises(UnknownSubmission):
+                    h.dynamic(transport_hook=unknown)
+                self.assertEqual(h.d.report["result_state"],"blocked")
+                self.assertEqual(h.d.report["last_problem"]["code"],"submission_unknown")
+                self.assertNotIn("delivery_job",h.d.report)
                 completed=len(h.posts);reserved=h.d.budget.snapshot()["reserved"]
                 self.assertEqual(len(lost),1)
                 self.assertEqual(h.p.store.db.execute("SELECT COUNT(*) FROM jobs WHERE kind='video' AND state='unknown'").fetchone()[0],1)
-                self.assertEqual(asyncio.run(h.d.run(h.plan,no_voice=True))["result_state"],"needs_review")
+                with self.assertRaises(UnknownSubmission):
+                    asyncio.run(h.d.run(h.plan,no_voice=True,retry_failed=True))
                 self.assertEqual(len(lost),1);self.assertEqual(len(h.posts),completed)
                 self.assertEqual(h.d.budget.snapshot()["reserved"],reserved)
             finally:h.close()
@@ -591,7 +602,10 @@ class DirectorTests(unittest.TestCase):
             h.d.review_provider=lost
             try:
                 for _ in range(2):
-                    with self.assertRaises(AgentError):h.run()
+                    with self.assertRaises(UnknownSubmission):h.run()
+                    self.assertEqual(h.d.report["result_state"],"blocked")
+                    self.assertEqual(h.d.report["last_problem"]["code"],"submission_unknown")
+                    self.assertNotIn("delivery_job",h.d.report)
                 self.assertEqual(calls,[1]);self.assertEqual(len(h.generations),1)
             finally:h.close()
 

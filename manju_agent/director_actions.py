@@ -4,7 +4,7 @@ import re
 from .diagnostics import fail
 from .planning import provider_schema
 
-CAUSES={"restore_subject":{"missing_subject"},"restore_identity":{"identity_mismatch","motion_drift"},
+CAUSES={"restore_subject":{"missing_subject","extra_subject"},"restore_identity":{"identity_mismatch","motion_drift"},
         "restore_state":{"wrong_state"},"restore_scene_prop":{"wrong_scene_prop"},
         "align_facts":{"prompt_conflict"},"reduce_motion":{"motion_drift"},"retry_upscale":{"distortion"},
         "restore_geometry":{"distortion"},"match_reference":{"identity_mismatch","wrong_state"}}
@@ -157,14 +157,17 @@ def video_correction(payload, recipe, *, legacy=False, guidance=""):
     if legacy:
         instruction = "Keep the original reference identity, clothing and props throughout; complete the same action with smaller, restrained motion and a stable camera."
     else:
-        instruction = {
-            "reduce_motion": "Remove unintended jitter and overshoot. Keep the requested camera path and complete the full action smoothly from its prescribed start to its final pose.",
+        instructions = {
+            "reduce_motion": "Reduce incidental motion and camera amplitude. Keep the full scripted change, smoothly paced.",
+            "perform": "Start from the reference pose and complete the scripted action. Keep assigned dialogue and pauses unchanged. Listeners remain silent.",
+            "remove_extra": "Keep only the assigned cast in frame, with no duplicates or bystanders.",
             "restore_identity": "Keep the original reference facial proportions, eyes, hairline and profile stable during turns and occlusion. Preserve each identity when the face returns to view.",
             "restore_subject": "Maintain distinct trajectories for every required person. Prevent unintended disappearances, duplicates or overlaps while preserving the scripted entrances, exits and framing.",
             "restore_state": "Keep each person's assigned clothing, material, color and physical condition continuous through the movement. Apply only the scripted changes at the specified beats.",
             "restore_scene_prop": "Lock the setting and spatial layout. Track each required prop's shape, position and contact with its owner across frames, including the specified transfers.",
             "restore_geometry": "Stabilize anatomy and object geometry across frames. Keep joint articulation, hand contact, perspective and silhouette continuous without warping.",
-        }[recipe]
+        }
+        instruction = " ".join(instructions[r] for r in (recipe if isinstance(recipe,list) else [recipe]))
     if guidance and assemble(payload["mode"],payload["duration"],fields,payload["references"]) != payload["prompt"]:
         fail("director_h3_structure", "原视频首尾定位或字段结构已改变，不能直接修正")
     fields[key] += " " + instruction + guidance

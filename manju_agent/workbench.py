@@ -27,7 +27,7 @@ from .video_quality import context_for as video_context, run_id_for as video_run
 from .upscale import policy as upscale_policy
 from .workflows import Workflow
 from .store import Store
-from .character_lock import (enable as enable_cast, bind as bind_cast, make_lock, same_lock, look_request,
+from .character_lock import (enable as enable_cast, bind as bind_cast, make_lock, same_lock, look_request, cast_target,
                              shot_context, image_payload, input_map, release_failed_cast)
 from .keyframe_edit import report_for, adopt
 from .util import AgentError, digest, file_hash, read_json, safe_error, write_json
@@ -150,6 +150,8 @@ class Workbench:
             return {}
 
     def _save_plan(self, plan):
+        from .character_lock import validate_identity_groups
+        validate_identity_groups(plan)
         self.settings.validate_plan(plan)
         path = self.root / "projects" / plan.project_id / "ui" / ("plan-" + digest(plan.model_dump())[:20] + ".json")
         write_json(path, plan.model_dump())
@@ -198,7 +200,31 @@ class Workbench:
             self.routes=route_status(self.root,self.settings)
             self._config_hash=current
 
-    def snapshot(self):
+    def _visible_library(self,store,plan,include_library):
+        # Keep pinned versions available to the inspector and shot editor. The
+        # unscoped character catalogue is loaded only inside the library view.
+        scoped=plan and plan.character_lock_enabled and not include_library
+        pinned=set()
+        if scoped:
+            locks=[lock for i in plan.visual_identities for lock in [i.reference_lock,*i.supplemental]]
+            locks.extend(o.reference_lock for c in plan.characters for o in c.outfits)
+            pinned.update((l.reference.asset_id,l.reference.version) for l in locks if l)
+            for shot in plan.shots:
+                pinned.update((r.asset_id,r.version) for r in [*shot.image_references,*shot.video_references,shot.end_frame] if r)
+        for item in store.library():
+            if scoped and item["kind"] in {"character","outfit"} and (item["asset_id"],item["version"]) not in pinned:
+                origin=item.get("casting_origin") or {}
+                if not item.get("source_job") or origin.get("project_id")!=plan.project_id:
+                    continue
+                try:
+                    job=store.get(item["source_job"])
+                    if job["project_id"]!=plan.project_id or job["state"]!="succeeded":
+                        continue
+                except AgentError:
+                    continue
+            yield {**item,"url":self._asset(item["path"],library_hash=item["sha256"])}
+
+    def snapshot(self, *, include_library=False):
         with self.lock:
             if not self.busy:self._refresh_config()
             with closing(Store(self.root/"data/state.db",preview=True)) as store:
@@ -217,6 +243,9 @@ class Workbench:
                 if director and plan and not self.busy:
                     from .casting_queue import current_casting_report
                     director=current_casting_report(self.root,store,plan,director)
+                    if director.get("shot_warnings") and not director.get("run_id"):
+                        from .director_repair import visible_problems
+                        director={**director,"remaining_problems":visible_problems(director)}
                 data["director"]=director
                 data["review_preview"]=None
                 data["director_current"]=False
@@ -247,6 +276,8 @@ class Workbench:
                     inputs=ReviewInputs(self.root,frozen,workflow=workflow)
                     data["casting_tasks"]=candidates(self.root,store,frozen,plan,director,inputs=inputs)
                     for task in data["casting_tasks"]:
+                        for option in task.get("alternatives",[]):
+                            option["media"]=self._asset(option.pop("path"))
                         task["media"]=self._asset(task.pop("path",""))
                         if not task["media"]:task["can_confirm"]=False
                     data["casting_blocker"]=batch_blocker(director,data["casting_tasks"]) if data["casting_tasks"] else ""
@@ -271,6 +302,8 @@ class Workbench:
                         data["review_stale_reason"]=review_block(self.root,store,frozen,plan,active_batch(director),inputs=inputs)
                     from .delivery_audit import delivery_status
                     data["director_current"],approved=delivery_status(store,frozen,plan,director,inputs=inputs)
+                    if not data["director_current"]:
+                        data["human_reviews"]=[r for r in data["human_reviews"] if r.get("blocking",True)]
                     if data["director_current"]:
                         preview=director.get("review_preview")
                         if director.get("result_state")=="needs_review":
@@ -328,7 +361,9 @@ class Workbench:
                         director["last_problem"]={"code":"delivery_evidence_invalid",
                             "message":"当前成片缺少可核验的交付依据，请继续制作并重新核对",
                             "actions":["resume"],"objects":[plan.project_id]}
-                data["library"]=[{**item,"url":self._asset(item["path"],library_hash=item["sha256"])} for item in store.library()]
+                data["library"]=list(self._visible_library(store,plan,include_library))
+                if plan and plan.character_lock_enabled:
+                    data["casting_scope"]=digest(plan.model_dump())
                 data["routes"]=self.routes
                 data["settings"]["generation"]=self.settings.comfyui.model_dump()
                 data["settings"]["media"]=self.settings.media.model_dump()
@@ -561,6 +596,9 @@ class Workbench:
             cast_plan, casting_errors = bind_cast(self.root, store, plan, strict=False)
             visual_identities = [i.model_dump() for i in cast_plan.visual_identities]
             characters = [c.model_dump() for c in cast_plan.characters]
+            from .character_lock import forbidden_identities
+            for entry,role in zip(characters,cast_plan.characters):
+                entry["forbidden_identities"]=sorted(forbidden_identities(cast_plan,role))
             for character in characters:
                 character["reference"] = self._asset(quality_references.get(character["character_id"], {}).get("path"))
             for job in latest.values():
@@ -1029,8 +1067,11 @@ class Workbench:
             if action == "settings":
                 self.save_settings(data)
                 return
-            if action in ("enable-casting", "share-identity", "new-identity", "confirm-identity", "confirm-outfit", "add-outfit", "supplement-identity", "clear-supplement", "approve-keyframe", "approve-episode"):
-                self.casting_action(action, data)
+            if action in ("enable-casting", "share-identity", "new-identity", "confirm-identity", "confirm-outfit", "add-outfit", "supplement-identity", "clear-supplement", "approve-keyframe", "approve-episode",
+                          "adopt-portrait","upload-portrait","use-library-portrait"):
+                from .util import WorkspaceLock
+                with WorkspaceLock(self.root/"data/worker.lock"):
+                    self.casting_action(action, data)
                 return
             if action == "generate-look":
                 self.generate_look(data)
@@ -1107,6 +1148,8 @@ class Workbench:
         plan = self._plan()
         if not plan:
             raise AgentError("请先生成分镜")
+        if action in {"adopt-portrait","upload-portrait","use-library-portrait"} or "casting_scope" in data:
+            self._check_casting_scope(plan,data)
         with closing(Store(self.root/"data/state.db")) as store:
             if action in {"approve-keyframe", "approve-episode"}:
                 snapshots = self.snapshot()["shots"]
@@ -1139,6 +1182,17 @@ class Workbench:
                 c = next((c for c in plan.characters if c.character_id == data.get("character_id")), None)
                 if not c:
                     raise AgentError("角色不存在")
+                if "casting_scope" in data and action in {"confirm-identity","confirm-outfit","supplement-identity"}:
+                    # The scoped desk only offers generated candidates. A global library
+                    # selection has its own explicit command and evidence on the lock.
+                    from .models import AssetRef
+                    ref=AssetRef.model_validate(data.get("reference"))
+                    item=store.library_asset(ref.asset_id,ref.version)
+                    origin=item.get("casting_origin") or {}
+                    if (not item.get("source_job") or origin.get("project_id")!=plan.project_id
+                            or origin.get("character_id")!=c.character_id
+                            or origin.get("visual_identity_id")!=c.visual_identity_id):
+                        raise AgentError("请选择当前项目当前角色的候选，其他参考请从素材库选用。")
                 if action == "new-identity":
                     from .models import VisualIdentity
                     identity_id = data.get("visual_identity_id", "")
@@ -1148,8 +1202,11 @@ class Workbench:
                     plan.visual_identities.append(identity)
                     c.visual_identity_id, c.shared_identity_confirmed = identity_id, False
                 elif action == "share-identity":
+                    from .character_lock import forbidden_identities
                     identity_id = data.get("visual_identity_id")
-                    if not data.get("confirm_shared"):
+                    if identity_id in forbidden_identities(plan,c):
+                        raise AgentError("剧本明确为不同人物，不能共享同一张脸。",code="identity_merge_without_evidence")
+                    if data.get("confirm_shared") is not True:
                         raise AgentError("请明确确认这些剧情角色共享同一张脸")
                     if not any(i.visual_identity_id == identity_id for i in plan.visual_identities):
                         raise AgentError("所选视觉身份不存在")
@@ -1161,25 +1218,9 @@ class Workbench:
                             member.shared_identity_evidence={"policy":"manual-v1","confirmed_at":time.time()}
                 else:
                     identity = next(i for i in plan.visual_identities if i.visual_identity_id == c.visual_identity_id)
-                    if action == "confirm-identity":
-                        candidate = make_lock(self.root, store, data.get("reference"), "character")
-                        if same_lock(identity.reference_lock, candidate):
+                    if action in {"confirm-identity","confirm-outfit","adopt-portrait","upload-portrait","use-library-portrait"}:
+                        if not self._select_portrait(store,plan,c,identity,action,data):
                             return
-                        for member in plan.characters:
-                            if member.visual_identity_id == identity.visual_identity_id:
-                                for outfit in member.outfits:
-                                    if same_lock(outfit.reference_lock, identity.reference_lock):
-                                        outfit.reference_lock = None
-                        identity.reference_lock = candidate
-                    elif action == "confirm-outfit":
-                        outfit = next((o for o in c.outfits if o.outfit_id == data.get("outfit_id")), None)
-                        if not outfit:
-                            raise AgentError("该角色服装 ID 不存在")
-                        candidate = make_lock(self.root, store, data.get("reference"), "outfit")
-                        state = str(data.get("state", outfit.state)).strip()[:1000]
-                        if same_lock(outfit.reference_lock, candidate) and outfit.state == state:
-                            return
-                        outfit.reference_lock, outfit.state = candidate, state
                     elif action == "add-outfit":
                         from .models import Outfit
                         if any(o.outfit_id == data.get("outfit_id") for o in c.outfits):
@@ -1188,14 +1229,73 @@ class Workbench:
                     elif action == "supplement-identity":
                         if len(identity.supplemental) >= 2:
                             raise AgentError("补充参考最多2张；会占用镜头的3张输入容量")
-                        identity.supplemental.append(make_lock(self.root, store, data.get("reference"), "character"))
+                        identity.supplemental.append(make_lock(self.root, store, data.get("reference"), "character",plan=plan,character=c))
                     elif action == "clear-supplement":
                         identity.supplemental = []
             plan, errors = bind_cast(self.root, store, Plan.model_validate(plan.model_dump()), strict=False)
             plan.source_revision += 1
             self._save_plan(plan)
+            self.project.last_error=self.error=""
             self.project.stage = self.phase = "角色定妆待确认" if errors else "角色版本已锁定 · 可生成整集关键帧"
             self.workspace.save(self.project)
+
+    def _check_casting_scope(self,plan,data):
+        if data.get("project_id")!=plan.project_id or data.get("casting_scope")!=digest(plan.model_dump()):
+            raise AgentError("项目或定妆版本已经改变，请刷新角色页。")
+
+    def _select_portrait(self,store,plan,c,identity,action,data):
+        from .casting_queue import adopt_portrait,check_pending_look
+        from .character_lock import single_outfit
+        from .director import status
+        from .models import AssetRef
+        kind={"confirm-identity":"character","confirm-outfit":"outfit"}.get(action,data.get("kind"))
+        if kind not in {"character","outfit"}:
+            raise AgentError("请选择身份或服装。")
+        outfit=None
+        if kind=="outfit":
+            outfit=next((o for o in c.outfits if o.outfit_id==data.get("outfit_id")),None)
+            if not outfit:
+                raise AgentError("该角色服装 ID 不存在")
+        logical="look_"+digest([c.character_id,outfit.outfit_id if outfit else None])[:16]
+        check_pending_look(store,plan.project_id,logical)
+        check_pending_look(store,plan.project_id,c.character_id)
+        if action=="adopt-portrait":
+            candidate=adopt_portrait(self.root,store,plan,status(store,plan.project_id) or {},
+                                     c,outfit,identity,data.get("token"))
+        else:
+            ref=data.get("reference")
+            if action=="upload-portrait":
+                content=base64.b64decode(data.get("content",""),validate=True)
+                if kind=="character":
+                    from hashlib import sha256
+                    from .character_lock import validate_identity_groups
+                    validate_identity_groups(plan,pending_upload=(identity.visual_identity_id,sha256(content).hexdigest()))
+                item=import_asset(self.root,store,asset_id="upload_"+digest([plan.project_id,c.character_id,kind,data.get("outfit_id")])[:32],
+                                  name=c.name,kind=kind,description=outfit.description if outfit else c.appearance,
+                                  content=content,
+                                  suffix=Path(data.get("filename","")).suffix)
+                ref=AssetRef(asset_id=item["asset_id"],version=item["version"],purpose=kind)
+            candidate=make_lock(self.root,store,ref,kind,plan=plan,character=c,outfit=outfit,
+                                library_choice=action=="use-library-portrait")
+        if outfit:
+            state=str(data.get("state",outfit.state)).strip()[:1000]
+            if same_lock(outfit.reference_lock,candidate) and outfit.state==state:
+                return False
+            outfit.reference_lock,outfit.state=candidate,state
+        else:
+            if same_lock(identity.reference_lock,candidate):
+                return False
+            for member in plan.characters:
+                if member.visual_identity_id==identity.visual_identity_id:
+                    for cost in member.outfits:
+                        if same_lock(cost.reference_lock,identity.reference_lock):
+                            cost.reference_lock=None
+            identity.reference_lock=candidate
+            combined=single_outfit(plan,c)
+            if combined and data.get("include_outfit") is True and not combined.reference_lock:
+                candidate.evidence["confirmed_outfit"]=combined.outfit_id
+                combined.reference_lock=candidate.model_copy(deep=True)
+        return True
 
     def generate_look(self, data):
         plan = self._plan()
@@ -1205,9 +1305,26 @@ class Workbench:
         kind = data.get("kind", "character")
         if kind not in {"character", "outfit"}:
             raise AgentError("定妆候选只支持身份或服装")
+        if "casting_scope" in data or data.get("regenerate"):
+            self._check_casting_scope(plan,data)
         with closing(Store(self.root/"data/state.db")) as store:
             release_failed_cast(store, plan)
+            if data.get("regenerate"):
+                from .director import casting_prompt, status
+                from .character_lock import validate_identity_groups
+                validate_identity_groups(plan)
+                outfit=next((o for o in c.outfits if o.outfit_id==data.get("outfit_id")),None) if kind=="outfit" else None
+                if kind=="outfit" and not outfit:
+                    raise AgentError("请选择当前角色的服装。")
+                failed=(status(store,plan.project_id) or {}).get("casting_problems",{})
+                row=next((r for r in failed.values() if r["character_id"]==c.character_id and
+                          r["outfit_id"]==(outfit.outfit_id if outfit else "")),None)
+                data={**data,"prompt":casting_prompt(plan,c,outfit,row),"seed":secrets.randbits(48)}
             refs, prompt, origin = look_request(self.root, store, plan, c, data)
+            from .casting_queue import check_pending_look
+            logical="look_"+digest([c.character_id,origin.get("outfit_id")])[:16]
+            check_pending_look(store,plan.project_id,logical)
+            check_pending_look(store,plan.project_id,c.character_id)
         self.settings = Settings.load(self.root)
         cancel_path = self.root/"projects"/plan.project_id/"cancel.request"
         cancel_path.unlink(missing_ok=True)
@@ -1224,7 +1341,8 @@ class Workbench:
                         p.cancel_path = cancel_path
                         p.retry_failed, p.retry_unknown = bool(data.get("retry_failed")), False
                         shot = Shot(shot_id=c.character_id, scene_id=plan.scenes[0].scene_id, characters=[ShotCharacter(character_id=c.character_id, outfit_id=origin.get("outfit_id"))], positive_prompt=prompt, seed=int(data.get("seed", 1)), image_route="reference" if refs else "text", image_references=refs)
-                        portrait_plan = plan.model_copy(update={"character_lock_enabled": False, "aspect_ratio": "1:1", "story_facts":None, "semantic_review":None})
+                        from .director import portrait_plan as studio_plan
+                        portrait_plan = studio_plan(plan).model_copy(update={"character_lock_enabled": False, "story_facts":None, "semantic_review":None})
                         path = self.settings.comfyui.reference_image_workflow if refs else self.settings.comfyui.image_workflow
                         w = Workflow(self.settings.local_path(self.root, path))
                         if refs:
@@ -1236,7 +1354,9 @@ class Workbench:
                         result = asyncio.run(p.execute(jid, lambda d: p.render_image(portrait_plan, shot, jid, w, prompt, shot.seed, d, items), p.gpu_slot, external="comfy"))
                         if not any(i.get("source_job") == jid for i in p.store.library()):
                             source = Path(result["path"])
-                            import_asset(self.root, p.store, asset_id=("look_" + c.character_id[:35] + "_" + kind), name=c.name + " · " + ("身份候选" if kind == "character" else "服装候选"), kind=kind, description=prompt, content=source.read_bytes(), suffix=source.suffix, source_job=jid, identity_origin=origin)
+                            outfit=next((o for o in c.outfits if o.outfit_id==origin.get("outfit_id")),None)
+                            import_asset(self.root, p.store, asset_id=("look_" + c.character_id[:35] + "_" + kind), name=c.name + " · " + ("身份候选" if kind == "character" else "服装候选"), kind=kind, description=prompt, content=source.read_bytes(), suffix=source.suffix, source_job=jid, identity_origin=origin,
+                                         casting_origin={**cast_target(plan,c,outfit),"character_id":c.character_id})
                         self.phase = "定妆候选已入库 · 等待明确选择并确认"
                     finally:
                         p.close()
@@ -1367,7 +1487,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             if not self._auth():
                 return self._json(403, {"error": "请从制作窗口打开"})
-            return self._json(200, self.server.app.snapshot())
+            return self._json(200, self.server.app.snapshot(include_library=urlsplit(self.path).query=="library=1"))
         if path.startswith("/media/"):
             if "manju_session=" + self.server.cookie not in self.headers.get("Cookie", "").split("; "):
                 return self._json(403, {"error": "素材访问已失效"})
@@ -1439,7 +1559,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "无效的本地请求"})
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if size <= 0 or size > (175 if urlsplit(self.path).path=="/api/import-asset" else 15) * 1024**2:
+            if size <= 0 or size > (175 if urlsplit(self.path).path in {"/api/import-asset","/api/upload-portrait"} else 15) * 1024**2:
                 raise AgentError("请求内容过大或为空")
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):

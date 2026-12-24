@@ -55,10 +55,10 @@ def reference_issues(data, facts):
     def declared(table, key):
         return {v[key] for v in _array(data.get(table)) if isinstance(v,dict) and isinstance(v.get(key),str)}
     explicit_scenes = {s.scene_id for s in facts.scenes if s.provenance.basis=="explicit"}
-    scene_ids,prop_ids,line_ids=(declared(name,key) for name,key in
-                                 (("scenes","scene_id"),("props","prop_id"),("dialogue","line_id")))
+    scene_ids = declared("scenes", "scene_id")
+    line_ids = declared("dialogue", "line_id")
     scenes = {s.scene_id: s.description for s in facts.scenes if s.scene_id in scene_ids}
-    props = {p.prop_id: p.description for p in facts.props if p.prop_id in prop_ids}
+    props = {p.prop_id: p.description for p in facts.props}
     lines = {l.line_id: l for l in facts.dialogue if l.line_id in line_ids}
 
     def add(owner, field, old, path, options, *, proof=None, related=()):
@@ -195,8 +195,13 @@ def validated_plan(directory, stage, data, schema, facts):
         write_json(directory/("reference-candidate-"+digest([proof,choices])[:16]+".json"),
                    {"scope":digest(proof),"changes":changes,"semantic_review":"still_required"})
     validate_writer_output(candidate,schema)
+    from .opening import normalize_writer
     try:
-        return Plan.model_validate({**candidate,"story_facts":facts.model_dump()})
+        return normalize_writer(Plan.model_validate({
+            **candidate,
+            "props": [{"prop_id": p.prop_id, "description": p.description} for p in facts.props],
+            "story_facts": facts.model_dump(),
+        }))
     except ValidationError as exc:
         errors=[{"path":".".join(map(str,e["loc"])) or "plan","message":e["msg"][:240]}
                 for e in exc.errors(include_input=False,include_url=False)]

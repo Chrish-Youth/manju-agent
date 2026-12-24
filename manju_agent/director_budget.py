@@ -299,20 +299,28 @@ class Budget:
         self.episode = (settings,plan,options)
         return estimate
 
-    def can_redraw(self, voice_used, shot, *, replace_video=False):
+    def redraw_blocker(self, voice_used, shot, *, replace_video=False):
         settings, plan, options = self.episode
         extra=2 if replace_video else 1
         spent=sum(json.loads(row["costs"]).get("repair",0) for row in self.rows()
                   if not row["parent"] and row["shot"]==self.origin(shot))
-        if spent+extra>min(2,self.policy["max_repairs_per_shot"]):
-            return False
+        limit=min(2,self.policy["max_repairs_per_shot"])
+        if spent+extra>limit:
+            return f"本镜已返工 {spent}/{limit} 次，本次还需 {extra} 次，超过单镜上限"
         left = self.snapshot()
         clean = check_episode_jobs(self.store,settings,plan,**options,funding=left,
                                    voice_used=voice_used,enforce=False)
-        return (clean["estimated_jobs"]+(5 if replace_video else 2) <= clean["max_jobs"]
-                and left["remaining"]["gpu"] >= clean["gpu_tasks"]+extra
-                and left["remaining"]["model"] >= clean["model_calls"]+(3 if replace_video else 1)
-                and left["remaining"]["repair"] >= extra)
+        # A different frame needs a new grounded H3 instruction as well as the video review.
+        calls = extra + int(replace_video)
+        if clean["estimated_jobs"]+extra+calls > clean["max_jobs"]:
+            return "保留后续制作任务后，整片任务额度不足"
+        for key,name,need in (("gpu","GPU 任务",clean["gpu_tasks"]+extra),
+                              ("model","模型调用",clean["model_calls"]+calls),
+                              ("repair","整片返工",extra)):
+            available=left["remaining"][key]
+            if available < need:
+                return f"{name}剩余 {available} 次，含后续制作需要 {need} 次"
+        return ""
 
     def bind_revision(self, plan):
         """Move an admitted shot list to its cast-bound revision.

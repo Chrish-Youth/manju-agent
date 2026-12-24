@@ -218,7 +218,10 @@ function render() {
   $("connection").dataset.state=state.comfy;$("connection").querySelector("span").textContent="ComfyUI "+({checking:"检查中",connected:"已连接",disconnected:"未连接"}[state.comfy]);
   $("progress-summary").textContent=state.shots.length?`${state.phase} · 画面 ${state.image_count}/${state.shots.length} · 配音 ${state.voice_count}/${state.voice_total}`:state.phase;
   $("progress-summary").title=state.phase;
-  if(state.director?.result_state==="delivered_with_defects")$("progress-summary").textContent+=" · 有镜头待人工复看";
+  if(state.director_current&&state.director?.result_state==="delivered_with_defects"){
+    const count=Object.keys(state.director.shot_warnings||{}).length;
+    $("progress-summary").textContent+=count?` · ${state.shots.length} 镜中 ${count} 镜待复看`:" · 有镜头待复看";
+  }
   const progress=state.director_current&&state.director?.shot_progress;
   const humanItems=state.human_reviews||[],humanPassed=new Set(humanItems.filter(v=>v.status==="passed"&&!humanItems.some(x=>x.shot_id===v.shot_id&&x.status!=="passed")).map(v=>v.shot_id));
   if(progress)$("progress-summary").textContent+=` · 镜头阶段完成 ${progress.ready.length}/${progress.total} · 待处理 ${progress.pending.filter(id=>!humanPassed.has(id)).length}`+(humanPassed.size?` · 人工通过 ${humanPassed.size}`:"");
@@ -240,9 +243,14 @@ function render() {
     summary=queued?`${queued} 个镜头待重做，继续前请核对本批任务。`:"人工通过已保存，继续前请核对本批任务。";
     label="查看人工审核";
   }else if(state.next_action==="resume-original")label="查看回执";
+  else if(primary?.action==="review-warning"){
+    summary=deliveryNotice(primary,state.shots,state.recovery_tasks);
+    label="查看待复看镜头";
+  }
   else if(primary)label=({"casting":"核对角色候选","resolve-references":"核对分镜引用","listening-review":"进入成片听审","episode-budget":"查看预算缺口"})[primary.action]||label;
   $("show-pending").dataset.action=primary?.action||"";
   $("review-summary").textContent=summary;
+  $("review-summary").title=primary?.action==="review-warning"&&!state.busy?primary.message||summary:summary;
   $("show-pending").textContent=label;
   $("show-review").textContent=state.repair_batch?"查看返工前原片":"查看整集审片预览";
   $("show-review").hidden=!state.review_preview?.url&&!state.repair_batch;
@@ -283,6 +291,10 @@ function render() {
   if(delivered&&Number.isInteger(delivered.dynamic_shots)){
     const entries=Object.entries(delivered.shot_warnings||{});
     $("film-message").textContent=`直出版已导出 · ${state.shots.length} 镜中 ${delivered.dynamic_shots} 镜动态 · ${delivered.fallback_shots.length} 镜回退运镜 · ${entries.length} 镜待人工复看`;
+    const audit=delivered.delivery_audit;
+    if(audit?.status==="technical_passed") $("film-message").textContent+=" · 技术检查通过";
+    if(audit?.timeline?.status==="passed") $("film-message").textContent+=" · 时间线检查通过";
+    if(audit?.lip_sync==="not_checked") $("film-message").textContent+=" · 精确口型未验证";
     if(!delivered.dynamic_shots&&delivered.fallback_shots.length)
       $("film-message").textContent="仅完成关键帧运镜，未取得可用动态视频。"+$("film-message").textContent;
     for(const [sid,issues] of entries){
@@ -291,8 +303,9 @@ function render() {
       const mode=delivered.fallback_shots.includes(sid)?"关键帧运镜":"待人工复看";
       const button=el("button",`第 ${index+1} 镜 · 可单镜重抽`,"secondary");
       button.disabled=state.busy||requestBusy||formDirty;
-      button.onclick=()=>start(issues.image||issues.identity||issues.outfit||state.shots[index].workflow_kind==="text_to_image"?"regenerate":"regenerate-video",{shot_id:sid});
-      notices.append(el("p",mode+" · "+Object.values(issues).join(" "),"detail-note"),button);
+      const fixImage=issues.image||issues.identity||issues.outfit||issues.video?.origin==="first_frame"||state.shots[index].workflow_kind==="text_to_image";
+      button.onclick=()=>start(fixImage?"regenerate":"regenerate-video",{shot_id:sid});
+      notices.append(el("p",mode+" · "+Object.values(issues).map(warningText).join(" "),"detail-note"),button);
     }
     if(state.hd_output)notices.append(el("p",`高清版已增强 ${delivered.enhanced_shots?.length||0} 镜`));
     for(const [sid,message] of Object.entries(delivered.hd_warnings||{}))
@@ -307,7 +320,16 @@ function render() {
   if(panelType==="tasks"&&$("panel").open)renderTasks();
   renderSection();
 }
-async function refresh() {const next=await api("state");if(!state){loadForm(next.form);selected=next.selected;if(!next.shots.length)view="script";}const done=state?.busy&&!next.busy;state=next;if(done&&next.phase==="角色定妆待确认"){libraryMode=false;view="characters";}else if(done&&next.phase==="整集关键帧待确认")view="images";render();applyView();}
+async function refresh() {
+  const next=await api(libraryMode&&view==="characters"?"state?library=1":"state");
+  if(!state){loadForm(next.form);selected=next.selected;if(!next.shots.length)view="script";}
+  if(state?.project_id!==next.project_id){libraryMode=false;librarySelected="";sectionCharacter="";}
+  const done=state?.busy&&!next.busy;state=next;
+  if(done&&next.phase==="角色定妆待确认"){
+    libraryMode=false;view="characters";sectionCharacter=next.casting_tasks?.[0]?.character_id||"";
+  }else if(done&&next.phase==="整集关键帧待确认")view="images";
+  render();applyView();
+}
 function applyView() {
   const section=sectionViews.includes(view);
   $("script-view").hidden=view!=="script";$("director-view").hidden=view==="script"||view==="images"||section;$("keyframe-gallery").hidden=view!=="images";$("section-view").hidden=!section;$("section-inspector").hidden=!section;$("inspector").hidden=section;document.querySelector(".filmstrip").hidden=section;
@@ -315,7 +337,7 @@ function applyView() {
   for(const b of document.querySelectorAll(".workflow [data-view]"))b.classList.toggle("active",b.dataset.view===view);
   for(const b of document.querySelectorAll(".rail button")){const active=b.dataset.panel?b.dataset.panel===view:["storyboard","images","film","script"].includes(view);b.classList.toggle("active",active);if(active)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");}fitFrame();renderStrip();
 }
-async function changeView(next){if(dirty&&!await saveShot())return;view=next;previewKey="";stopPlayback();for(const media of document.querySelectorAll("#section-body audio,#section-body video"))media.pause();applyView();render();if(view==="script")$("story-text").focus();}
+async function changeView(next){if(dirty&&!await saveShot())return;if(next!=="characters")libraryMode=false;view=next;previewKey="";stopPlayback();for(const media of document.querySelectorAll("#section-body audio,#section-body video"))media.pause();applyView();render();if(view==="script")$("story-text").focus();}
 async function start(action="make", extra={}, stay=false){
   if(state.busy||requestBusy)return;if(dirty&&!await saveShot())return;
   if(action==="make"&&state.current_form&&!formDirty){
@@ -323,7 +345,7 @@ async function start(action="make", extra={}, stay=false){
       case "reconcile-job":
       case "retry-plan": return showPanel("tasks");
       case "resolve-references": return openReferenceReview();
-      case "casting": libraryMode=false;return changeView("characters");
+      case "casting": libraryMode=false;sectionCharacter=state.casting_tasks?.[0]?.character_id||"";return changeView("characters");
       case "replace-tail": return openTailTask(pendingTail());
       case "human-review": return openHumanReview();
       case "episode-budget": return openRepairBatch();
@@ -344,7 +366,9 @@ function showPanel(type){
 }
 function renderAuditStatus(body,d){
   const group=el("section",undefined,"director-status");group.append(el("h3","检查覆盖与交付"));
-  const results={delivered:"已交付",delivered_with_defects:"已交付 · 有已披露缺陷",blocked:"待处理 · 未采用",needs_review:"独立工作已保存 · 有镜头待审 · 未正式采用",paused:"已暂停",running:"制作中",keyframes_complete:"关键帧检查完成"};
+  const results={delivered:"已交付",delivered_with_defects:"已交付 · 有已披露缺陷",blocked:"待处理 · 未采用",needs_confirmation:"定妆待处理",needs_review:"独立工作已保存 · 有镜头待审 · 未正式采用",paused:"已暂停",running:"制作中",keyframes_complete:"关键帧检查完成"};
+  const disclosure=d.delivery_audit?.disclosure;
+  if(disclosure?.shot_count)group.append(el("p",`待复看 ${disclosure.shot_count} 镜，共 ${disclosure.items.length} 项。关键缺陷 ${disclosure.severity_counts.critical||0} 项，未核实 ${disclosure.severity_counts.unverified||0} 项，轻微缺陷 ${disclosure.severity_counts.minor||0} 项。`,"notice"));
   group.append(el("p",`结果：${results[d.result_state]||d.result_state||"准备中"}。采样检查仅说明已看过的画面，不能保证全帧一致。`));
   for(const [sid,warnings] of Object.entries(d.prompt_warnings||{}))
     group.append(el("p",sid+" · "+warnings.join(" "),"muted"));
@@ -393,8 +417,25 @@ function renderDirectorProblem(body,d){
   }else block.append(el("p",p.message||"制作已暂停，请检查保留的执行记录。"));
   const evidence=el("details",undefined,"inline-report");evidence.append(el("summary","查看保留的阻塞记录"),el("pre",JSON.stringify(p,null,2),"report-view"));block.append(evidence);body.append(block);
 }
+function warningLabel(severity){
+  return {critical:"关键缺陷",minor:"轻微缺陷",unverified:"未核实"}[severity]||"待复看";
+}
+function deliveryNotice(primary,shots,tasks){
+  const index=shots.findIndex(s=>s.shot_id===primary.shot_id);
+  const pending=new Set(tasks.filter(t=>t.action==="review-warning"&&t.shot_id).map(t=>t.shot_id));
+  return [
+    index>=0?`第 ${index+1} 镜`:"成片",
+    directorStages[primary.stage],
+    warningLabel(primary.severity),
+    pending.size>1?`共 ${pending.size} 镜待复看`:""
+  ].filter(Boolean).join(" · ");
+}
+function warningText(item){
+  if(typeof item==="string")return item;
+  return warningLabel(item.severity)+" · "+item.summary;
+}
 function renderPendingQueue(body,d){
-  const problems=d.remaining_problems||[];
+  const problems=(d.remaining_problems||[]).filter(p=>p.category!=="delivery_warning");
   if(!problems.length)return;
   body.append(el("h3","待处理镜头"),el("p","独立镜头继续执行；恢复制作会复用有效素材。人物争议保留原检查结论，预览不代表正式采用。","muted"));
   const firstReview=state.recovery_tasks?.some(t=>t.action==="human-review")
@@ -429,16 +470,20 @@ function renderRepairSummary(body,d,batch){
     group.append(el("p",`本版基础任务预计 ${estimate.estimated_jobs} / ${estimate.max_jobs}，另计补审和返工。${pending}`,"muted"));
   }
   if(r?.attempts){
-    const waiting=r.outcomes?.awaiting_review||0,checked=r.attempts-waiting;
+    const waiting=(r.outcomes?.awaiting_review||0)+(r.outcomes?.generating||0);
+    const incomplete=(r.outcomes?.review_incomplete||0)+(r.outcomes?.submission_unknown||0)+(r.outcomes?.generation_failed||0)+(r.outcomes?.not_submitted||0);
+    const checked=r.attempts-waiting-incomplete;
     const result=checked?`复审通过 ${r.passed_recheck} / ${checked} （${Math.round(100*r.passed_recheck/checked)}%）`:"尚无复审结果";
-    group.append(el("p",`本版自动返工 ${r.attempts} 次，${result}，待复审 ${waiting} 次。`));
-    const reasons={missing_subject:"人物缺失",identity_mismatch:"人物身份",wrong_state:"服装或状态",wrong_scene_prop:"场景或道具",motion_drift:"动作漂移",distortion:"画面畸变",prompt_conflict:"提示词冲突",unclear:"证据不足",other:"其他"};
+    const adopted=Number.isInteger(r.adopted)?`，采用 ${r.adopted} 次`:"";
+    group.append(el("p",`本轮自动返工 ${r.attempts} 次，${result}${adopted}，待复审 ${waiting} 次`+
+      (incomplete?`，生成或复审未完成 ${incomplete} 次。`:"。")));
+    const reasons={missing_subject:"人物缺失",extra_subject:"多余人物",identity_mismatch:"人物身份",wrong_state:"服装或状态",wrong_scene_prop:"场景或道具",motion_drift:"动作漂移",distortion:"画面畸变",prompt_conflict:"提示词冲突",unclear:"证据不足",other:"其他"};
     const counts=Object.entries(r.cause_counts||{}).map(([code,n])=>(reasons[code]||code)+" "+n);
     if(counts.length)group.append(el("p","返工涉及 "+counts.join(" · "),"muted"));
     const changes=Object.values(d.repair_attempts||{}).filter(a=>a.newly_reported?.length||a.candidate_issues?.length||a.remaining?.length||a.reappeared?.length);
     if(changes.length){
       const details=el("details",undefined,"inline-report");
-      details.append(el("summary","查看历次复审问题"));
+      details.append(el("summary","查看本轮复审问题"));
       for(const a of changes){
         const labels=issues=>issues.map(key=>reasons[key.split("/")[0]]||key).join("、");
         const parts=[a.shot_id];
@@ -668,7 +713,8 @@ $("show-pending").onclick=()=>{
   if(state.repair_batch&&["episode-budget","resume-preview"].includes(state.next_action))return openRepairBatch();
   if(["human-review","resume-preview"].includes(state.next_action))return openHumanReview();
   switch($("show-pending").dataset.action){
-    case "casting": libraryMode=false;return changeView("characters");
+    case "review-warning": return openHumanReview();
+    case "casting": libraryMode=false;sectionCharacter=state.casting_tasks?.[0]?.character_id||"";return changeView("characters");
     case "resolve-references": return openReferenceReview();
     case "listening-review": showPanel("tasks");return openListeningReview();
     case "episode-budget": showPanel("tasks");return openProjectBudget();

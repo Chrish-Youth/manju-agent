@@ -65,7 +65,7 @@ def tasks(root, store, project, plan, data):
             add("unknown","reconcile-job","先查询本次提交与本地回执，不重新派发。",**request)
     director=data.get("director") or {}
     active=director if plan else {}
-    problems=list(active.get("remaining_problems",[]))
+    problems=[p for p in active.get("remaining_problems",[]) if p.get("category")!="delivery_warning"]
     if active.get("last_problem") and active.get("result_state")!="needs_confirmation":
         if active["last_problem"].get("code")!="director_runtime_budget":
             problems.append(active["last_problem"])
@@ -95,6 +95,7 @@ def tasks(root, store, project, plan, data):
         count=sum(t["can_confirm"] for t in casting)
         add("casting","casting",data.get("casting_blocker") or (
             f"{count} 项定妆待确认，其他候选可查看原因或补充基准。" if count
+            else "在角色页查看审核意见，选用本角色候选、重新生成或上传参考。" if any(t.get("alternatives") for t in casting)
             else "查看候选未通过的原因，按角色设定补充或重新核对基准。"))
     planning=data.get("planning_review")
     if data.get("planning_review_error"):
@@ -133,6 +134,12 @@ def tasks(root, store, project, plan, data):
                      for r in data["human_reviews"]):
             add("execution","inspect",message,code=code)
     for item in data["human_reviews"]:
+        if item.get("category")=="delivery_warning":
+            label={"critical":"关键缺陷","minor":"轻微缺陷","unverified":"未核实"}.get(item["severity"],"待复看")
+            add("delivery_warning","review-warning",f"第 {item['index']} 镜 · {label} · {item['problem']}",
+                shot_id=item["shot_id"],stage=item["stage"],severity=item["severity"],code=item["code"],
+                review_id=item["review_id"],blocking=False)
+            continue
         if not item.get("can_decide") and item["status"]=="pending" and item.get("disabled_reason"):
             if not any(r["kind"]=="unknown" for r in rows):
                 add("execution","inspect",item["disabled_reason"])
@@ -150,7 +157,7 @@ def next_action(data):
     for action in ("reconcile-job","replace-tail","resolve-references","retry-plan"):
         if action in actions:
             return action
-    if any(r["can_confirm"] for r in data.get("casting_tasks",[])):
+    if data.get("casting_tasks"):
         return "casting"
     if data.get("repair_batch"):
         return "episode-budget" if data["repair_batch"]["shortfall"] else "resume-preview"
@@ -169,14 +176,14 @@ def resume_preview(root, store, project, plan, settings, report):
         raise AgentError("请先打开当前自主制作或定妆确认项目。")
     settings.validate_plan(plan,check_dimensions=True)
     require_tails(root,store,project,plan)
-    items=review_queue(root,store,settings,plan,report)
+    items=[i for i in review_queue(root,store,settings,plan,report) if i.get("blocking",True)]
     from .director_repair import pending_export
     batch=pending_export(report,items)
     decided=all(i["status"] in {"passed","rejected"} and i.get("review_id") for i in items)
     if (not items or not (decided or batch)
             or report.get("result_state") not in {"needs_review","blocked"}
             or any(not any(i["shot_id"] in q.get("objects",[]) for i in items)
-                   for q in report.get("remaining_problems",[]))):
+                   for q in report.get("remaining_problems",[]) if q.get("category")!="delivery_warning")):
         raise AgentError("本批审核尚未完成、存在其他阻塞或依据已变更，请先核对任务。")
     estimate=project_budget.quote(store,settings,plan,static_only=project.static_only,reviews=items)
     e=estimate["estimate"]

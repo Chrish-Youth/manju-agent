@@ -185,6 +185,11 @@ def listening_current(root, store, settings, plan, report, current):
     speech = (report or {}).get("speech_audit", {})
     if speech.get("status") != "needs_review" or not speech.get("source_job"):
         return False
+    # Direct-export fingerprints intentionally ignore ASR settings. A listening
+    # decision still belongs to the recognizer that issued the receipt. Pending
+    # diagnostics without a receipt are read-only and cannot authorize a retake.
+    if not speech.get("reason") and speech.get("model") != settings.quality.asr_model:
+        return False
     if current:
         return True
     # Retain all material and workflow guards. Verify the actual delivery

@@ -60,7 +60,7 @@ class Media:
             data = json.loads(result.stdout)
             streams = [s for s in data.get("streams", []) if s.get("codec_type") == "video"]
             if not streams:
-                raise AgentError("素材中没有视频流")
+                raise AgentError("素材中没有视频流",code="video_stream_missing",category="generation_content")
             duration = float(streams[0].get("duration") or data["format"]["duration"])
             return {"duration": duration, "width": streams[0]["width"], "height": streams[0]["height"]}
         # Decode the stream when the bundled FFmpeg does not include ffprobe.
@@ -145,7 +145,7 @@ class Media:
         if is_video:
             actual = self.probe_video(source)["duration"]
             if actual + 2 / s.fps < frames / s.fps:
-                raise AgentError("视频短于所需镜头时长；重做视频或使用 --static-only")
+                raise AgentError("视频短于所需镜头时长；重做视频或使用 --static-only",code="video_too_short",category="generation_content")
             args = ["-i", str(source)]
             vf = scale + f",fps={s.fps},tpad=stop_mode=clone:stop_duration={2 / s.fps},format=yuv420p"
         else:
@@ -264,11 +264,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
         def escape(text):
             return text.replace("\\", "＼").replace("{", "｛").replace("}", "｝").replace("\r", "").replace("\n", " ")
+        width = max(10, int((s.width - 2 * margin) / size))
+        closing = "，。！？；：、…）】》〉」』”’.,!?;:)]"
+        opening = "（【《〈「『“‘(["
+        def wrap(text):
+            while len(text) > width:
+                end = width
+                while end > 1 and (text[end] in closing or text[end-1] in opening):
+                    end -= 1
+                # Prefer a pause without splitting a run of closing punctuation.
+                end = next((i for i in range(end, width // 2, -1)
+                            if text[i-1] in closing and text[i] not in closing), end)
+                yield text[:end]
+                text = text[end:]
+            yield text
         body = []
         for line in lines:
-            value = escape(line["text"])
-            width = max(10, int((s.width - 2 * margin) / size))
-            value = "\\N".join(value[i:i + width] for i in range(0, len(value), width))
+            value = "\\N".join(wrap(escape(line["text"])))
             body.append(f"Dialogue: 0,{ass_time(line['start'])},{ass_time(line['end'])},Default,,0,0,0,,{value}")
         if preview or simulated:
             notice = "离线测试：模拟画面与音频" if simulated else "无配音预览"

@@ -1,5 +1,21 @@
 """Machine-readable problems for the future director; never infer model blame."""
-from .util import AgentError, safe_error
+from .util import AgentError, UnknownSubmission, safe_error
+
+
+def submission_unknown(exc):
+    return isinstance(exc, UnknownSubmission) or (isinstance(exc, AgentError) and
+        (exc.problem["category"]=="submission_unknown" or exc.problem["code"]=="submission_unknown"))
+
+
+# Only a confirmed defect in the source video permits replacing it with a still.
+VIDEO_SOURCE_ERRORS = {"video_too_short", "video_stream_missing"}
+
+
+def optional_repair_failed(exc):
+    """Keep the preceding candidate only for a local repair limit or a bad candidate."""
+    return (isinstance(exc, AgentError) and not submission_unknown(exc)
+            and exc.problem["code"] in VIDEO_SOURCE_ERRORS | {
+                "director_repair_budget", "invalid_visual_media", "invalid_visual_output"})
 
 
 def problem(code, message, *, category="input_constraint", objects=(), actions=("edit_plan",), constraints=(), evidence=None):

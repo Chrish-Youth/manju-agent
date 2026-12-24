@@ -81,9 +81,9 @@ class PrimaryAuditionTests(unittest.TestCase):
             async def legacy_check(d,p,plan,shot,jid,stage,**kwargs):
                 if stage=='identity':kwargs['context_extra']={'appearance':plan.characters[0].appearance}
                 return await original_check(d,p,plan,shot,jid,stage,**kwargs)
-            async def stop_before_second(c,outfit,did,index):
+            async def stop_before_second(c,outfit,did,index,*,checked=None):
                 if index==1:raise AgentError('simulated old process stopped',code='legacy_fixture_stop')
-                return await generate(c,outfit,did,index)
+                return await generate(c,outfit,did,index,checked=checked)
             def legacy_review(ctx,frames,refs):
                 value=fake_visual(ctx,PASS)
                 if not ctx['supplement']:value['style_passed']=None
@@ -96,7 +96,7 @@ class PrimaryAuditionTests(unittest.TestCase):
                 with patch.object(Director,'check_stage',legacy_check):
                     with self.assertRaises(AgentError) as caught:h.run(keyframes_only=True)
                 self.assertEqual(caught.exception.problem['code'],'legacy_fixture_stop')
-                candidate=next(h.p.store.get(j['job_id']) for j in h.p.store.listing(h.plan.project_id) if j['kind']=='look_candidate')
+                candidate=h.p.store.get(h.p.store.db.execute("SELECT job_id FROM jobs WHERE project_id=? AND kind='look_candidate'",(h.plan.project_id,)).fetchone()[0])
                 old_sha=output_sha(h.p.store,candidate['job_id']);old_generation=len(h.generations)
                 old_files={p:p.read_bytes() for p in Path(f).glob('projects/*/assets/*/attempt-*/provider-result.json')}
                 fresh=[]
@@ -130,8 +130,12 @@ class PrimaryAuditionTests(unittest.TestCase):
                 h.run(keyframes_only=True)
                 self.assertEqual(len(primary),2)
                 identity=h.d.plan.visual_identities[0];self.assertIsNotNone(identity.reference_lock)
-                row=h.p.store.db.execute("SELECT attempts FROM repair_strategies WHERE shot=? AND state='effective'",(identity.visual_identity_id,)).fetchone()
-                self.assertEqual(row[0],2)
+                # The director records each attempt in jobs, including the adopted output.
+                selected=identity.reference_lock.evidence["source_job"]
+                logical=h.p.store.get(selected)["logical_id"]
+                rows=h.p.store.db.execute("SELECT job_id,attempts,state FROM jobs WHERE project_id=? AND kind='look_candidate' AND logical_id=? ORDER BY json_extract(payload,'$.redraw')",(h.plan.project_id,logical)).fetchall()
+                self.assertEqual([(r["attempts"],r["state"]) for r in rows],[(1,"succeeded"),(1,"succeeded")])
+                self.assertEqual(rows[-1]["job_id"],selected)
                 before=(len(h.generations),len(h.reviews))
                 h.d=Director(h.p,decide_provider=h.decide,review_provider=review);h.d.production_settings.autonomy.max_evidence_reviews=0
                 h.run(keyframes_only=True);self.assertEqual((len(h.generations),len(h.reviews)),before)
@@ -144,15 +148,16 @@ class PrimaryAuditionTests(unittest.TestCase):
             h=Harness(Path(f))
             try:
                 basis=contract(h.plan,h.plan.shots[0],'identity',{})
-                schema=response_schema(VisualVerdict,basis,1,primary_audition=True)
+                schema=response_schema(VisualVerdict,primary_audition=True)
                 self.assertEqual(schema['properties']['identity_passed']['enum'],[None])
                 self.assertEqual(schema['properties']['subjects']['items']['properties']['identity']['enum'],['not_applicable'])
                 # Existing locked-face checks keep their original obligations.
-                self.assertTrue(contract(h.plan,h.plan.shots[0],'outfit',{})['subjects'][0]['identity_required'])
+                self.assertFalse(basis['subjects'][0]['identity_required'])
+                self.assertTrue(contract(h.plan,h.plan.shots[0],'outfit',{'inside':{'sha256':'a'*64}})['subjects'][0]['identity_required'])
             finally:h.close()
 
     def test_primary_still_rejects_wrong_appearance_hidden_face_and_false_identity_pass(self):
-        for fault,code in [('appearance','visual_incomplete_check'),('hidden_face','director_review_insufficient'),('identity_claim','visual_primary_audition')]:
+        for fault in ('appearance','hidden_face','identity_claim'):
             with self.subTest(fault=fault),temporary_workspace() as f:
                 h=Harness(Path(f));h.d.production_settings.autonomy.max_evidence_reviews=0
                 def review(ctx,frames,refs):
@@ -164,6 +169,10 @@ class PrimaryAuditionTests(unittest.TestCase):
                 h.d.review_provider=review
                 try:
                     with self.assertRaises(AgentError) as caught:h.run(keyframes_only=True)
-                    self.assertEqual(caught.exception.problem['code'],code)
+                    self.assertEqual(caught.exception.problem['code'],'director_casting_unresolved')
+                    self.assertEqual(h.d.report['result_state'],'needs_confirmation')
+                    problem,=h.d.report['casting_problems'].values()
+                    self.assertEqual(problem['character_id'],'inside')
+                    self.assertEqual(len(problem['portrait_jobs']),h.d.budget.policy['max_cast_candidates'])
                     self.assertFalse(h.d.plan.visual_identities[0].reference_lock)
                 finally:h.close()

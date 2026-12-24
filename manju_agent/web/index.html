@@ -119,7 +119,20 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
       <p id="edit-note" class="edit-note">修改后需重新生成</p>
     </div>
     <div class="inspector-actions"><button id="save-shot" class="secondary" hidden>保存修改</button><div class="action-pair"><button id="listen" class="secondary"><svg><use href="#i-play"/></svg>试听配音</button><button id="redo" class="secondary"><svg><use href="#i-refresh"/></svg>重做镜头</button></div></div>
-    <div id="film-inspector" hidden><p class="muted" id="film-message"></p><div class="panel-actions"><button id="open-output" class="secondary"><svg><use href="#i-external"/></svg>打开直出版</button><button id="open-review" class="secondary" hidden>打开审片预览</button></div><button id="open-folder" class="secondary"><svg><use href="#i-folder"/></svg>打开素材目录</button><button id="enhance" class="secondary" hidden>高清精修</button><button class="secondary" id="play-hd" hidden>播放高清版</button><a id="hd-output" class="secondary" download="高清精修.mp4" hidden>下载高清版</a><div id="film-warnings"></div><div id="film-pending"></div><p class="edit-note">直出和高清版分开保存。待复看镜头已合成，可按需单镜重抽。</p></div>
+    <div id="film-inspector" hidden>
+      <p class="muted" id="film-message"></p>
+      <div class="film-actions">
+        <button id="open-output" class="secondary"><svg><use href="#i-external"/></svg>打开直出版</button>
+        <button id="open-review" class="secondary" hidden>打开审片预览</button>
+        <button id="open-folder" class="secondary"><svg><use href="#i-folder"/></svg>打开素材目录</button>
+        <button id="enhance" class="secondary" hidden>高清精修</button>
+        <button class="secondary" id="play-hd" hidden>播放高清版</button>
+        <a id="hd-output" class="secondary" download="高清精修.mp4" hidden>下载高清版</a>
+      </div>
+      <div id="film-warnings"></div>
+      <div id="film-pending"></div>
+      <p class="edit-note">直出和高清版分开保存。待复看镜头已合成，可按需单镜重抽。</p>
+    </div>
   </aside>
   <aside id="section-inspector" class="inspector section-inspector" hidden aria-label="当前页面详情"></aside>
   <section class="filmstrip" aria-label="镜头时间线">

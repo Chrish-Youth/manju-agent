@@ -20,16 +20,30 @@ function desk(){
   return {nodes,ctx,render(d,routes={}){const body=new Element('div');ctx.fixture={d,routes,body};vm.runInContext('state={director:fixture.d,routes:fixture.routes};renderDirectorProblem(fixture.body,fixture.d)',ctx);return body;}};
 }
 
+test('delivery notice keeps lengthy review evidence in details and counts distinct shots',()=>{
+  const {ctx}=desk();
+  const summary='画面为午后的图书馆。'.repeat(40);
+  const task={action:'review-warning',shot_id:'s6',stage:'video',severity:'critical',message:'第 6 镜 · 关键缺陷 · '+summary};
+  const shots=Array.from({length:11},(_,i)=>({shot_id:'s'+(i+1)}));
+  const tasks=[task,{...task,stage:'image'},{action:'inspect',shot_id:'s2'}];
+  assert.equal(ctx.deliveryNotice(task,shots,tasks),'第 6 镜 · 动态视频 · 关键缺陷');
+  tasks.push({...task,shot_id:'s3'});
+  assert.equal(ctx.deliveryNotice(task,shots,tasks),'第 6 镜 · 动态视频 · 关键缺陷 · 共 2 镜待复看');
+  assert.equal(ctx.warningText({severity:task.severity,summary}),'关键缺陷 · '+summary);
+  assert.equal(ctx.deliveryNotice({...task,severity:'unverified'},[],[task]),'成片 · 动态视频 · 未核实');
+});
+
 test('episode preview distinguishes remaining slots, shortfalls and settled reservations',()=>{
   const {ctx}=desk();
   ctx.fixture={estimate:{estimated_jobs:187,max_jobs:150,shortfall:37,model_calls:130,model_shortfall:23,
     gpu_tasks:42,gpu_shortfall:0,remaining:{model:107,gpu:60},tts_characters:200,tts_used:0,tts_limit:450,
     tts_shortfall:0,tts_reused:['l1'],tts_receipts:[],model_breakdown:{casting:10,visual:96,writing:0,tts:24,asr:0},pending_casting:10},
     budget:{gross_reserved:{model:14},released_model:5,submitted:{model:9,gpu:5},held:{model:0,gpu:0},
-      remaining:{repair:3},elapsed_seconds:20,limits:{max_runtime_seconds:200}}};
+      reserved:{repair:2},remaining:{repair:3},elapsed_seconds:20,limits:{max_runtime_seconds:200}}};
   const text=vm.runInContext('budgetFacts(fixture)',ctx).text();
   assert.match(text,/187\s+150\s+37/);assert.match(text,/130\s+107\s+23/);
   assert.match(text,/预留 14.*核销未用名额 5.*提交 9/);
+  assert.match(text,/返工已用 2 次，剩余 3 次/);
   assert.doesNotMatch(text,/NaN|undefined/);
   assert.deepEqual(Array.from(vm.runInContext('budgetGaps(fixture,{max_jobs:37,max_model_calls:20})',ctx)),['项目模型调用缺 3']);
   const changes=vm.runInContext('budgetChanges({approved:{max_jobs:157},previous:{max_jobs:150},increase:{max_jobs:7}})',ctx);
@@ -55,6 +69,8 @@ test('repair statistics distinguish verified results from outstanding work and m
       cause_counts:{motion_drift:2,wrong_state:1}},
     repair_attempts:{first:{shot_id:'s1',remaining:['wrong_state/actor'],newly_reported:['identity_mismatch'],reappeared:['motion_drift']}}}};
   vm.runInContext('renderRepairSummary(example.body,example.d)',app.ctx);
+  assert.match(body.text(),/本轮自动返工 3 次/);
+  assert.match(body.text(),/项目累计人工决定 5 项/);
   assert.match(body.text(),/复审通过 1 \/ 2 （50%），待复审 1 次/);
   assert.match(body.text(),/动作漂移 2/);assert.match(body.text(),/仍有服装或状态/);
   assert.match(body.text(),/新发现人物身份/);assert.match(body.text(),/人工决定 5 项/);

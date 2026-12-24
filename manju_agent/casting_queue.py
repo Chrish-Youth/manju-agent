@@ -1,15 +1,17 @@
 """Collect independent auditions. A positive model verdict is never a user lock."""
 from types import SimpleNamespace
+from pathlib import Path
 
 from .acceptance import current
-from .character_lock import bind, locked_item, make_lock, single_outfit
+from .character_lock import bind, cast_target, locked_item, make_lock, single_outfit
+from .outfit_portrait import matches_lock
 from .diagnostics import fail
 from .director_review import unresolved_review
 from .review_scope import review_block, basis
 from .util import AgentError, UnknownSubmission, digest
 
 
-def check_pending_look(store, project, shot, payload):
+def check_pending_look(store, project, shot, payload=None):
     """Allow the original reconciliation path, including a repair of the same portrait."""
     with store.lock:
         pending=store.db.execute("""
@@ -23,8 +25,104 @@ def check_pending_look(store, project, shot, payload):
                 AND json_extract(r.payload,'$.source_job')=j.job_id
             ))""",(project,shot)).fetchall()
     expected=digest(payload)
-    if any(row[0]!=expected for row in pending):
+    if any(payload is None or row[0]!=expected for row in pending):
         raise UnknownSubmission("同一角色定妆已有未对账的生成或审核请求，不能因构图变化再次提交")
+
+
+def portrait_options(root,store,plan,report,row,c,outfit,identity):
+    """Only jobs belonging to this unresolved audition. Old reports kept just the best job."""
+    if (plan.production_strategy!="autonomous" or report.get("result_state")!="needs_confirmation"
+            or row.get("code")!="director_visual_blocked" or row.get("reference")
+            or row["target_id"]!=(c.character_id+"_"+outfit.outfit_id if outfit else c.visual_identity_id)):
+        return []
+    from .director_review import PRIMARY_AUDITION
+    if outfit:
+        face=identity.reference_lock
+        if not face:
+            return []
+        decision=digest([row["target_id"],face.sha256,outfit.description,outfit.state])
+    else:
+        context={"appearance":c.appearance,"casting_audition":PRIMARY_AUDITION}
+        combined=single_outfit(plan,c)
+        if combined:
+            context.update(outfit=combined.description,state=combined.state)
+        decision=digest([row["target_id"],context,plan.style])
+    logical="look_"+digest([c.character_id,outfit.outfit_id if outfit else None])[:16]
+    ids=[r[0] for r in store.db.execute("""
+        SELECT job_id FROM jobs WHERE project_id=? AND logical_id=? AND state='succeeded'
+        AND kind IN ('look_candidate','image_candidate') AND json_extract(payload,'$.casting_decision')=?
+        ORDER BY json_extract(payload,'$.redraw'),updated""",(plan.project_id,logical,decision))]
+    if row["job_id"] not in ids:
+        return []
+    options=[]
+    for jid in ids:
+        if "portrait_jobs" in row and jid not in row["portrait_jobs"]:
+            continue
+        job=store.verified_job(jid,invalidate=False)
+        if not job or digest(job["payload"])!=job["input_hash"] or not job["result"].get("files"):
+            continue
+        refs=job["payload"].get("refs",[])
+        if outfit and (len(refs)!=1 or not matches_lock(refs[0],face) or refs[0].get("target_id")!=c.character_id):
+            continue
+        file=job["result"]["files"][0]
+        path=Path(file["path"]).resolve()
+        if (not path.is_relative_to((root/"projects"/plan.project_id/"assets"/jid).resolve())
+                or path!=Path(job["result"]["path"]).resolve()):
+            continue
+        receipt=store.db.execute("""
+            SELECT job_id FROM jobs WHERE project_id=? AND kind='director_review' AND state='succeeded'
+            AND json_extract(payload,'$.source_job')=? AND json_extract(payload,'$.source_sha256')=?
+            AND json_extract(payload,'$.context.stage')=? ORDER BY updated DESC LIMIT 1""",
+            (plan.project_id,jid,file["sha256"],"outfit" if outfit else "identity")).fetchone()
+        if not receipt and "portrait_jobs" not in row and jid!=row["job_id"]:
+            continue
+        review=store.verified_job(receipt[0],invalidate=False) if receipt else None
+        if receipt and (not review or digest(review["payload"])!=review["input_hash"]):
+            continue
+        verdict=(review["result"] or {}).get("verdict",{}) if review else {}
+        token=digest([plan.project_id,report.get("run_id"),row["target_id"],jid,job["input_hash"],file["sha256"],
+                      receipt[0] if receipt else None,verdict])
+        options.append(dict(job_id=jid,path=str(path),sha256=file["sha256"],token=token,
+                            redraw=job["payload"].get("redraw",0),review_job=receipt[0] if receipt else None,
+                            summary=verdict.get("summary") or "自动检查未通过，请自行核对",
+                            issues=verdict.get("issues",[])))
+    return options
+
+
+def adopt_portrait(root,store,plan,report,c,outfit,identity,token):
+    """Recompute membership and provenance on submit. Never promote a failed verdict to a pass."""
+    from .references import import_asset
+    from .models import AssetRef
+    if (outfit or identity).reference_lock:
+        raise AgentError("该版本已经锁定，请刷新角色页。")
+    oid=outfit.outfit_id if outfit else ""
+    for row in report.get("casting_problems",{}).values():
+        if row["character_id"]!=c.character_id or row["outfit_id"]!=oid:
+            continue
+        for option in portrait_options(root,store,plan,report,row,c,outfit,identity):
+            if option["token"]!=token:
+                continue
+            jid=option["job_id"]
+            kind="outfit" if outfit else "character"
+            aid="agent_"+digest([plan.project_id,row["target_id"],kind,jid])[:30]
+            source=Path(option["path"])
+            face=identity.reference_lock
+            origin=({"asset_id":face.reference.asset_id,"version":face.reference.version,
+                     "sha256":face.sha256} if outfit else None)
+            item=next((a for a in store.library() if a["asset_id"]==aid and a.get("source_job")==jid),None)
+            if not item:
+                item=import_asset(root,store,asset_id=aid,name=c.name,kind=kind,
+                                  description=outfit.description if outfit else c.appearance,
+                                  content=source.read_bytes(),suffix=source.suffix,source_job=jid,identity_origin=origin,
+                                  casting_origin={**cast_target(plan,c,outfit),"character_id":c.character_id})
+            ref=AssetRef(asset_id=aid,version=item["version"],purpose=kind)
+            lock=make_lock(root,store,ref,kind,plan=plan,character=c,outfit=outfit)
+            if lock.sha256!=option["sha256"]:
+                raise AgentError("定妆文件已经改变，请刷新候选。")
+            lock.evidence.update(manual_choice=token,review_job=option["review_job"],
+                                 automatic_check="not_passed",issues=option["issues"],summary=option["summary"])
+            return lock
+    raise AgentError("候选已失效或不属于本次定妆，请刷新后重新选择。")
 
 
 def current_casting_report(root, store, plan, report):
@@ -69,6 +167,9 @@ def audition(d, character, outfit, job_id, *, reference=None, assessment=None, p
         d.report["pending_casting"]=pending[0]  # Older readers expect a single candidate.
     else:
         evidence=problem.get("evidence",{})
+        if evidence.get("portrait_jobs"):
+            row["portrait_jobs"]=evidence["portrait_jobs"]
+        row["issues"]=evidence.get("verdict",{}).get("issues",[])
         check=evidence.get("assessment") or evidence.get("repair_source_assessment")
         if isinstance(check,str):
             check=d.store.assessment(check)
@@ -83,6 +184,13 @@ def audition(d, character, outfit, job_id, *, reference=None, assessment=None, p
 
 def wait_for_user(d):
     pending = d.report.get("pending_castings",[])
+    failed=d.report.get("casting_problems",{})
+    if failed and d.plan.production_strategy=="autonomous":
+        d.report.pop("last_problem",None)
+        d.persist(stage="casting_confirmation",result_state="needs_confirmation")
+        fail("director_casting_unresolved","定妆未通过，请在角色页选用候选、重新生成或上传参考后继续。",
+             category="generation_content",actions=["supplement_casting"],
+             objects=[r["target_id"] for r in failed.values()])
     if pending:
         d.report.pop("last_problem",None)
         d.persist(stage="casting_confirmation",result_state="needs_confirmation")
@@ -109,7 +217,9 @@ def _verified(root, store, plan, report, row, target, identity, kind):
         raise AgentError("定妆检查或原始回执失效，请重新检查。")
     unresolved_review(SimpleNamespace(store=store,root=root),plan,raw,rid)
     expected="agent_"+digest([plan.project_id,target,kind,jid])[:30]
-    lock=make_lock(root,store,row["reference"],kind)
+    c=next(c for c in plan.characters if c.character_id==row["character_id"])
+    outfit=next((o for o in c.outfits if o.outfit_id==row["outfit_id"]),None)
+    lock=make_lock(root,store,row["reference"],kind,plan=plan,character=c,outfit=outfit)
     item=locked_item(root,store,lock,kind)
     if (item["asset_id"]!=expected or item.get("source_job")!=jid
             or item["sha256"]!=checked["binding"]["output_sha256"]):
@@ -163,6 +273,8 @@ def candidates(root, store, settings, plan, report, *, decision=None, inputs=Non
                "message":row.get("message","已通过定妆检查，等待本人确认。"),"issues":row.get("issues",[]),
                "job_id":row["job_id"],"can_confirm":False}
         rows.append(entry)
+        if "reference" not in row:
+            entry["alternatives"]=portrait_options(root,store,plan,report,row,c,outfit,identity)
         try:
             job=store.get(row["job_id"])
             if (job["project_id"]!=plan.project_id or job["kind"] not in {"look_candidate","image_candidate"}
@@ -178,7 +290,7 @@ def candidates(root, store, settings, plan, report, *, decision=None, inputs=Non
             token=digest([plan.project_id,report["snapshot_hash"],target,row["job_id"],row["assessment"]["token"],
                           lock.reference.model_dump(),lock.sha256])
             entry.update(can_confirm=True,confirmation_id=token)
-            lock.evidence={"assessment":row["assessment"]["token"],"confirmation_id":token,"source_job":row["job_id"]}
+            lock.evidence.update(assessment=row["assessment"]["token"],confirmation_id=token,source_job=row["job_id"])
             combined = None if outfit else single_outfit(plan, c)
             if combined:
                 review = store.get(row["assessment"]["evidence"]["review_job"])

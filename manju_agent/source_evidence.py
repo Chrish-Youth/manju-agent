@@ -28,13 +28,13 @@ def exact(source, value):
 
 
 def align(value, source, overrides=None):
-    """Return a copy and a report. Never change claims, IDs, or source text.
+    """Align a derived copy, leaving the original response and source intact.
 
-    An abbreviated quotation may be expanded only when every exact fragment is
-    unique, ordered, and in one paragraph. All omitted source words are retained
-    for the independent semantic reviewer; no guessed or fuzzy matching.
+    Edge omissions require a unique verbatim remainder. Internal omissions
+    retain all intervening source words for the independent semantic reviewer.
     """
     result=copy.deepcopy(value);overrides=overrides or {};used=set()
+    ellipsis=r"(?:\.{3,}|…+)"
     report={"policy":POLICY,"source_sha256":source_sha(source),"payload_sha256":digest(value),
             "checked":0,"changes":[],"unresolved":[]}
     def walk(item,path,context=""):
@@ -46,27 +46,37 @@ def align(value, source, overrides=None):
                     used.add(path);replacement=overrides[path];reason="explicit_source_override"
                     if not isinstance(replacement,dict) or set(replacement)!={"start","end","quote"} or not exact(source,replacement):
                         fail("story_evidence_override_invalid","人工定位必须为实际原文的精确片段",objects=[path])
+                elif not re.sub(ellipsis,"",before["quote"]).strip():
+                    report["unresolved"].append({"path":path,"code":"quote_not_exact_or_unsafe_abbreviation","quote":before["quote"],"original":before});return
                 elif exact(source,before):return
                 else:
                     quote=before["quote"];hits=occurrences(source,quote)
                     if len(hits)==1:
                         replacement={"start":hits[0][0],"end":hits[0][1],"quote":quote};reason="unique_exact_quote"
                     elif len(hits)>1:
-                        # Exact repeated text is still a valid quote. Prefer the matching
-                        # speaker / object in the same line, then the earliest occurrence.
+                        # A repeated quote needs a unique contextual match. Ties
+                        # cannot bind an event to a particular speaker or scene.
                         def nearby(span):
                             left=source.rfind("\n",0,span[0])+1
                             right=source.find("\n",span[1])
                             line=source[left:] if right<0 else source[left:right]
                             return sum(word in line for word in context.split() if len(word)>1 and word not in quote)
-                        start,end=max(hits,key=nearby)
+                        scores=[nearby(span) for span in hits]
+                        best=max(scores)
+                        if scores.count(best)!=1:
+                            report["unresolved"].append({"path":path,"code":"ambiguous_quote",
+                                "candidate_spans":hits,"quote":quote,"original":before})
+                            return
+                        start,end=hits[scores.index(best)]
                         replacement={"start":start,"end":end,"quote":quote}
                         reason="repeated_exact_quote"
                     else:
-                        pieces=re.split(r"\.{3,}|…+",quote)
-                        fragments=[part.strip() for part in pieces]
+                        text=quote.strip()
+                        trimmed=re.sub(rf"^{ellipsis}|{ellipsis}$","",text).strip()
+                        edge=trimmed!=text
+                        fragments=[trimmed] if edge else [part.strip() for part in re.split(ellipsis,text)]
                         spans=[occurrences(source,part) for part in fragments if part]
-                        safe=(len(fragments)>1 and all(fragments) and all(len(s)==1 for s in spans))
+                        safe=((edge or len(fragments)>1) and all(fragments) and all(len(s)==1 for s in spans))
                         ordered=[s[0] for s in spans] if safe else []
                         safe=safe and all(a[1]<=b[0] for a,b in zip(ordered,ordered[1:]))
                         if safe:
@@ -74,12 +84,18 @@ def align(value, source, overrides=None):
                             expanded=source[start:end]
                             safe=end-start<=2000 and "\n" not in expanded and "\r" not in expanded
                             if safe:
-                                replacement={"start":start,"end":end,"quote":expanded};reason="expanded_exact_fragments_with_omitted_source_retained"
+                                replacement={"start":start,"end":end,"quote":expanded}
+                                reason="trimmed_unique_edge_ellipsis" if edge else "expanded_exact_fragments_with_omitted_source_retained"
                         if not replacement:
                             report["unresolved"].append({"path":path,"code":"quote_not_exact_or_unsafe_abbreviation","quote":quote,"original":before});return
                 item.update(replacement)
                 if before!=replacement:report["changes"].append({"path":path,"reason":reason,"before":before,"after":replacement})
                 return
+            if (path.endswith(".continuity") and item.get("time_transition") in ("cut","continuous")
+                    and item.get("transition_evidence") is not None):
+                report["changes"].append({"path":path+".transition_evidence","reason":"no_time_jump",
+                                          "before":item["transition_evidence"],"after":None})
+                item["transition_evidence"]=None
             hints=" ".join(v for k,v in item.items() if k in ("name","text","speaker_id","note","description") and isinstance(v,str))
             for key,child in item.items():walk(child,f"{path}.{key}" if path else key,context+" "+hints)
         elif isinstance(item,list):

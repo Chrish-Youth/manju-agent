@@ -3,8 +3,146 @@ import json
 from collections import Counter
 
 from .acceptance import current, output_sha
+from .character_lock import structured_opening
 from .diagnostics import fail
 from .util import digest
+
+
+def defects(verdict):
+    """Only actionable findings. Negative aggregate flags can survive malformed detail."""
+    codes = {i["code"] for i in verdict.get("issues", ())
+             if not i.get("noncritical") or i["code"] in {"missing_subject","extra_subject","identity_mismatch"}}
+    if verdict.get("identity_passed") is False and not codes & {"missing_subject","extra_subject"}:
+        codes.add("identity_mismatch")
+    if verdict.get("state_passed") is False:
+        codes.add("wrong_state")
+    if verdict.get("style_passed") is False:
+        codes.add("style")
+    return codes
+
+
+def priority(verdict):
+    if not verdict or not verdict.get("decision"):
+        return (2,)
+    codes = defects(verdict)
+    return (bool(codes & {"missing_subject","extra_subject","identity_mismatch"}),
+            "missing_subject" in codes,
+            bool(codes & {"identity_mismatch","extra_subject","style"}),
+            bool(codes & {"motion_drift","prompt_conflict","distortion"}),
+            bool(codes & {"wrong_state","wrong_scene_prop"}),
+            verdict.get("decision") == "uncertain", len(codes))
+
+
+def image_prompt(plan, shot, base, verdict, *, tail=False):
+    """Regenerate from the original bindings with only the current defect's constraint."""
+    codes = defects(verdict)
+    notes = [] if not tail and structured_opening(plan,shot) else [base]
+    if codes & {"missing_subject","extra_subject"}:
+        if len(shot.characters)==1 and not tail and structured_opening(plan,shot):
+            notes.append("仅绘制这一位主体，视线止于画框边缘，画外对象不入镜，背景不出现任何其他人形。")
+        else:
+            notes.append("分开每个人的可见轮廓，严格保留指定遮挡，不复制人物或增加人影。")
+    if not tail and first_frame_motion(verdict):
+        notes.append("保持开场姿态和初始表情，后续动作与结果不入画。")
+    if codes & {"identity_mismatch","wrong_state","prompt_conflict"}:
+        ids = {i.get("character_id") for i in verdict["issues"] if not i.get("noncritical")}
+        visible = {a.character_id for a in shot.characters}
+        names = "、".join(c.name for c in plan.characters if c.character_id in ids & visible)
+        notes.append(f"{names}只呈现指定瞬间，按本人参考还原可见特征与衣着状态，不混用他人特征。")
+    if "wrong_scene_prop" in codes:
+        notes.append("按构图保留关键道具和人物空间关系，不能更换场所。")
+    if "style" in codes:
+        notes.append("统一全画面线条、光照与上色风格。")
+    if "distortion" in codes:
+        notes.append("保持肢体结构自然，遮挡处不重复绘制肢体。")
+    return "\n".join(notes)
+
+
+def video_prompt(shot, base, verdict):
+    from . import repair_focus
+    from .director_actions import video_correction
+    codes = defects(verdict)
+    recipes = [recipe for code,recipe in (
+        ("missing_subject","restore_subject"), ("extra_subject","remove_extra"), ("identity_mismatch","restore_identity"),
+        ("wrong_state","restore_state"), ("wrong_scene_prop","restore_scene_prop"),
+        ("distortion","restore_geometry")) if code in codes]
+    issues = [i for i in verdict["issues"] if not i.get("noncritical")]
+    if not recipes or codes & {"motion_drift","prompt_conflict"}:
+        recipes.append("perform")
+    targets = repair_focus.targets(shot, issues, base["duration"])
+    focus = repair_focus.instructions(shot,{"targets":targets},base["references"])
+    return video_correction(base, recipes, guidance=focus), targets
+
+
+def clear_resolved(report, sid, stage, assessment):
+    warnings = report.get("shot_warnings", {}).get(sid)
+    if not warnings or assessment["status"] not in {"accepted_agent", "accepted_manual"}:
+        return
+    warnings.pop(stage, None)
+    if not warnings:
+        report["shot_warnings"].pop(sid)
+
+
+def first_frame_motion(verdict):
+    return any(i["code"]=="motion_drift" and i.get("at_seconds")==0
+               for i in verdict.get("issues", ()))
+
+
+def _supported_motion(evidence):
+    """Use actual result samples, not the wording of an expected action."""
+    times = {f["relative_at"] for f in evidence.get("frames", ())
+             if f.get("role")=="result" and f.get("relative_at") is not None}
+    for issue in evidence["verdict"]["issues"]:
+        if issue["code"]!="motion_drift" or issue.get("noncritical"):
+            continue
+        start, end = issue.get("at_seconds"), issue.get("end_seconds")
+        if start is not None and end is not None and 0 < start < end and sum(start <= t <= end for t in times) >= 2:
+            return True
+    return False
+
+
+def retry(d, plan, shot, stage, candidates):
+    """Route the finding before dispatch. A frame-zero problem vetoes even a mixed video retry."""
+    _, jid, evidence, _ = candidates[-1]
+    verdict = evidence["verdict"]
+    codes = defects(verdict) - {"unclear","other"}
+    if stage in {"image","tail"}:
+        codes.discard("motion_drift")
+        if len(candidates)>1 and not codes & {"missing_subject","extra_subject","identity_mismatch","distortion"}:
+            return False
+    if not codes:
+        return False
+    if stage=="video":
+        zero = first_frame_motion(verdict)
+        if codes == {"motion_drift"} and not zero:
+            return _supported_motion(evidence) and (len(candidates)==1 or
+                    "motion_drift" not in defects(candidates[-2][2]["verdict"]))
+        if len(candidates)==1 and shot.video_mode=="first_frame":
+            sid = shot.shot_id
+            frame = d and d.report.get("stage_results",{}).get(sid,{}).get("image")
+            image = frame and d.store.assessment(frame["assessment"])
+            if not image:
+                return False
+            original = image["evidence"].get("verdict", {})
+            structural = {"missing_subject","extra_subject","identity_mismatch","wrong_scene_prop","wrong_state"}
+            shared = {(i["code"], i.get("character_id")) for i in original.get("issues",())
+                      if not i.get("noncritical") and i["code"] in structural}
+            recurring = any((i["code"], i.get("character_id")) in shared and i.get("at_seconds")==0
+                            for i in verdict["issues"] if not i.get("noncritical"))
+            wrong_opening = zero and defects(original) & {"wrong_state","prompt_conflict"}
+            if ((recurring or wrong_opening) and image["status"]=="accepted_defective"
+                    and not d.store.get(jid)["payload"].get("redraw")):
+                d.redraw_after_video[sid] = verdict
+                return False
+        if zero:
+            return False
+        return len(candidates)==1 or bool(codes - defects(candidates[-2][2]["verdict"]))
+    # The final guard compares the exact compiled text with the actual previous job
+    # (including its references), before ensure() can allocate a slot or budget.
+    if len(candidates)==1:
+        return True
+    base=d.store.get(candidates[0][1])["payload"]["prompt"]
+    return image_prompt(plan,shot,base,verdict,tail=stage=="tail") != d.store.get(jid)["payload"]["prompt"]
 
 
 def verify_rejection(d, shot, stage, source, token, verdict):
@@ -98,8 +236,67 @@ def video_basis(d, shot, source, stage):
 
 
 def issue_keys(verdict):
-    return sorted({i["code"] + ("/" + i["character_id"] if i.get("character_id") else "")
-                   for i in verdict.get("issues",[])})
+    issues = verdict.get("issues",[])
+    keys = {i["code"] + ("/" + i["character_id"] if i.get("character_id") else "") for i in issues}
+    return sorted(keys | (defects(verdict) - {i["code"] for i in issues}))
+
+
+def improved(before, after):
+    """A different failure is not by itself an improvement over a usable original."""
+    if after.get("decision")=="pass":
+        return True
+    remaining = set(issue_keys(after))
+    return (after.get("decision")=="rework" and bool(remaining)
+            and remaining < set(issue_keys(before)) and priority(after) <= priority(before))
+
+
+def location(stage, verdict):
+    if stage=="image" or stage=="video" and first_frame_motion(verdict):
+        return "first_frame"
+    return "in_motion" if stage=="video" else stage
+
+
+def warning(stage, job, reason, evidence, route="stop"):
+    from .judgment import fallback_severity
+    verdict = evidence.get("verdict",{})
+    issues = [{k:i[k] for k in ("code","character_id","prop_id","at_seconds","end_seconds","noncritical")
+               if i.get(k) is not None} for i in verdict.get("issues",())]
+    codes = sorted(defects(verdict) | {i["code"] for i in issues})
+    primary = "motion_drift" if first_frame_motion(verdict) else codes[0] if codes else "review_incomplete"
+    return {"stage":stage,"code":primary,"codes":codes,
+            "job_id":job,"summary":reason,"origin":"first_frame" if route=="repair_image" else location(stage,verdict),"route":route,
+            "severity":fallback_severity(verdict),"requires_review":True,"issues":issues,
+            "review_job":evidence.get("review_job")}
+
+
+def unresolved(report):
+    problems=[]
+    for sid,stages in sorted(report.get("shot_warnings",{}).items()):
+        for stage,value in sorted(stages.items()):
+            # Old projects stored plain text. Do not invent a visual verdict.
+            item=value if isinstance(value,dict) else warning(stage,None,str(value),{})
+            problems.append({"category":"delivery_warning","objects":[sid],"code":item["code"],
+                "message":item["summary"],"stage":stage,"severity":item["severity"],
+                "evidence":item,"actions":["review-warning"]})
+    problems.sort(key=lambda p:{"critical":0,"unverified":1,"minor":2}.get(p["severity"],1))
+    return problems
+
+
+def disclosure(report):
+    items=unresolved(report)
+    return {"status":"needs_review" if items else "no_warnings",
+            "shot_count":len({p["objects"][0] for p in items}),
+            "severity_counts":dict(Counter(p["severity"] for p in items)),
+            "items":items}
+
+
+def visible_problems(report):
+    """Supplement older reports in memory only. Retain unrelated blocking items."""
+    problems=report.get("remaining_problems",[])
+    if report.get("shot_warnings") and report.get("result_state") in {
+            "delivered","delivered_with_defects","preview","keyframes_complete"}:
+        return [p for p in problems if p.get("category")!="delivery_warning"]+unresolved(report)
+    return problems
 
 
 def prior_recipes(d, shot, basis, prior, checked):
@@ -127,12 +324,27 @@ def prior_recipes(d, shot, basis, prior, checked):
                                *obs.get("failed_recipes",[]),choice["recipe"]]))
 
 
-def candidate(report, shot, stage, origin, did, choice, checked, job):
+def candidate(report, shot, stage, origin, did, choice, checked, job, *, previous=None, inputs=None):
     """Keep one entry per admitted decision. Replays never count as new repairs."""
     attempts = report.setdefault("repair_attempts",{})
-    attempts.setdefault(did, {"shot_id":shot.shot_id,"stage":stage,"origin_stage":origin,
-        "recipe":choice.recipe,"source_assessment":checked["token"],"source_job":checked["binding"]["job_id"],
-        "candidate_job":job,"before":issue_keys(checked["evidence"]["verdict"]),"outcome":"awaiting_review"})
+    verdict = checked["evidence"]["verdict"]
+    source = checked["binding"]["job_id"]
+    before = issue_keys(verdict)
+    entry = attempts.setdefault(did, {"shot_id":shot.shot_id,"stage":stage,"origin_stage":origin,
+        "recipe":choice if isinstance(choice,str) else choice.recipe,"source_assessment":checked["token"],
+        "source_job":source,"previous_job":previous or source,"candidate_job":job,
+        "before":before,"origin":"first_frame" if stage=="image" else location(origin,verdict),"route":"repair_"+stage,
+        "before_codes":sorted({k.split("/")[0] for k in before}),
+        "outcome":"awaiting_review","adopted":False})
+    if inputs:
+        old,new = inputs
+        def fields(payload):
+            return {"prompt_digest":digest(payload.get("compiled_prompt",payload.get("prompt",""))),
+                    "seed":payload.get("seed"),"keyframe_job":payload.get("keyframe_job"),
+                    "pose":[c.get("pose","") for c in (payload.get("locked_cast") or {}).get("shot_characters",[])]}
+        a,b = fields(old),fields(new)
+        entry["changed_fields"] = {k:{"before":a[k],"after":b[k]} for k in b if a[k]!=b[k]}
+    return entry
 
 
 def compare(report, shot, stage, job, checked):
@@ -151,13 +363,25 @@ def compare(report, shot, stage, job, checked):
             continue
         selected = report.get("stage_results",{}).get(shot.shot_id,{}).get(entry["stage"],{})
         actual = job if entry["stage"] == stage else selected.get("job_id")
-        if actual != entry["candidate_job"]:
+        if actual != entry["candidate_job"] or (entry["stage"]!=stage and entry.get("result_job") not in {None,job}):
             continue
         verdict = checked["evidence"]["verdict"]
         before, after = set(entry["before"]), set(issue_keys(verdict))
-        entry.update(after=sorted(after), remaining=sorted(before & after), newly_reported=sorted(after - before),
+        entry.update(after=sorted(after), after_codes=sorted({k.split("/")[0] for k in after}),
+                     remaining=sorted(before & after), newly_reported=sorted(after - before),
                      no_longer_reported=sorted(before - after), result_assessment=checked["token"],
                      result_job=job, outcome="verified" if verdict["decision"]=="pass" else verdict["decision"])
+
+
+def begin_run(directory, report):
+    """Keep previous decisions available for audit without counting them again."""
+    from uuid import uuid4
+    from .util import write_json
+    if report.get("repair_attempts") or report.get("human_resolutions"):
+        history={key:report[key] for key in ("source_hash","snapshot_hash","run_id","updated",
+                 "result_state","repair_attempts","human_resolutions","repair_summary") if key in report}
+        write_json(directory/"rounds"/(digest(history)+".json"),history)
+    report.update(run_id=uuid4().hex,repair_attempts={},human_resolutions={})
 
 
 def statistics(report):
@@ -165,6 +389,7 @@ def statistics(report):
     states = Counter(e["outcome"] for e in entries)
     reasons = Counter(issue.split("/")[0] for e in entries for issue in e["before"])
     return {"attempts":len(entries),"passed_recheck":states["verified"],"outcomes":dict(states),
+            "adopted":sum(bool(e.get("adopted")) for e in entries),
             "cause_counts":dict(reasons),
             "manual_adoptions":sum(len(resolutions) for resolutions in report.get("human_resolutions",{}).values())}
 
@@ -271,7 +496,7 @@ def restore_repairs(d, previous):
             or not any(previous.get(key) for key in repairs)
             or review_block(d.root,d.store,d.production_settings,d.plan,previous)):
         return
-    fields = (*repairs, "repair_attempts", "stage_results", "shot_results")
+    fields = (*repairs, "stage_results", "shot_results")
     try:
         path = Path(previous["snapshot_path"]).resolve()
         directory = (d.root/"projects"/d.plan.project_id/"director").resolve()

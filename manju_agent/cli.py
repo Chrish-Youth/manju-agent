@@ -134,7 +134,7 @@ def doctor(root, settings, *, for_production=False, plan=None, static_only=False
 
 
 def planning_payload(settings,client,project,story,seconds,aspect,strategy):
-    payload = {"story_hash": digest(story), "project_id": project, "seconds": seconds, "aspect": aspect, "model": settings.aliyun.llm_model, "host": settings.aliyun.base_url, "max_shots": settings.limits.max_shots, "schema_hash": digest([Plan.model_json_schema(), client.plan_response_format()]), "prompt_version": 6,"strategy":strategy}
+    payload = {"story_hash": digest(story), "project_id": project, "seconds": seconds, "aspect": aspect, "model": settings.aliyun.llm_model, "host": settings.aliyun.base_url, "max_shots": settings.limits.max_shots, "schema_hash": digest([Plan.model_json_schema(), client.plan_response_format()]), "prompt_version": 9,"strategy":strategy}
     if settings.aliyun.shot_plan_max_tokens != DEFAULT_PLANNING_MAX_TOKENS:
         payload["shot_plan_max_tokens"] = settings.aliyun.shot_plan_max_tokens
     return payload

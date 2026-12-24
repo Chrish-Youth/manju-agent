@@ -1,5 +1,5 @@
 from __future__ import annotations
-import asyncio,contextlib,io,json,shutil,unittest,wave
+import asyncio,contextlib,io,json,re,shutil,unittest,wave
 from pathlib import Path
 from unittest.mock import Mock, patch
 import httpx
@@ -31,6 +31,145 @@ def fields(mode="first_frame"):
     if mode=="ref2va":return {"subject_definitions":"<Subject 1> is the person from <Picture 1>. <Subject 2> is the rain motion from <Video 1>.","summary":"[reference generation] Reuse <Subject 1> and <Subject 2> in one shot.","retention_analysis":"Preserve the person in <Picture 1> and transfer the movement in <Video 1>.","detailed_description":"[Shot 1] The person from <Picture 1> walks slowly, following <Video 1>. The camera holds still.","overall_soundscape":"Soft rain continues.","non_diegetic_music":"N/A"}
     return {"integrated_multimodal_description":"[Shot 1] Begin at Picture 1. A woman raises her gaze, preserving her clothes and the letter. Settle into Picture 2." if mode=="first_last" else "[Shot 1] A woman in <Picture 1> raises her gaze, preserving her clothes and the letter.","overall_soundscape":"Soft rain continues.","non_diegetic_music":"N/A"}
 
+class DialogueGuideTests(unittest.TestCase):
+    def setUp(self):
+        self.context=dict(mode="first_frame",duration=5.17,native_audio="mute",dialogue_external=True,
+            subjects=[dict(character_id="ent_a",name="A",speaker="S1"),dict(character_id="e_b",name="B",speaker="S2")],
+            dialogue=[dict(speaker_id="ent_a",speaker="S1",slot="[[D1]]",delivery="on_screen",text="那……周六？",start=2,end=3),
+                      dict(speaker_id="e_b",speaker="S2",slot="[[D2]]",delivery="on_screen",text="行！",start=3.15,end=4.81)])
+        self.labels=[{"label":"<Picture 1>"}]
+
+    def prompt(self, text):
+        from unittest.mock import Mock
+        client=Mock()
+        body=fields()
+        body[BASE_FIELDS[0]]='[Shot 1] A sign reads “请安静”. '+text
+        client.call.return_value={"output":{"choices":[{"message":{"content":json.dumps(body)}}]}}
+        with temporary_workspace() as folder:
+            out=rewrite(client,"test",self.context,self.labels,Path(folder))
+            client.call.assert_called_once()
+            return out["prompt"]
+
+    def test_measured_turns_survive_retry_and_keep_signage(self):
+        from manju_agent.director_actions import video_correction
+        original=self.prompt("ent_a pauses. [[D1]] e_b looks up. [[D2]]")
+        corrected=video_correction(dict(self.context,prompt=original,references=self.labels),"perform")
+        for text in (original,corrected):
+            self.assertNotIn("ent_a",text)
+            self.assertNotIn("e_b",text)
+            self.assertIn("“请安静”",text)
+            self.assertIn("0.00 to 2.00 seconds",text)
+            self.assertIn("2.00 to 3.00 seconds, (S1) says: <d>[Chinese] 那……周六？</d>",text)
+            self.assertIn("3.15 to 4.81 seconds, (S2) says: <d>[Chinese] 行！</d>",text)
+            self.assertLess(text.index("那……周六？"),text.index("looks up"))
+            self.assertIn("mouths closed from 4.81 to 5.17",text)
+            self.assertEqual(text.count("<d>"),2)
+
+    def test_placeholder_mistakes_append_once_in_order(self):
+        for slots in ("","[[D1]]","[[D1]] [[D1]]","[[D2]] [[D1]]","[[D9]]","[[d 1]] [[D2]","[[D1]] [[D2]] [[D3]]"):
+            with self.subTest(slots=slots):
+                prompt=self.prompt("Nod. "+slots+" <d>[Chinese] 错词</d>")
+                self.assertNotIn("错词",prompt)
+                self.assertNotIn("[[D",prompt)
+                self.assertIn("Nod.",prompt)
+                self.assertEqual(prompt.count("<d>"),2)
+                self.assertLess(prompt.index("那……周六？"),prompt.index("行！"))
+
+    def test_quoted_sign_and_repeated_speaker_keep_their_own_text(self):
+        self.context["dialogue"][1].update(speaker_id="ent_a",speaker="S1")
+        text=self.prompt('A sign reads "[[D1]]". [[D1]] [[D2]]')
+        self.assertIn('"[[D1]]"',text)
+        self.assertEqual(text.count("(S1) says:"),2)
+        self.assertNotIn("(S2)",text)
+
+    def test_embedded_slots_become_separate_timed_sentences(self):
+        # Shapes copied from recorded writer replies.
+        for text,first in [
+            ("In <Picture 1>. At 0.25 seconds, he leans in, eyes fixed on her: [[D1]]. As his line ends, she nods and replies: [[D2]]. Calm.",
+             "he leans in, eyes fixed on her."),
+            ("His lips move during [[D1]], delivering the line with quiet clarity. She answers [[D2]].",
+             "His lips move during the line, delivering the line with quiet clarity."),
+            ("He nods while delivering [[D1]]. She smiles, saying: [[D2]].","He nods while delivering the line."),
+            ("During [[D1]] and then [[D2]] both stay seated.","both stay seated."),
+        ]:
+            with self.subTest(text=text):
+                prompt=self.prompt(text)
+                self.assertNotIn("[[D",prompt)
+                self.assertIn(first+" Silent reaction from 0.00 to 2.00 seconds. From 2.00 to 3.00 seconds, (S1) says: <d>",prompt)
+                body=prompt[prompt.index("[Shot 1] A sign"):]
+                for start in re.finditer(r"(?:Silent reaction from|From) \d",body):
+                    self.assertRegex(body[:start.start()].rstrip(),r"(?:[.!?]|</d>)$")
+                self.assertLess(prompt.index("那……周六？"),prompt.index("行！"))
+                if "<Picture 1>. At" in text:
+                    self.assertIn("In <Picture 1>. At 0.25 seconds",prompt)
+
+    def test_dialogue_is_data_not_a_shot_or_time_marker(self):
+        words="Picture 9 [Shot 2] 100 seconds"
+        self.context["dialogue"][0]["text"]=words
+        self.assertIn("<d>[English] "+words+"</d>",self.prompt("[[D1]] [[D2]]"))
+        with self.assertRaises(AgentError):
+            self.prompt("Use Picture 9. [[D1]] [[D2]]")
+
+    def test_no_guidance_for_native_mix_or_no_visible_speech(self):
+        for policy in ("keep","duck"):
+            self.context["native_audio"]=policy
+            self.assertNotIn("<d>",self.prompt("[[D1]] [[D2]]"))
+        self.context.update(native_audio="mute",dialogue=[{"delivery":"off_screen","text":"画外"}])
+        self.assertNotIn("<d>",self.prompt("Listen. <d>[Chinese] 错词</d>"))
+
+    def test_ref2va_keeps_reference_labels_and_six_fields(self):
+        from manju_agent.h3 import external_performance
+        body=fields("ref2va")
+        self.context["mode"]="ref2va"
+        external_performance(body,self.context)
+        text=assemble("ref2va",5.17,body,self.labels+[{"label":"<Video 1>"}])
+        self.assertEqual(text.count("<d>"),2)
+        self.assertEqual(body["subject_definitions"],fields("ref2va")["subject_definitions"])
+        self.assertIn("那……周六？",body["detailed_description"])
+
+
+class TimedShotTests(unittest.TestCase):
+    def test_pipeline_uses_adopted_frame_real_audio_and_original_action(self):
+        from manju_agent.models import Dialogue
+        from manju_agent.story import Claim, StoryLine
+        from manju_agent.offline_guard import forbid_inference
+        from test_correctness import approve_semantics
+        from test_director import Harness
+        with forbid_inference(), temporary_workspace() as folder, contextlib.closing(Harness(Path(folder))) as h:
+            first,second=h.plan.shots
+            first.positive_prompt="stale background"
+            first.characters[0].pose="stale pose"
+            first.video_prompt="exaggerated action"
+            for n,(shot,delivery) in enumerate(((first,"on_screen"),(second,"off_screen")),1):
+                line=Dialogue(line_id=f"line{n}",speaker_id="inside",delivery=delivery,
+                              text=f"门口等我{n}。",pause_before_seconds=2)
+                h.plan.dialogue.append(line)
+                h.plan.story_facts.dialogue.append(StoryLine(line_id=line.line_id,speaker_id=line.speaker_id,
+                    text=line.text,delivery=delivery,provenance=Claim(basis="creative",note="timing fixture")))
+                shot.dialogue_ids=[line.line_id]
+            approve_semantics(h.plan)
+            self.assertEqual(h.dynamic(no_voice=False)["result_state"],"delivered")
+            rows=h.p.store.db.execute("SELECT logical_id,payload FROM jobs WHERE kind='video'").fetchall()
+            videos={sid:json.loads(payload) for sid,payload in rows}
+            self.assertEqual(set(videos),{"s1","s2"})
+            self.assertIn("2.00 to 3.25 seconds, (S1) says: <d>[Chinese] 门口等我1。</d>",videos["s1"]["prompt"])
+            self.assertNotIn("<d>",videos["s2"]["prompt"])
+            off=h.p.store.get(videos["s2"]["prompt_job"])["payload"]["context"]
+            self.assertFalse(any("speaker" in subject for subject in off["subjects"]))
+            self.assertNotIn("slot",off["dialogue"][0])
+            self.assertEqual(videos["s1"]["native_audio"],"mute")
+            writer=h.p.store.get(videos["s1"]["prompt_job"])["payload"]["context"]
+            self.assertNotIn("stale",json.dumps(writer))
+            self.assertNotIn("pose",writer["subjects"][0])
+            self.assertEqual(writer["references"][0]["sha256"],videos["s1"]["keyframe_sha256"])
+            reviews={c["stage"]:c for c,_,_ in h.reviews if c["requirements"]["shot_id"]=="s1"}
+            self.assertNotIn("positive_prompt",reviews["image"]["requirements"])
+            self.assertNotIn("action",reviews["image"]["requirements"]["cast"])
+            self.assertEqual(Workbench(Path(folder)).snapshot()["image_count"],2)
+            self.assertEqual(reviews["video"]["performance"]["intent"],first.action)
+            self.assertEqual(reviews["video"]["performance"]["dialogue"],writer["dialogue"])
+
+
 class PromptTests(unittest.TestCase):
     def test_base_fields_alignment_and_final_duration(self):
         _,seconds=timing(4)
@@ -49,10 +188,23 @@ class PromptTests(unittest.TestCase):
         with self.assertRaisesRegex(AgentError,"未实际输入"):assemble("ref2va",5,bad,labels)
         with self.assertRaises(AgentError):reference_labels([{"media_type":"audio"}])
 
-    def test_timing_cuts_and_untranslated_body_rejected(self):
-        for text in ("[Shot 1] Wait 20 seconds.","[Shot 1] 女孩推开门。","[Shot 1] Start. [Shot 2] At 00:02.000, cut."):
+    def test_timing_and_cuts_rejected(self):
+        for text in ("[Shot 1] Wait 20 seconds.","[Shot 1] Start. [Shot 2] At 00:02.000, cut."):
             bad=fields();bad["integrated_multimodal_description"]=text
             with self.assertRaises(AgentError):assemble("first_frame",5,bad,[{"label":"<Picture 1>"}])
+
+    def test_untranslated_prose_guard_excludes_original_dialogue(self):
+        from manju_agent.h3 import _english_fields
+        with temporary_workspace() as folder:
+            root=Path(folder)
+            write_json(root/"translations.json",{})
+            prose="女孩推开门。"
+            _,warnings=_english_fields(None,None,{"visual":prose},root)
+            self.assertTrue(warnings)
+            with self.assertRaises(AgentError):
+                _english_fields(None,None,{"visual":"女孩推开门然后提起桌子上已经装好东西的旅行包。"},root)
+            quoted="<d>[Chinese] "+prose*5+"</d>"
+            self.assertEqual(_english_fields(None,None,{"visual":quoted},root),({"visual":quoted},[]))
 
     def test_rewriter_recovery_and_rules_really_sent(self):
         with temporary_workspace() as folder:

@@ -4,9 +4,9 @@ let humanReviewSelected="",humanReviewKey="",humanReviewSending=false;
 const humanReviewNotes=new Map(),humanReviewReasons=new Map();
 const humanReviewMarked=new Set();
 const humanStageLabels={image:"关键帧",tail:"尾帧",video:"动态视频",upscale:"放大视频",clip:"镜头片段",export:"成片中的本镜"};
-async function openHumanReview(shotId){
+async function openHumanReview(shotId,reviewId){
   const items=state.human_reviews||[];
-  const item=items.find(v=>v.shot_id===shotId)||items.find(v=>v.status==="pending"&&v.can_decide)||items.find(v=>v.status==="pending")||items[0];
+  const item=(reviewId&&items.find(v=>v.review_id===reviewId))||items.find(v=>v.shot_id===shotId)||items.find(v=>v.status==="pending"&&v.can_decide)||items.find(v=>v.status==="pending")||items[0];
   humanReviewSelected=item?.review_id||item?.shot_id||"";humanReviewKey="";
   await changeView("review");
 }
@@ -164,14 +164,17 @@ function renderHumanReview(){
   $("section-title").textContent="人工审片";
   const rejected=items.filter(v=>v.status==="rejected").length;
   const replacements=items.filter(v=>v.status==="rejected"&&v.redo_stage==="replace_tail").length;
-  $("section-description").textContent=`${selectable.length} 个待审核 · ${rejected-replacements} 个待重做${replacements?` · ${replacements} 个待更换尾帧`:""} · ${items.length-pending.length-rejected} 个已通过`+(pending.length>selectable.length?` · ${pending.length-selectable.length} 个需要处理`:"");
+  const warnings=pending.filter(v=>v.category==="delivery_warning").length;
+  const other=pending.length-selectable.length-warnings;
+  $("section-description").textContent=`${selectable.length} 个待审核 · ${rejected-replacements} 个待重做${replacements?` · ${replacements} 个待更换尾帧`:""} · ${items.length-pending.length-rejected} 个已通过`+(warnings?` · ${warnings} 项待复看`:"")+(other?` · ${other} 个需要处理`:"");
   const body=$("section-body"),actions=$("section-actions");
   body.replaceChildren();actions.replaceChildren();body.dataset.view="review";
   const resume=button(state.repair_batch?"核对并继续返工":"继续制作",()=>state.repair_batch?openRepairBatch():items.length?openResumePreview():showPanel("tasks"),"primary");
   const batch=button("",()=>sendHumanReviews(selectable.filter(v=>humanReviewMarked.has(v.review_id)),"reject"));
   actions.append(button("返回分镜",()=>changeView("storyboard")));
   if(selectable.length>1||humanReviewMarked.size)actions.append(batch);
-  actions.append(resume);
+  if(!warnings||warnings!==items.length)actions.append(resume);
+  else if(state.output)actions.append(button("播放成片",()=>changeView("film")));
   for(const b of actions.querySelectorAll("button"))b.disabled=state.busy||humanReviewSending;
   if(!items.length){
     const rejected=state.phase.includes("人工不通过");
@@ -183,7 +186,7 @@ function renderHumanReview(){
   const layout=el("div",undefined,"human-review-layout"),list=el("nav",undefined,"human-review-list");list.setAttribute("aria-label","待审核镜头");
   for(const entry of items){
     const row=button("",()=>{humanReviewSelected=entry.review_id||entry.shot_id;humanReviewKey="";renderHumanReview();},"human-review-row");
-    row.append(el("strong",`镜头 ${String(entry.index).padStart(2,"0")}`),el("span",humanStageLabels[entry.stage]||"生成问题"),el("small",entry.status==="passed"?"人工已通过":entry.status==="rejected"?(entry.redo_stage==="replace_tail"?"待更换尾帧":"已排入重做"):entry.can_decide?"待审核":"需处理"));
+    row.append(el("strong",`镜头 ${String(entry.index).padStart(2,"0")}`),el("span",humanStageLabels[entry.stage]||"生成问题"),el("small",entry.category==="delivery_warning"?"待复看":entry.status==="passed"?"人工已通过":entry.status==="rejected"?(entry.redo_stage==="replace_tail"?"待更换尾帧":"已排入重做"):entry.can_decide?"待审核":"需处理"));
     selectedRow(row,row&&entry===item);list.append(row);
     if((selectable.length>1||humanReviewMarked.size)&&selectable.includes(entry)){
       const label=el("label",undefined,"check"),box=el("input");
@@ -194,6 +197,24 @@ function renderHumanReview(){
     }
   }
   const content=el("div",undefined,"human-review-content");
+  if(item.category==="delivery_warning"){
+    const index=state.shots.findIndex(s=>s.shot_id===item.shot_id),shot=state.shots[index];
+    const video=shot?.clip&&!["image","identity","outfit"].includes(item.stage);
+    const src=video?shot.clip:shot?.image;
+    content.append(el("h2",`镜头 ${item.index} · ${humanStageLabels[item.stage]||"角色定妆"}`),el("p",item.action,"muted"));
+    let player;
+    if(src){
+      const asset=el(video?"video":"img");asset.className="human-review-media";asset.src=src;
+      if(video){asset.controls=true;player=asset;}else asset.alt="本镜关键帧";
+      content.append(asset);
+    }
+    layout.append(list,content);body.append(layout);
+    const detail=detailHeading("待复看");
+    detail.append(el("p",warningText({severity:item.severity,summary:item.problem}),"notice"),el("p",item.disabled_reason,"muted"));
+    for(const issue of item.issues)humanReviewIssue(detail,issue,player,0);
+    if(shot)detail.append(button("在分镜中查看",async()=>{await selectShot(index,false);await changeView("storyboard");}));
+    return;
+  }
   content.append(el("h2",`镜头 ${String(item.index).padStart(2,"0")} · ${humanStageLabels[item.stage]||"生成问题"}`),el("p",item.action,"muted"));
   const comparison=el("div",undefined,"human-comparison"),candidate=el("figure");candidate.append(el("figcaption",state.repair_batch?"返工前原片 · 未通过，仅供核对":item.status==="rejected"?"已拒绝的原版本":item.status==="passed"?"人工通过的版本":"当前待审版本"));
   let player;

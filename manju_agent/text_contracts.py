@@ -49,15 +49,22 @@ class TextEvidence(BaseModel):
 
 def validate_evidence(verdict, requirements, frame_count):
     expected = {r["text_id"]:r for r in requirements}
+    observed = set()
     for item in verdict.text_evidence:
         item.frame_indices = [i for i in item.frame_indices if 0 <= i < frame_count]
         req = expected.get(item.text_id)
         if not req:
             continue
+        if item.frame_indices and (req.get("kind") != "exact" or item.observed):
+            observed.add(item.text_id)
         if req.get("kind") == "exact" and item.observed and item.observed != req.get("target"):
             item.status = "fail"
-        if verdict.decision == "pass" and req.get("required", True) and item.status != "pass":
+        if verdict.decision != "rework" and req.get("required", True) and item.status != "pass":
             verdict.decision = "rework" if item.status == "fail" else "uncertain"
+    if verdict.decision == "pass" and any(
+            r.get("required", True) and key not in observed for key,r in expected.items()):
+        # Missing observations are unknown. They are not proof of a typo.
+        verdict.decision = "uncertain"
 
 
 def assess(requirement, path, *, ocr=None, threshold=.9):

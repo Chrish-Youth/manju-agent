@@ -9,7 +9,9 @@ from test_director import Harness, PASS, fake_visual
 from test_pipeline import temporary_workspace
 from manju_agent.casting_queue import check_pending_look, current_casting_report
 from manju_agent.character_lock import enable, make_lock
-from manju_agent.director import portrait_plan
+from manju_agent.aliyun import generation_schema
+from manju_agent.director import casting_prompt, portrait_plan, portrait_style
+from manju_agent.planning import validate_writer_output
 from manju_agent.util import AgentError, UnknownSubmission, digest
 
 
@@ -63,6 +65,54 @@ class PortraitCastingTests(unittest.TestCase):
             if payload["refs"]:
                 self.assertIn("单人定妆",payload["compiled_prompt"])
                 self.assertEqual(payload["refs"][0]["sha256"],h.d.plan.visual_identities[0].reference_lock.sha256)
+
+    def test_portrait_keeps_technique_and_drops_surroundings_in_any_genre(self):
+        plan=self.h.plan
+        for style,kept,dropped in [
+            ("赛博朋克风，霓虹雨夜街头，厚涂上色","赛博朋克风，厚涂上色","霓虹 雨夜 街头"),
+            ("国风水墨，淡雅留白，竹林薄雾","国风水墨，淡雅留白","竹林 薄雾"),
+            ("赛博朋克风格的霓虹街头","赛博朋克风格","霓虹 街头"),
+            ("悬疑惊悚漫画风格，冷色调雨夜氛围，动态运镜增强紧张感","悬疑惊悚漫画风格","雨夜 运镜"),
+            ("复古暖色调，胶片颗粒感，90年代中国南方老工业家属院质感","复古暖色调，胶片颗粒感","家属院"),
+            ("西部荒漠，美漫粗描边，高饱和","美漫粗描边，高饱和","荒漠"),
+            ("二维漫画风格，线条清晰流畅，整体配色以夕阳的橙黄和室内暖光为主，背景简洁虚化。",
+             "二维漫画风格，线条清晰流畅","夕阳 暖光 虚化"),
+            ("Soft watercolor comic, golden hour street, clean linework","Soft watercolor comic，clean linework","street"),
+            ("吉卜力，海边小镇","吉卜力","海边"),
+        ]:
+            with self.subTest(style=style):
+                plan.style={"description":style}
+                self.assertEqual(portrait_style(plan),kept)
+                prompt=casting_prompt(portrait_plan(plan),plan.characters[0])
+                self.assertIn(kept,prompt)
+                for word in dropped.split():
+                    self.assertNotIn(word,prompt)
+
+    def test_atmosphere_reaches_story_frames_but_never_a_portrait(self):
+        h=self.h
+        h.plan.style={"description":"厚涂漫画，硬朗线条","atmosphere":"冷青色调，霓虹雨夜"}
+        approve_semantics(h.plan)
+        h.run(keyframes_only=True)
+        rows=h.p.store.db.execute("SELECT kind,payload FROM jobs WHERE kind IN ('look_candidate','image')").fetchall()
+        self.assertEqual({r["kind"] for r in rows},{"look_candidate","image"})
+        for row in rows:
+            prompt=json.loads(row["payload"])["compiled_prompt"]
+            self.assertIn("厚涂漫画，硬朗线条",prompt)
+            check=self.assertIn if row["kind"]=="image" else self.assertNotIn
+            check("霓虹雨夜",prompt)
+        for context,_,_ in h.reviews:
+            if context["stage"] in {"identity","outfit"}:
+                self.assertNotIn("霓虹",json.dumps(context,ensure_ascii=False))
+
+    def test_writer_has_a_separate_field_and_older_replies_still_validate(self):
+        schema=generation_schema(self.h.plan.story_facts)
+        style=schema["properties"]["style"]
+        self.assertEqual(list(style["properties"]),["description","atmosphere"])
+        self.assertEqual(style["required"],["description","atmosphere"])
+        validate_writer_output({"style":{"description":"漫画"}},schema)
+        validate_writer_output({"style":{"description":"漫画","atmosphere":""}},schema)
+        with self.assertRaises(AgentError):
+            validate_writer_output({"style":{"description":"漫画","location":"街头"}},schema)
 
     def test_studio_does_not_collide_with_an_episode_location(self):
         plan=self.h.plan

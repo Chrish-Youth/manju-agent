@@ -14,7 +14,7 @@ from manju_agent.desktop import DesktopWorker
 from manju_agent.media import Media, artifact
 from manju_agent.models import Plan, Settings
 from manju_agent.store import Store
-from manju_agent.util import AgentError, UnknownSubmission, read_json, write_json
+from manju_agent.util import AgentError, UnknownSubmission, digest, read_json, write_json
 from manju_agent.workbench import Workbench
 from manju_agent.workflows import Workflow
 from test_pipeline import temporary_workspace
@@ -132,18 +132,33 @@ class UpscaleMappingTests(unittest.TestCase):
             workflow = Workflow(ROOT / "workflows/seedvr2-upscale.json")
             jid = store.ensure("upscale_test", "v1", "upscale", "s", {"source": "fixture"})
             store.begin(jid); store.update(jid, "unknown"); calls = []
+            # A submitted attempt has a signed graph before its prompt id is known.
+            # It leaves the queue before completion appears in history.
+            graph={"1":{"class_type":"Fixture","inputs":{"seed":42}}}
+            key=store.get(jid)["input_hash"]
+            tags={"agent_job_id":jid,"agent_submission_id":"offline","agent_input_hash":key,"agent_attempt":1}
+            prompt=[0,"pid",graph,tags,["1"]]
+            write_json(root/"output"/"submission.json",{"job_id":jid,"input_hash":key,"attempt":1,
+                       "client_id":"offline","submitted_graph":graph,"graph_sha256":digest(graph)})
             def request(req):
                 calls.append((req.method, req.url.path))
-                if req.url.path == "/queue": return httpx.Response(200, json={"queue_running": [[0, "pid", {}, {"agent_job_id": jid}, []]], "queue_pending": []})
-                if req.url.path == "/history/pid": return httpx.Response(200, json={"pid": {"status": {"completed": True}, "outputs": {}}})
+                self.assertEqual(req.method,"GET")
+                self.assertLessEqual(len(calls),4)
+                if req.url.path == "/queue": return httpx.Response(200, json={"queue_running": [prompt] if len(calls)==1 else [], "queue_pending": []})
+                if req.url.path == "/history": return httpx.Response(200, json={})
+                if req.url.path == "/history/pid": return httpx.Response(200, json={"pid": {"prompt":prompt,"status": {"completed": True,"status_str":"success"}, "outputs": {}}})
                 raise AssertionError(str(req.url))
             client = ComfyClient(Settings().comfyui, store, httpx.MockTransport(request))
             try:
                 recovered=root/"recovered.mp4";recovered.write_bytes(b"fake-recovered-video")
                 result = {"path": str(recovered), "files":[artifact(recovered)]}
-                with patch.object(client, "download", return_value=result):
+                with patch.object(client, "download", return_value=result) as download, patch.object(client, "upload") as upload:
                     self.assertEqual(client.run(jid, workflow, {}, root / "output", source_video=root / "nonexistent.mp4"), result)
-                self.assertEqual(calls, [("GET", "/queue"), ("GET", "/history/pid")]); self.assertEqual(store.get(jid)["attempts"], 1)
+                upload.assert_not_called()
+                download.assert_called_once()
+                self.assertEqual(calls, [("GET","/queue"),("GET","/history"),("GET","/queue"),("GET","/history/pid")])
+                self.assertEqual(store.get(jid)["attempts"],1)
+                self.assertEqual(store.get(jid)["prompt_id"],"pid")
             finally: client.close(); store.close()
 
     def test_legacy_defaults_and_inline_settings_validation(self):

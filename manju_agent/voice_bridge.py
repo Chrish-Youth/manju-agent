@@ -21,7 +21,7 @@ from .aliyun import AliyunClient
 from .engine import Production
 from .models import Settings
 from .store import Store
-from .tts import tts_payload, synthesize_job
+from .tts import tts_payload, synthesize_job, reusable_voice
 from .util import AgentError, UnknownSubmission, WorkspaceLock, digest, safe_error
 
 DEFAULT_PORT = 8189
@@ -142,6 +142,10 @@ class VoiceService:
                 # Reconcile the same unknown/failed request, never change identity
                 # just because the caller is now ComfyUI instead of the Agent.
                 jid = rows[0][0]
+            if jid is None:
+                cached = reusable_voice(production.store, payload)
+                if cached:
+                    jid = cached["job_id"]
             if jid is None:
                 jid = production.store.ensure("canvas_voice", "canvas", "tts", ticket, payload)
             job = production.store.get(jid)

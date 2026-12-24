@@ -48,16 +48,14 @@ def _normalize_cut(shot, previous, audit):
 
 def align_framing(shot, characters, audit):
     """Resolve clear framing cues before deriving the first frame's visible IDs."""
-    parts = [p for p in re.split(r"[，,。；;]", shot.positive_prompt)
-             if not re.search(r"画外|场外|镜头外|不入画|不出镜|画面外|未入镜", p)]
-    named = {c.character_id: c for c in characters if c.name and any(c.name in p for p in parts)}
-    foreground = {cid: p for cid, c in named.items() for p in parts
-                  if c.name in p and "前景" in p and re.search("肩|背影|后脑", p)}
+    framing = shot.framing
+    if not framing or any(word in framing for word in ("画外","场外","镜头外","不入画","不出镜","画面外","未入镜")):
+        return
+    named = {c.character_id:c for c in characters if c.name and c.name in framing}
     before = [c.character_id for c in shot.characters]
     if set(before) == named.keys():
         return
-    framing = shot.framing + " " + " ".join(parts)
-    pair = foreground or re.search(r"双人|两人同框|两人之间|两人中间|两人相对|two[- ]shot", framing, re.I)
+    pair = re.search(r"双人|过肩|两人同框|两人之间|两人中间|两人相对|two[- ]shot", framing, re.I)
     if pair:
         if len(named) != 2 or not set(before) < named.keys():
             return
@@ -73,7 +71,7 @@ def align_framing(shot, characters, audit):
             outfit = character.outfits[0].outfit_id
         if character.outfits and not any(o.outfit_id == outfit for o in character.outfits):
             return
-        cast.append(ShotCharacter(character_id=cid, outfit_id=outfit, pose=foreground.get(cid, "")))
+        cast.append(ShotCharacter(character_id=cid, outfit_id=outfit, pose=""))
     for c in cast:
         if c.character_id not in before and c.outfit_id:
             ct.start.outfits.setdefault(c.character_id, c.outfit_id)
@@ -115,6 +113,8 @@ def _foreground_reference(shot, facts, characters):
     direction = rf"从{name}(?:背后|身后|肩后)(?:看向?|拍摄){focus}"
     if not re.fullmatch(rf"过肩(?:镜头|近景|中景)?[，,：: ]*{direction}[。.]?", shot.framing.strip()):
         return
+    if shot.workflow_kind == "image_to_video":
+        return ShotCharacter(character_id=cid, outfit_id=outfit, pose="前景仅露肩背")
     foreground = re.split(r"[，,。；;]", shot.positive_prompt.strip(), maxsplit=1)[0]
     detail = r"(?:后脑勺(?:和肩膀)?|肩膀|肩部|背影)(?:轮廓)?"
     if not re.fullmatch(rf"前景(?:是|为){name}(?:(?:模糊|虚化)的|的(?:模糊|虚化)?){detail}", foreground):

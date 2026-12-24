@@ -45,6 +45,14 @@ def _check_export(store, settings, plan, director):
             return None
         audit=director["delivery"]["delivery_audit"]
         evidence=audit["report"]
+        if "disclosure" in evidence or director.get("run_id"):
+            from .director_repair import disclosure
+            expected=disclosure(director)
+            warnings=[p for p in director.get("remaining_problems",[]) if p.get("category")=="delivery_warning"]
+            if (evidence.get("disclosure")!=expected or warnings!=expected["items"]
+                    or (export["payload"].get("edition")=="direct" and director.get("delivery_audit")!=evidence)
+                    or bool(warnings)!=(director["result_state"]=="delivered_with_defects")):
+                return None
         if (evidence.get("version")!=VERSION or evidence.get("status") not in {"technical_passed","needs_review"}
                 or evidence["errors"] or evidence["inputs"][0]["sha256"]!=sha
                 or artifact(Path(audit["path"]))["sha256"]!=audit["files"][0]["sha256"]
@@ -108,7 +116,7 @@ def frame(media,path,at):
     return Image.open(io.BytesIO(result.stdout)).convert("RGB")
 
 
-def audit(media,plan,output,directory,*,no_voice=False,black_min_seconds=.5):
+def audit(media,plan,output,directory,*,no_voice=False,black_min_seconds=.5,disclosure=None,audit_dir=None):
     timeline_file=directory/"timeline.json";timeline=read_json(timeline_file)
     report={"version":VERSION,"timeline":timelines(plan,timeline,no_voice=no_voice),"scope":"file_technical_and_timeline_plus_sampled_order; not_visual_or_speech_acceptance"}
     metrics=media.video_metrics(output);errors=list(report["timeline"]["errors"])
@@ -136,12 +144,15 @@ def audit(media,plan,output,directory,*,no_voice=False,black_min_seconds=.5):
             status="matched" if difference<=12 else "mismatch"
             order.append({"shot_id":clip["shot_id"],"relative_at":relative,"at":clip["start"]+relative,"mean_abs_pixel_difference":difference,"status":status})
             if status=="mismatch":errors.append({"code":"encoded_order_sample_mismatch","shot_id":clip["shot_id"],"at":clip["start"]+relative})
-    ass=(directory/"subtitles.ass").read_text(encoding="utf-8-sig");expected=directory/"audit-expected.ass"
+    audit_dir=audit_dir or directory
+    ass=(directory/"subtitles.ass").read_text(encoding="utf-8-sig");expected=audit_dir/"audit-expected.ass"
     media.write_ass(expected,timeline["dialogue"],timeline["duration"],timeline["preview"],timeline["simulated"])
     if ass!=expected.read_text(encoding="utf-8-sig"):errors.append({"code":"subtitle_source_mismatch"})
     expected.unlink()
     report.update(status="failed" if errors else "needs_review" if intervals else "technical_passed",errors=errors,metrics=metrics,
                   encoded_order={"scope":"first_and_midpoint_top_65_percent_pixel_comparison","threshold":12,"samples":order,"all_frames_checked":False},
                   audio_content={"status":"not_checked","reason":"no_recognition_run"},audio_stream_count=audio_count,lip_sync="not_checked",inputs=[artifact(output),artifact(timeline_file)],policy={"black_min_seconds":black_min_seconds})
-    path=directory/"delivery-audit.json";write_json(path,report)
+    if disclosure is not None:
+        report["disclosure"]=disclosure
+    path=audit_dir/"delivery-audit.json";write_json(path,report)
     return {"path":str(path),"report":report,"files":[artifact(path)]}

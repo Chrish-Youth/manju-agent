@@ -43,7 +43,10 @@ function fillProduction(s){
   fillShotCast(s);
   $("image-route").value=s?.image_route||"text";$("video-mode").value=s?.workflow_kind==="text_to_image"?"static":s?.video_mode||"first_frame";
   $("video-prompt").value=s?.video_prompt||"";$("end-frame-prompt").value=s?.end_frame_prompt||"";$("native-audio").value=s?.native_audio||"mute";$("allow-native-dialogue").checked=s?.allow_native_dialogue||false;$("soundscape").value=s?.soundscape||"";$("music-prompt").value=s?.music_prompt||"";$("compiled-prompt").textContent=s?.compiled_video_prompt||"制作动态镜头后，实际提交的结构化提示词会显示在这里。";
-  const images=(state.library||[]).filter(i=>i.media_type==="image"),video=(state.library||[]).filter(i=>["image","video"].includes(i.media_type));
+  const pinned=new Set([...(s?.image_references||[]),...(s?.video_references||[]),...(s?.end_frame?[s.end_frame]:[])].map(refKey));
+  const available=(state.library||[]).filter(i=>!state.character_lock_enabled||!["character","outfit"].includes(i.kind)||
+    pinned.has(refKey(i))||i.casting_origin?.project_id===state.project_id);
+  const images=available.filter(i=>i.media_type==="image"),video=available.filter(i=>["image","video"].includes(i.media_type));
   bindRefs("image-ref-bindings",images,s?.image_references||[],"关键帧参考 · 最多3张");bindRefs("video-ref-bindings",video,s?.video_references||[],"Ref2VA 参考 · 最多8份 / 2段视频");
   const select=$("end-frame-choice");select.replaceChildren();for(const [value,text]of [["","未绑定尾帧"],...images.map(i=>[refKey(i),`${i.name||i.asset_id} · v${i.version}`])]){const o=el("option",text);o.value=value;select.append(o);}select.value=s?.end_frame?refKey(s.end_frame):"";updateRouteNote();
 }
@@ -83,6 +86,24 @@ function buildLibrary(){
   if(!items.length)body.append(el("p","参考素材跨项目复用，每次导入同一个 ID 会增加版本，已绑定的旧版本保持不变。","muted"));
   const detail=detailHeading("参考素材库","人物与服装在角色页确认一次，分镜自动引用；场景、道具参考可在镜头内补充。");
   const chosen=libraryItem(librarySelected);if(chosen){if(chosen.media_type==="image")detail.append(libraryPreview(chosen,"quality-reference",chosen.name));else if(chosen.url){const m=el(chosen.media_type==="audio"?"audio":"video");m.src=chosen.url;m.controls=true;m.className="library-media";detail.append(m);}else detail.append(el("p","素材不可预览 · 请导入新版本","detail-note"));facts(detail,[["ID / 版本",`${chosen.asset_id} / v${chosen.version}`],["用途",refKinds[chosen.kind]],["说明",chosen.description]]);}
+  if(state.character_lock_enabled&&chosen?.url&&["character","outfit"].includes(chosen.kind)){
+    const role=state.characters.find(c=>c.character_id===sectionCharacter);
+    if(role){
+      const draft=castingDrafts.get(state.project_id+"/"+role.character_id);
+      const outfit=chosen.kind==="outfit"?role.outfits.find(o=>o.outfit_id===draft?.outfitId):null;
+      const scope=castingScope(role,chosen.kind,outfit?.outfit_id);
+      const target=role.name+" · "+(outfit?outfit.description+" "+outfit.state:"人物身份");
+      if(chosen.kind==="character"||outfit){
+        const use=button("选用为 "+target,async()=>{
+          if(!window.confirm("将「"+chosen.name+"」v"+chosen.version+" 作为 "+target+" 的参考？将记录为人工选择。"))return;
+          if(await perform("use-library-portrait",{...scope,reference:asRef(chosen,outfit?.outfit_id||role.character_id)},"已确认参考版本")){
+            libraryMode=false;librarySelected="";sectionKey="";renderSection();
+          }
+        },"primary");
+        use.disabled=state.busy;detail.append(use);
+      }
+    }
+  }
   const f=el("div",undefined,"library-import");f.append(el("h3","导入新素材 / 新版本"));
   for(const [id,label,placeholder]of [["asset-id","素材 ID","英文、数字、下划线"],["asset-name","显示名称","如 林岚 · 米色风衣"],["asset-description","保留哪些特征","发型、服装颜色、道具形状或动作用途"]]){const l=el("label",label),input=el(id==="asset-description"?"textarea":"input");input.id=id;input.placeholder=placeholder;input.value=libraryImportDraft?.[id]||"";input.oninput=()=>{libraryImportDraft={...(libraryImportDraft||{}),[id]:input.value};};l.append(input);f.append(l);}
   const kind=choice(Object.entries(refKinds),"素材用途");kind.id="asset-kind";kind.value=libraryImportDraft?.kind||"character";kind.onchange=()=>{libraryImportDraft={...(libraryImportDraft||{}),kind:kind.value};};f.append(kind);

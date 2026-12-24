@@ -241,8 +241,17 @@ def issues_for(plan, *, semantic=True):
     def add(code, message, *objects, category="input_constraint", evidence=None):
         result.append(problem(code, message, objects=objects, category=category, evidence=evidence))
     chars = {c.character_id: c for c in plan.characters}
-    if {s.scene_id for s in plan.scenes} != {s.scene_id for s in f.scenes} or {p.prop_id for p in plan.props} != {p.prop_id for p in f.props}:
-        add("story_objects_changed", "场景或道具 ID 与故事事实不一致", plan.project_id)
+    scene_ids = {s.scene_id for s in f.scenes}
+    prop_ids = {p.prop_id for p in f.props}
+    for field, label, expected, actual in (
+        ("scenes", "场景", scene_ids, {s.scene_id for s in plan.scenes}),
+        ("props", "道具", prop_ids, {p.prop_id for p in plan.props}),
+    ):
+        if expected != actual:
+            missing, unknown = sorted(expected - actual), sorted(actual - expected)
+            details = "，".join(name + " " + "、".join(ids) for name, ids in (("缺少", missing), ("未知", unknown)) if ids)
+            add("story_objects_changed", f"分镜{label} ID 与故事事实不一致（{details}）", plan.project_id,
+                evidence={"field": field, "missing": missing, "unknown": unknown})
     outfit_facts = {(o.entity_id, o.outfit_id): o for o in f.outfits}
     for c in plan.characters:
         for o in c.outfits:
@@ -289,7 +298,8 @@ def issues_for(plan, *, semantic=True):
         if ct.start.visible_characters is not None and set(ct.start.visible_characters)!=set(cast):
             add("visible_cast_mismatch","开始状态的入画人物与分镜出场人物不符",sid)
         for state in (ct.start, ct.end):
-            if state.scene_id not in {s.scene_id for s in f.scenes} or not set(state.outfits) <= set(chars) or not set(state.prop_owners) <= {p.prop_id for p in f.props} or not set(state.prop_states) <= {p.prop_id for p in f.props}:
+            if (state.scene_id not in scene_ids or not state.outfits.keys() <= chars.keys()
+                    or not state.prop_owners.keys() <= prop_ids or not state.prop_states.keys() <= prop_ids):
                 add("state_unknown_target", "连续性状态引用未知对象", sid)
             for cid, outfit in state.outfits.items():
                 if (cid, outfit) not in outfit_facts:

@@ -1,5 +1,6 @@
 """The audition batch collects independent candidates without granting locks."""
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from test_pipeline import temporary_workspace
@@ -36,7 +37,9 @@ class CastingQueueTests(unittest.TestCase):
         h.plan=app._plan()
         h.d=Director(h.p,decide_provider=h.decide,review_provider=h.review)
 
+    @patch("manju_agent.director.single_outfit",new=lambda plan,character:None)
     def test_independent_auditions_then_outfits_then_shots(self):
+        # Exercise the separate wardrobe route even for the single-outfit fixture.
         self.independent()
         h=self.h
         app,faces,payload=self.inspect()
@@ -96,11 +99,13 @@ class CastingQueueTests(unittest.TestCase):
         for _ in range(2):
             app=Workbench(h.root)
             tasks=app.snapshot()["casting_tasks"]
-            self.assertEqual(len(tasks),h.d.budget.policy["max_cast_candidates"])
+            # One unresolved target, with all candidate jobs retained.
+            self.assertEqual(len(tasks),1)
             self.assertTrue(all(t["media"] and t["issues"] and not t["can_confirm"] for t in tasks))
             with self.assertRaises(AgentError):
                 app.command("confirm-casting-batch",dict(project_id=h.plan.project_id,confirmations=[]))
-            self.assertEqual(len(h.generations),len(tasks))
+            self.assertEqual(len(h.generations),h.d.budget.policy["max_cast_candidates"])
+            self.assertEqual(len([r for r in h.p.store.listing(h.plan.project_id) if r["kind"]=="look_candidate"]),len(h.generations))
             self.assertFalse(app._plan().visual_identities[0].reference_lock)
             h.plan=app._plan()  # Reopen the saved snapshot, as the desktop does after a block.
             h.d=Director(h.p,decide_provider=h.decide,review_provider=unclear)

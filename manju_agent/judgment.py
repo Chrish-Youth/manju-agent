@@ -3,9 +3,21 @@ import json
 import math
 from .diagnostics import fail
 
-HARD_CODES = {"identity_mismatch", "missing_subject", "wrong_state", "wrong_scene_prop",
+HARD_CODES = {"identity_mismatch", "missing_subject", "extra_subject", "wrong_state", "wrong_scene_prop",
               "prompt_conflict", "review_conflict", "unclear", "other"}
 NONCRITICAL = {"distortion", "motion_drift"}
+
+
+def fallback_severity(verdict):
+    """An available file may be used for playback without a positive visual verdict."""
+    issues = verdict.get("issues", [])
+    if (any(i["code"] in HARD_CODES - {"unclear","other"} for i in issues)
+            or False in (verdict.get("identity_passed"),verdict.get("state_passed"),verdict.get("style_passed"))
+            or any(c.get("status") in {"fail","rework"} for c in verdict.get("checks",[]))):
+        return "critical"
+    if verdict.get("decision") != "rework" or not issues or any(i["code"] in {"unclear","other"} for i in issues):
+        return "unverified"
+    return "minor" if defect_eligible(verdict, True) else "critical"
 
 
 def defect_eligible(verdict, permission):
@@ -39,6 +51,11 @@ def validate_defect_basis(verdict, basis):
 def validate_adoption(report, *, automatic=False):
     evidence = report.get("evidence", {})
     verdict = evidence.get("verdict", {})
+    binding=report.get("binding",{})
+    if "portrait_correction" in binding or "portrait_correction" in verdict or "portrait_review" in evidence:
+        from .portrait_review import valid_audit
+        if not valid_audit(binding,evidence):
+            fail("invalid_portrait_evidence","定妆原判、纠正依据或素材绑定不一致",category="review_inconclusive")
     if evidence.get('human_review'):
         from .human_review import valid_report
         if automatic or not valid_report(report):
@@ -47,9 +64,16 @@ def validate_adoption(report, *, automatic=False):
         fail("unresolved_review_adoption","未通过的检查不能记录为通过或自动采用",category="review_inconclusive")
     if evidence.get("review_only") or report.get("review_only"):
         fail("preview_adoption_forbidden", "仅审片预览不能进入正式采用", category="review_inconclusive")
-    if (not automatic and report.get("status")=="accepted_defective" and report.get("actor")=="agent"
-            and report.get("binding",{}).get("scope") in {"image_fallback","tail_fallback","video_fallback"}
-            and evidence.get("automatic_fallback") and evidence.get("reason")):
+    if evidence.get("automatic_fallback"):
+        # Director v3 fallback authorizes playback only. Never turn this into a pass,
+        # or relabel a hard finding as minor. Old records lack both disclosure fields.
+        severity = fallback_severity(verdict)
+        if (automatic or report.get("status")!="accepted_defective" or report.get("actor")!="agent"
+                or report.get("binding",{}).get("scope") not in {"image_fallback","tail_fallback","video_fallback"}
+                or evidence["automatic_fallback"] is not True or not evidence.get("reason")
+                or evidence.get("requires_review",True) is not True
+                or evidence.get("fallback_severity",severity) != severity):
+            fail("invalid_automatic_fallback","自动回退仅可保留带待复看标记的素材，不能标为通过或降低缺陷等级",category="review_inconclusive")
         return
     if report.get("status") == "accepted_defective" and not defect_eligible(verdict, evidence.get("noncritical_permission")):
         fail("critical_defect_delivery_forbidden", "身份、人数、事实、争议或证据不足不能通过缺陷交付旁路", category="review_inconclusive")

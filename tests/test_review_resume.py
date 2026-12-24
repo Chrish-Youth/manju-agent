@@ -16,7 +16,6 @@ from test_character_lock import add_asset
 from test_correctness import approve_semantics
 from test_director import Harness, PASS, fake_visual
 from test_pipeline import temporary_workspace
-import test_review_scope_recovery as recovery
 
 
 class ReviewResumeTests(unittest.TestCase):
@@ -90,6 +89,7 @@ class ReviewResumeTests(unittest.TestCase):
         self.assertEqual(calls, ["identity"])
 
     def test_clip_repair_limit_preserves_inspectable_verdict_and_can_resume(self):
+        import test_review_scope_recovery as recovery
         h, review, proposal = recovery.ClipRepairTests().fixture(self.root)
         self.addCleanup(h.close)
         h.d.production_settings.autonomy.max_episode_repairs = 0

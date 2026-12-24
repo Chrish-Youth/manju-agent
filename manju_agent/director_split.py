@@ -36,7 +36,8 @@ def split(plan,shot_id,segments,max_seconds):
             for n,text in enumerate(texts):
                 child=f"{lid[:52]}_p{n+1}"
                 if any(l.line_id==child for l in p.dialogue):fail("director_split_id","拆句 ID 已存在")
-                made.append(line.model_copy(update={"line_id":child,"text":text}))
+                made.append(line.model_copy(update={"line_id":child,"text":text,
+                                                   "pause_before_seconds":line.pause_before_seconds if n==0 else None}))
                 # Preserve provenance of the original utterance. Exact concatenation
                 # is checked above; a semantic reviewer checks the resulting scene.
                 facts.append(known.model_copy(update={"line_id":child,"text":text}))

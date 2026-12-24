@@ -165,6 +165,10 @@ class ComfyClient:
 
         if known:
             state, entry = self.prompt_status(known, directory)
+            if state=="missing" and job["state"] in {"submitting","unknown","running","queued","validating"}:
+                if verify:
+                    return None
+                raise UnknownSubmission("原 ComfyUI 提交暂时查不到结果，保留任务编号，先对账。")
             if not verify:
                 if state=="missing":
                     raise AgentError("原 ComfyUI 任务已失效，继续制作时将自动重试没有结果的任务。")
@@ -286,8 +290,11 @@ class ComfyClient:
                     if r.status_code >= 400:
                         write_json(output_dir / "submission-error.json",r.json())
                         raise AgentError(f"ComfyUI 工作流校验失败，HTTP {r.status_code}；检查节点与模型配置")
-                    body = r.json()
-                    if not body.get("prompt_id"):
+                    try:
+                        body = r.json()
+                    except ValueError as exc:
+                        raise UnknownSubmission("ComfyUI 提交响应无法解析，任务可能已入队") from exc
+                    if not isinstance(body,dict) or not body.get("prompt_id"):
                         raise UnknownSubmission("ComfyUI 响应没有 prompt_id")
                     pid = body["prompt_id"]
                 except httpx.TransportError as exc:
@@ -334,7 +341,7 @@ class ComfyClient:
                             ws = None
                 state, record = self.prompt_status(pid, output_dir)
                 if state == "missing":
-                    raise AgentError(f"{job['logical_id']} 的 ComfyUI 任务已失效，继续制作时将自动重试没有结果的任务。")
+                    raise UnknownSubmission(f"{job['logical_id']} 的 ComfyUI 提交暂时查不到结果，请先核对。")
                 if isinstance(record, dict):
                     status = record.get("status", {})
                     if status.get("status_str") == "error":
