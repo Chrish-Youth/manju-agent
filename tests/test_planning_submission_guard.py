@@ -55,6 +55,19 @@ class PlanningSubmissionGuardTests(unittest.TestCase):
     def marker(self):
         return next(self.root.glob("projects/fixture/drafts/*/story-facts-request.json"))
 
+    def test_manual_pause_before_first_request_restores_attempt_without_problem(self):
+        self.args.strategy = "manual"
+        def pause_before_send(client, *args, **kwargs):
+            (self.root / "projects/fixture/cancel.request").write_text("pause", encoding="utf-8")
+            client.before_planning_send()
+
+        with patch.object(AliyunClient, "plan", pause_before_send), self.assertRaises(AgentError) as stopped:
+            self.run_planning()
+        self.assertEqual(stopped.exception.problem["code"], "director_stopped")
+        self.check_ledger("planned", 0)
+        with contextlib.closing(Store(self.root / "data/state.db")) as store:
+            self.assertFalse(store.problem_records(self.args.project))
+
     def test_timeout_cannot_resend_on_restart_or_known_failure_retry(self):
         self.provider.side_effect = TimeoutError("simulated lost response")
         for retry_failed in (False, False, True):

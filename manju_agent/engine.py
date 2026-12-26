@@ -22,6 +22,7 @@ from .h3 import timing, rules, reference_labels, rewrite,REWRITER_VERSION,PROMPT
 from .video_quality import VideoQuality
 from .upscale import VideoUpscale, prepare as prepare_upscale, policy as upscale_policy
 from .store import Store
+from .production_cost import IMAGE, VIDEO
 from .tts import tts_payload, synthesize_job, voice_for, reusable_voice
 from .episode_limits import check_duration, check_timeline, timed_duration, dialogue_times, voice_recovery
 from .util import AgentError, UnknownSubmission, digest, safe_error, write_json, read_json
@@ -32,13 +33,24 @@ from .diagnostics import from_exception, fail, submission_unknown, optional_repa
 
 
 class Production:
-    def __init__(self, root: Path, settings: Settings, *, simulated=False, image_provider=None, tts_provider=None, comfy_transport=None, validation_budget=None):
+    def __init__(self, root: Path, settings: Settings, *, simulated=False, image_provider=None, tts_provider=None, comfy_transport=None, validation_budget=None, cloud_transport=None, audio_source=None, cloud_scope=None, accept_unverified=False):
+        if cloud_scope and (simulated or validation_budget is not None or cloud_transport is not None):
+            raise AgentError("全云端制作确认不能用于模拟或隔离验收。")
+        self.cloud_scope = cloud_scope
+        self.accept_unverified = accept_unverified
+        if cloud_transport is not None and (not simulated or type(cloud_transport) is not httpx.MockTransport):
+            raise AgentError("全云端制作目前仅接受离线模拟回执。")
+        self.cloud_transport, self.audio_source = cloud_transport, audio_source
+        self.cloud = None
         self.root = root.resolve()
         self.settings = settings
         self.environments = {}
         self.store = Store(root / "data/state.db")
         self.media = Media(settings.media)
         self.aliyun = AliyunClient(settings.aliyun)
+        self.aliyun.before_tts_send = self._check_voice_stop
+        if cloud_scope:
+            self.aliyun.cloud_mode = True
         self.comfy = ComfyClient(settings.comfyui, self.store, transport=comfy_transport)
         self.simulated = simulated
         self.image_provider = image_provider
@@ -67,10 +79,37 @@ class Production:
                 return validation_budget.call("cloud:"+operation["key"]+":"+digest(kwargs),category,lambda:original(**kwargs),parent=parent)
             self.aliyun.call=bounded_call
 
+    def _check_voice_stop(self):
+        if self.director:
+            self.director.stop_check()
+        elif self.cancel_path and self.cancel_path.exists():
+            raise AgentError("已停止后续配音。", code="director_stopped")
+
+    def bind_project(self, project_id):
+        from .generation import project_generation
+        spec = project_generation(self.root, project_id)
+        if self.cloud:
+            if project_id != self.cloud.project or spec != self.cloud.spec:
+                raise AgentError("制作中项目或云端规格已改变，未继续派发。")
+            self.cloud.jobs.resume_round()
+            return
+        if self.cloud_transport is None and not self.cloud_scope:
+            spec.require_local()
+        elif spec.production_mode == "cloud":
+            from .cloud_generation import CloudGeneration
+            from .generation import project_settings
+            self.settings = project_settings(self.root, project_id, self.settings)
+            self.media.settings = self.settings.media
+            self.cloud = CloudGeneration(self, project_id, spec, self.cloud_transport, self.audio_source)
+        else:
+            raise AgentError("找不到匹配的全云端项目，未回退本地。")
+
     async def preflight(self,w):
         await asyncio.to_thread(self.comfy.preflight,w)
 
     def close(self):
+        if self.cloud:
+            self.cloud.client.close()
         self.comfy.close()
         self.store.close()
 
@@ -81,14 +120,21 @@ class Production:
         return voice_for(self.settings, plan, line)
 
     def ensure(self,project,revision,kind,logical,payload,deps=()):
+        if self.cloud and kind in IMAGE | VIDEO:
+            from .cloud_generation import cloud_payload
+            payload = cloud_payload(payload, self.cloud.route, self.cloud.client.service, self.cloud.client.simulated)
         if self.director:
-            if payload.get("redraw"):
+            if payload.get("redraw") and not (self.cloud and "casting_decision" in payload):
                 jid=digest([project,kind,logical,digest(payload)])[:32]
                 known=self.store.db.execute("SELECT 1 FROM jobs WHERE job_id=? AND attempts>0",(jid,)).fetchone()
                 if not known:
                     reason=self.director.budget.redraw_blocker(
                         self.director.voice_usage.used,logical,replace_video="replace_video" in payload)
                     if reason:
+                        if self.cloud:
+                            stage = "tail" if kind == "end_frame" else "video" if kind in VIDEO or "replace_video" in payload else "image"
+                            self.director.report.setdefault("cloud_repair_blocks", []).append(
+                                {"shot_id": logical, "stage": stage, "reason": reason})
                         fail("director_repair_budget",reason)
             return self.store.ensure(project,revision,kind,logical,payload,deps,max_jobs=self.director.budget.job_limit(self.director.production_settings))
         jid=digest([project,kind,logical,digest(payload)])[:32]
@@ -124,14 +170,65 @@ class Production:
             row=self.store.db.execute("SELECT detail FROM problems WHERE job_id=? ORDER BY rowid DESC LIMIT 1",(jid,)).fetchone()
         return exc.problem["code"]=="agent_error" and bool(row) and json.loads(row[0]).get("code")==PROMPT_REJECTED
 
+    async def _execute_cloud(self, job, handler):
+        jid, payload = job["job_id"], job["payload"]
+        if not self.cloud or any(payload.get(k) != v for k, v in self.cloud.route.items()):
+            raise AgentError("百炼任务与当前项目规格不符，未派发。")
+        from .cloud_jobs import check_binding
+        check_binding(job, self.cloud.project, self.cloud.client)
+        if self.store.reusable(jid, invalidate=False):
+            self.progress(job, "复用")
+            return job["result"]
+        attempt = max(1, job["attempts"])
+        directory = self.root / "projects" / job["project_id"] / "assets" / jid / f"attempt-{attempt}"
+        directory.mkdir(parents=True, exist_ok=True)
+        recovering = bool(job["attempts"] or job["prompt_id"])
+        context = None
+        if self.director:
+            context = self.director.before_execute(self, job, "aliyun", attempt, recovering=recovering)
+        self.progress(job, "恢复" if recovering else "开始")
+        try:
+            result = await asyncio.to_thread(self.cloud.jobs.execute, jid, directory, lambda: handler(directory),
+                                             repair=bool(payload.get("redraw") and "casting_decision" not in payload))
+            if self.director:
+                self.director.after_execute(job, "aliyun", attempt, result)
+            write_json(directory / "execution-evidence.json", {"version":"execution-v1", "job_id":jid,
+                       "input_hash":job["input_hash"], "requirements":payload, "simulated":self.cloud.client.simulated,
+                       "prompt_id":self.store.get(jid)["prompt_id"], "output_files":result["files"],
+                       "generation_status":"succeeded", "quality_status":"not_implied"})
+            self.progress(job, "完成")
+            return result
+        except Exception as exc:
+            # If the failure occurred before Store.begin() committed (attempts still 0,
+            # state still 'planned', no prompt_id), release the unsubmitted reservation
+            # so a pre-submission error cannot permanently exhaust the shot's repair cap.
+            if self.director and not recovering:
+                latest = self.store.get(jid)
+                if (latest["state"] == "planned" and latest["attempts"] == 0
+                        and not latest["prompt_id"] and latest["result"] is None):
+                    self.director.budget.release_unsubmitted(f"job:{jid}:{attempt}")
+            if isinstance(exc, AgentError) and exc.problem["code"] != "director_stopped":
+                self.store.put_problem(from_exception(exc, stage=job["kind"], jid=jid), jid)
+            raise
+        finally:
+            if context is not None:
+                from .director import CALL
+                CALL.reset(context)
+
     async def _execute(self, jid, handler, slot, *, external=None):
         async with slot:
             if self.director and self.dispatch_block is not None:
                 raise self.dispatch_block
-            if self.cancel_path and self.cancel_path.exists():
+            if self.cloud:
+                self.cloud.check_stop()
+            elif self.cancel_path and self.cancel_path.exists():
                 raise AgentError("项目已请求取消；已完成素材保留")
+            job = self.store.get(jid)
+            if job["payload"].get("provider") == "aliyun" and job["kind"] in IMAGE | VIDEO:
+                return await self._execute_cloud(job, handler)
+            if self.cloud and external == "comfy":
+                raise AgentError("全云端制作不允许调用本地工作流。")
             if self.store.reusable(jid):
-                job = self.store.get(jid)
                 self.progress(job, "复用")
                 return job["result"]
             job = self.store.get(jid)
@@ -185,6 +282,7 @@ class Production:
                     raise UnknownSubmission(f"{job['logical_id']} 结果未知；核对后使用 --retry-unknown")
                 self.store.reset(jid, clear_prompt=True)
             job = self.store.get(jid)
+            prev_state, prev_attempts = job["state"], job["attempts"]
             continuing = recover_tts or recover_comfy or recover_vision or recover_asr
             if not continuing and job["attempts"] >= 1 + self.settings.limits.max_retries:
                 raise AgentError(f"{job['logical_id']} 已到重试上限；请修改台词或镜头后重做")
@@ -269,6 +367,27 @@ class Production:
                 self.progress(job, "完成")
                 return result
             except Exception as exc:
+                if isinstance(exc, AgentError) and exc.problem["code"] == "director_stopped":
+                    # Pause/stop before any external call must not poison the job as failed
+                    # or leave a spurious problem blocking normal resume.
+                    from .validation_budget import pending_marker
+                    latest = self.store.get(jid)
+                    has_receipt = (
+                        (directory / "provider-result.json").is_file()
+                        or (directory / "raw-response.json").is_file()
+                        or pending_marker(directory / "request-submission.json")
+                    )
+                    if (not continuing and latest["state"] == "submitting" and not latest["prompt_id"]
+                            and latest["result"] is None and not has_receipt):
+                        self.store.revert_unsubmitted(jid, prev_state, prev_attempts)
+                        if self.director:
+                            from .director import CALL
+                            ctx_key = (CALL.get() or {}).get("key")
+                            self.director.budget.release_unsubmitted(ctx_key)
+                    elif self.director and not continuing and latest["state"] == "planned" and latest["attempts"] == 0 and not latest["prompt_id"]:
+                        from .director import CALL
+                        self.director.budget.release_unsubmitted((CALL.get() or {}).get("key"))
+                    raise
                 if self.validation_budget and external=="comfy" and (directory/"submission-error.json").is_file() and not self.store.get(jid)["prompt_id"]:
                     try:self.validation_budget.release_rejected_followups("dispatch:"+jid+":"+str(attempt)+":"+str(transient),directory/"submission-error.json")
                     except (AgentError,OSError,ValueError):pass  # Keep the original failure, conservatively retain unproven reservations.
@@ -326,6 +445,8 @@ class Production:
 
     def render_image(self, plan, shot, jid, workflow, prompt, seed, directory, refs=None):
         refs = self.image_reference_inputs.get(shot.shot_id,[]) if refs is None else refs
+        if self.cloud:
+            return self.cloud.image(plan, shot, self.store.get(jid), refs, directory)
         stage = self.store.get(jid)["kind"]
         contract = image_contract(plan,shot,workflow,refs,prompt,stage=stage)
         write_json(directory / "contract.json",contract)
@@ -368,12 +489,19 @@ class Production:
 
 
     async def render(self, plan: Plan, *, no_voice=False, static_only=False, retry_failed=False, retry_unknown=False, keyframes_only=False, _episode_approved=False, _clips_only=False):
+        self.bind_project(plan.project_id)
+        if self.cloud:
+            self.cloud.precheck(plan, static_only=static_only or keyframes_only, no_voice=no_voice)
+            if not self.director and (self.settings.quality.enabled or self.settings.quality.video_enabled):
+                raise AgentError("全云端自动审片请使用原导演制作入口。")
         options=dict(no_voice=no_voice,static_only=static_only,retry_failed=retry_failed,
                      retry_unknown=retry_unknown,keyframes_only=keyframes_only,_clips_only=_clips_only)
         result=await self._render_pass(plan,**options,_episode_approved=_episode_approved)
         if (not _episode_approved and not keyframes_only and result.get("keyframes_only")
                 and not result.get("awaiting_keyframe_confirmation")):
-            return await self._render_pass(plan,**options,_episode_approved=True)
+            result = await self._render_pass(plan,**options,_episode_approved=True)
+        if self.cloud and not self.director and not result.get("keyframes_only") and not _clips_only and not no_voice:
+            self.cloud.jobs.finish_round()
         return result
 
     async def _render_pass(self, plan: Plan, *, no_voice=False, static_only=False, retry_failed=False, retry_unknown=False, keyframes_only=False, _episode_approved=False, _clips_only=False):
@@ -411,7 +539,9 @@ class Production:
         self.cancel_path = project_dir / "cancel.request"
         if not self.director and os.environ.get("MANJU_DESKTOP_KEEP_CANCEL") != "1":
             self.cancel_path.unlink(missing_ok=True)
-        if self.cancel_path.exists():
+        if self.cloud:
+            self.cloud.check_stop()
+        elif self.cancel_path.exists():
             raise AgentError("已请求停止，后续任务未派发")
         if (s.quality.enabled or s.quality.video_enabled) and not self.simulated:
             self.aliyun.ready("quality", s.quality.vision_model)
@@ -456,7 +586,15 @@ class Production:
             if capability:
                 w.require(capability)
             return w
-        if not self.simulated or self.director:
+        if self.cloud:
+            for shot in plan.shots:
+                refs = self.image_input(plan, shot)
+                validate_targets(plan, shot, refs)
+                self.image_workflows[shot.shot_id] = None
+                if not static_only and not keyframes_only and shot.workflow_kind != "text_to_image":
+                    video_workflows[shot.shot_id] = self.cloud.client
+            video_workflow = next(iter(video_workflows.values()), None)
+        elif not self.simulated or self.director:
             if any(shot.image_route == "text" for shot in plan.shots):
                 image_workflow = workflow(s.comfyui.image_workflow)
                 await preflight(image_workflow)
@@ -493,7 +631,7 @@ class Production:
             if video_workflow and s.upscale.enabled and not self.director:
                 upscale_workflow = await asyncio.to_thread(prepare_upscale, self)
         images, audio_jobs, pending = {}, {}, []
-        register = self.ensure if self.director else self.store.ensure
+        register = self.ensure if self.director or self.cloud else self.store.ensure
         for shot in plan.shots:
             refs=self.image_input(plan,shot)
             self.image_reference_inputs[shot.shot_id]=refs
@@ -503,7 +641,7 @@ class Production:
             jid = register(plan.project_id, revision, "image", shot.shot_id, payload)
             images[shot.shot_id] = jid
             def image_handler(directory, shot=shot, jid=jid, shot_workflow=shot_workflow, payload=payload):
-                if self.simulated:
+                if self.simulated and not self.cloud:
                     from .text_contracts import composite_result
                     draw=shot.model_copy(update={"positive_prompt":payload["compiled_prompt"]}) if structured_opening(plan,shot) else shot
                     return composite_result(self.image_provider(draw, directory),shot.text_requirements,directory,self.settings.media.font_file)
@@ -542,6 +680,9 @@ class Production:
                 refs = self.image_reference_inputs[shot.shot_id]
                 w = self.image_workflows.get(shot.shot_id, image_workflow)
                 source_payload = image_payload(s, plan, shot, w, refs, self.simulated)
+                if self.cloud:
+                    from .cloud_generation import cloud_payload
+                    source_payload = cloud_payload(source_payload, self.cloud.route, self.cloud.client.service, self.cloud.client.simulated)
                 source_jid = digest([plan.project_id, "image", shot.shot_id, digest(source_payload)])[:32]
                 report = report_for(self.root, self.store, s, plan, shot, source_jid, images[shot.shot_id], reviews.get(shot.shot_id))
                 editorial[shot.shot_id] = report
@@ -564,18 +705,19 @@ class Production:
             line_times = list(dialogue_times((line_lookup[lid] for lid in audio), s.media,
                                              {lid:r["duration"] for lid,r in audio.items()}))
             sid = shot.shot_id
-            durations[sid] = timed_duration(shot, s.media, line_times, sid in video_workflows)
+            durations[sid] = timed_duration(shot, s.media, line_times, not self.cloud and sid in video_workflows)
             local_dialogues[sid] = [dict(line_id=line.line_id, speaker_id=line.speaker_id, text=line.text,
                                          audio_path=audio[line.line_id]["path"], start=start, end=end)
                                     for line,start,end in line_times]
         if self.director:
             self.director.check_shot_timing(durations)
         check_timeline(s.limits.max_project_seconds, durations)
-        if video_workflow and any(durations[sid] > s.comfyui.max_video_seconds for sid in video_workflows):
+        max_seconds = self.cloud.client.max_seconds if self.cloud else s.comfyui.max_video_seconds
+        if video_workflow and any(durations[sid] > max_seconds for sid in video_workflows):
             if self.director:
-                sid=next(sid for sid in video_workflows if durations[sid]>s.comfyui.max_video_seconds)
+                sid=next(sid for sid in video_workflows if durations[sid]>max_seconds)
                 fail("director_duration_split","实际配音及帧网格需要拆镜，完整对白尚未裁剪",objects=[sid],evidence={"duration":durations[sid],"dialogue_ids":next(x.dialogue_ids for x in plan.shots if x.shot_id==sid)})
-            raise AgentError(f"配音及 H3 帧网格对齐后动态镜头超过 {s.comfyui.max_video_seconds} 秒预算；请拆镜头或改为静态运镜")
+            raise AgentError(f"配音及帧网格对齐后动态镜头超过 {max_seconds} 秒预算；请拆镜头或改为静态运镜")
         video_jobs = {}
         if video_workflow:
             async def prepare_video(shot):
@@ -593,8 +735,10 @@ class Production:
                             self.store.update(ejid,"succeeded",result={"path":last["path"],"files":[artifact(Path(last["path"]))]})
                             deps.append(ejid)
                     elif shot.end_frame_prompt.strip():
-                        ew=workflow(s.comfyui.reference_image_workflow,"reference_image")
-                        await preflight(ew)
+                        ew=None
+                        if not self.cloud:
+                            ew=workflow(s.comfyui.reference_image_workflow,"reference_image")
+                            await preflight(ew)
                         end_shot,end_items=endpoint_references(self.root,self.store,plan,shot)
                         end_prompt=shot.end_frame_prompt
                         if shot.continuity:
@@ -604,7 +748,7 @@ class Production:
                         if len(end_refs)>3:
                             raise AgentError("尾帧编辑最多3张参考，包括实际首帧；请减少绑定参考")
                         tail_seed = (shot.seed+shot.tail_generation) % (2**63-1) if shot.tail_generation else shot.seed
-                        ejid=self.ensure(plan.project_id,revision,"end_frame",shot.shot_id,{"prompt":end_prompt,"compiled_prompt":reference_prompt(plan,end_shot,end_prompt,end_refs,stage="end_frame"),"refs":fingerprint(end_refs),"requirements":task_requirements(plan,shot,"end_frame"),"first_frame_job":images[shot.shot_id],"aspect_ratio":plan.aspect_ratio,"megapixels":s.comfyui.megapixels,"seed":tail_seed,**({"generation":shot.tail_generation} if shot.tail_generation else {}),"workflow_hash":ew.hash,"service":s.comfyui.base_url},[images[shot.shot_id]])
+                        ejid=self.ensure(plan.project_id,revision,"end_frame",shot.shot_id,{"prompt":end_prompt,"compiled_prompt":reference_prompt(plan,end_shot,end_prompt,end_refs,stage="end_frame"),"refs":fingerprint(end_refs),"requirements":task_requirements(plan,shot,"end_frame"),"first_frame_job":images[shot.shot_id],"aspect_ratio":plan.aspect_ratio,"megapixels":s.comfyui.megapixels,"seed":tail_seed,**({"generation":shot.tail_generation} if shot.tail_generation else {}),"workflow_hash":ew.hash if ew else None,"service":s.comfyui.base_url},[images[shot.shot_id]])
                         attach(self.store,ejid,images[shot.shot_id],editorial.get(shot.shot_id,{}).get("assessment"))
                         last=await self.execute(ejid,lambda directory,shot=end_shot,ejid=ejid,ew=ew,end_refs=end_refs,end_prompt=end_prompt,seed=tail_seed:self.render_image(plan,shot,ejid,ew,end_prompt,seed,directory,refs=end_refs),self.gpu_slot,external="comfy")
                         deps.append(ejid)
@@ -627,6 +771,12 @@ class Production:
                     items.sort(key=lambda i: i["media_type"]!="image")
                 else:
                     items=[{"media_type":"image","description":"Actual first frame","purpose":"composition","sha256":source["files"][0]["sha256"],**source}]+([{**last,"sha256":last.get("sha256",last.get("files",[{}])[0].get("sha256"))}] if last else [])
+                if self.cloud:
+                    approvals = {deps[0]: editorial.get(shot.shot_id, {}).get("assessment")}
+                    if last and (self.director or plan.character_lock_enabled):
+                        approvals[ejid] = tail_report
+                    return self.cloud.video(plan, shot, revision, duration, items,
+                                            local_dialogues[shot.shot_id], deps, approvals)
                 labels=reference_labels(items)
                 validate_video(plan,shot,w,items,duration,s,voice_active=bool(shot.dialogue_ids and not no_voice))
                 _,rule_hash=rules(shot.video_mode)

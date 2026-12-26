@@ -71,7 +71,10 @@ def outstanding(root, store, project):
                                     (job["job_id"],)).fetchone()
         lookup=json.loads(record[0]) if record else {}
         last=lookup.get("status") if lookup.get("scope")==scope else None
-        if job["kind"] in BOUND_RECEIPTS or last=="receipt":
+        if job["kind"] in GPU and job["payload"].get("provider") == "aliyun":
+            from .cloud_jobs import image_receipt
+            recovered = bool(image_receipt(store, job) or (last == "located" and job["prompt_id"]))
+        elif job["kind"] in BOUND_RECEIPTS or last=="receipt":
             recovered=local_receipt(root,store,job)
         else:
             recovered=last=="located" and job["state"]=="queued" and bool(job["prompt_id"])
@@ -183,7 +186,7 @@ def local_receipt(root,store,job):
         return False
 
 
-def reconcile(root, store, settings, project, data):
+def reconcile(root, store, settings, project, data, *, cloud_provider=None):
     if (set(data)!={"project_id","job_id","attempt","scope"} or data["project_id"]!=project
             or type(data["attempt"]) is not int):
         raise AgentError("请指定当前项目、任务和准确的尝试次数。")
@@ -197,7 +200,45 @@ def reconcile(root, store, settings, project, data):
     jid=task["job_id"]
     job=store.get(jid)
     folder=_folder(root,job)
-    if job["kind"] in GPU:
+    if job["kind"] in GPU and job["payload"].get("provider") == "aliyun":
+        from .bailian import failure_detail
+        from .cloud_jobs import check_binding, image_receipt, query_original, record_receipt
+        from .generation import project_generation
+        from .util import UnknownSubmission
+        if cloud_provider is None:
+            raise AgentError("百炼任务需按原服务核对，未向 ComfyUI 查询或重发。")
+        check_binding(job, project, cloud_provider)
+        if (root / "data" / "gui" / "projects" / (project + ".json")).is_file():
+            spec = project_generation(root, project)
+            if spec.production_mode != "cloud" or job["payload"].get("generation_spec") != spec.model_dump():
+                raise AgentError("百炼任务与原项目制作规格不一致，未查询或重发。")
+        if image_receipt(store, job):
+            result.update(status="receipt", message="已找到本次百炼图片回执，继续制作将补取原图。")
+        elif job["prompt_id"]:
+            try:
+                receipt = query_original(cloud_provider, job)
+            except UnknownSubmission as exc:
+                result.update(message=str(exc))
+            else:
+                if receipt["state"] == "failed":
+                    result.update(status="failed", message=f"百炼原任务确认失败{failure_detail(receipt)}，未重新提交。")
+                    store.update(jid, "failed", error=result["message"])
+                elif receipt.get("disputed"):
+                    if record_receipt(store, job, receipt)["pending_review"]:
+                        result.update(message="百炼回片已单独保存，规格不符，请核对原任务和费用。")
+                    else:
+                        result.update(status="located", prompt_id=job["prompt_id"],
+                                      message="百炼已生成视频，规格不符。继续制作仅取回原片待核。")
+                else:
+                    if receipt["state"] == "succeeded":
+                        record_receipt(store, job, receipt)
+                    else:
+                        store.update(jid, receipt["state"])
+                    result.update(status="located", prompt_id=job["prompt_id"],
+                                  message="已核实原百炼任务，继续制作将按原编号查询并校验输出。")
+    elif job["kind"] in GPU:
+        from .generation import require_local_project
+        require_local_project(root, project)
         audit=read_json(folder/"submission.json") if (folder/"submission.json").is_file() else None
         if job["payload"].get("service",settings.comfyui.base_url)!=settings.comfyui.base_url:
             raise AgentError("原任务使用的 ComfyUI 服务已改变，请恢复原地址后核对。")

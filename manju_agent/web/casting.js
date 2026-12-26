@@ -14,6 +14,15 @@ function castingScope(c,kind,outfitId=""){
   return {project_id:state.project_id,casting_scope:state.casting_scope,character_id:c.character_id,
     kind,outfit_id:kind==="outfit"?outfitId:""};
 }
+function castingRoute(lock){
+  const cloud=state.project?.production_mode==="cloud";
+  const model=cloud?(state.project.image_model||"项目图片模型"):(lock?"Qwen":"Z-Image");
+  return {
+    option:lock?["reference",model+" · 自动引用已确认身份"]:["text",model+" · 创建初始身份"],
+    note:lock?`使用 ${model} 引用已确认身份 v${lock.reference.version}。生成后请核对人物与服装。`:
+      `先用 ${model} 生成初始人物，再确认一张脸。服装变化将在这张脸上编辑。`
+  };
+}
 function roleCandidates(c,kind,outfitId,lock){
   return (state.library||[]).filter(item=>{
     const source=item.casting_origin;
@@ -26,7 +35,7 @@ function roleCandidates(c,kind,outfitId,lock){
       face.version===lock.reference.version&&face.sha256===lock.sha256;
   }).sort((a,b)=>b.created-a.created);
 }
-function renderPortraitChoices(content,c,draft,lock){
+function renderPortraitChoices(content,c,draft,lock,checkRequired){
   const scope=castingScope(c,draft.kind,draft.outfitId);
   const task=(state.casting_tasks||[]).find(t=>t.character_id===c.character_id&&t.outfit_id===scope.outfit_id);
   const group=state.visual_identities.find(i=>i.visual_identity_id===c.visual_identity_id);
@@ -49,7 +58,7 @@ function renderPortraitChoices(content,c,draft,lock){
     if(!await perform("generate-look",{...scope,regenerate:true},"已请求生成一张定妆候选"))generate.disabled=false;
   });
   const upload=button("上传参考并选用",()=>uploadPortrait({...scope,include_outfit:include.checked}));
-  generate.disabled=state.busy||(draft.kind==="outfit"&&(!lock||!target));
+  generate.disabled=state.busy||checkRequired||(draft.kind==="outfit"&&(!lock||!target));
   upload.disabled=state.busy||(draft.kind==="outfit"&&!target);
   actions.append(generate,upload);content.append(actions);
   const grid=el("div",undefined,"casting-candidates portrait-options");
@@ -93,6 +102,27 @@ function castingField(parent, label, value, multiline=false) {
   input.value=value||""; if(multiline){input.rows=4;input.maxLength=6000;}
   field.append(el("span",label),input); parent.append(field); return input;
 }
+function renderOutfit(detail,c,outfit,selected){
+  const lock=outfit.reference_lock;
+  detail.append(el("h3",outfit.description));
+  if(selected){
+    const scope=castingScope(c,"outfit",outfit.outfit_id);
+    const field=castingField(detail,"服装状态（如 干燥 / 湿透）",outfit.state);
+    field.maxLength=1000;
+    const confirm=button("确认所选服装版本与状态",()=>perform("confirm-outfit",{
+      ...scope,state:field.value,reference:asRef(selected,outfit.outfit_id)
+    },"服装版本与状态已确认"));
+    confirm.disabled=state.busy;
+    detail.append(confirm);
+  }else{
+    detail.append(el("p","服装状态 · "+(outfit.state||"未指定"),"outfit-state"));
+  }
+  detail.append(el("p",lock?`已锁定 v${lock.reference.version}`:"服装版本待确认","casting-status"));
+  if(lock){
+    const item=libraryItem(refKey(lock.reference));
+    if(item)detail.append(libraryPreview(item,"quality-reference",outfit.description));
+  }
+}
 function castingAction(label, action, data, primary=false) {
   const b=button(label,()=>perform(action,data,"角色设定已保存"),primary?"primary":"secondary");
   b.disabled=state.busy; return b;
@@ -114,16 +144,14 @@ function uploadPortrait(scope){
   };
   input.click();
 }
-function buildCasting() {
+function buildCasting(checkRequired=false) {
   const body=$("section-body");
-  $("section-title").textContent="角色定妆";
-  $("section-description").textContent=state.production_strategy==="autonomous"?"Agent 按人物定妆并锁定，所有出场镜头自动引用；你也可以在这里调整基准。":"每个人物定妆一次，所有出场镜头自动引用；换装时再确认服装状态。";
   $("section-actions").append(button("参考素材库",async()=>{
     librarySelected="";libraryMode=true;sectionKey="";
     try{await refresh();}catch(ex){libraryMode=false;error(ex.message);}
   }));
   const generate=button("生成整集关键帧",()=>start("keyframes",{},true),"primary");
-  generate.disabled=state.busy||!state.casting_ready;$("section-actions").append(generate);
+  generate.disabled=state.busy||checkRequired||!state.casting_ready;$("section-actions").append(generate);
   if(!state.characters.some(c=>c.character_id===sectionCharacter))sectionCharacter=state.casting_tasks?.[0]?.character_id||state.characters[0]?.character_id||"";
   const c=state.characters.find(c=>c.character_id===sectionCharacter);if(!c)return;
   const identity=state.visual_identities.find(i=>i.visual_identity_id===c.visual_identity_id);
@@ -149,7 +177,7 @@ function buildCasting() {
   if(state.casting_tasks?.length&&state.production_strategy!=="autonomous")renderCastingQueue(content,c.character_id);
   content.append(el("h2",c.name+" · 定妆确认"),el("p",c.appearance,"muted"));
   const lock=identity?.reference_lock, adopted=lock?libraryItem(refKey(lock.reference)):null;
-  if(adopted){content.append(libraryPreview(adopted,"casting-portrait",`${c.name}已确认身份`),el("p",`${lock.actor==="agent"?"Agent 检查后锁定":"用户确认锁定"} ${adopted.asset_id} v${adopted.version} · ${lock.sha256.slice(0,12)}`,"casting-status"));}
+  if(adopted){content.append(libraryPreview(adopted,"casting-portrait",`${c.name}已确认身份`),el("p",`${lock.actor==="agent"?"自动导演检查后锁定":"用户确认锁定"} · 身份 v${adopted.version}`,"casting-status"));}
   else content.append(el("p",state.production_strategy==="autonomous"?"身份待定妆。一键制作会生成少量候选，检查后锁定；已有用户基准会优先保留。":"身份尚未确认。上传或生成一张候选，比较后明确锁定。","casting-status"));
   const members=state.characters.filter(x=>x.visual_identity_id===c.visual_identity_id);
   if(lock&&members.length>1)content.append(el("p",`共用同一张已确认的脸：${members.map(x=>x.name).join("、")}。服装和湿透状态分别生成，身份保持引用此版本。`,"detail-note"));
@@ -160,12 +188,23 @@ function buildCasting() {
     const pick=choice(c.outfits.map(o=>[o.outfit_id,o.description+" · "+o.state]),"服装与状态");
     pick.value=draft.outfitId;pick.onchange=()=>{draft.outfitId=pick.value;draft.selected="";sectionKey="";renderSection();};content.append(pick);
   }
-  const selected=renderPortraitChoices(content,c,draft,lock);
+  const selected=renderPortraitChoices(content,c,draft,lock,checkRequired);
   if(state.casting_errors?.length){const issues=el("details");issues.open=!state.casting_ready;issues.append(el("summary","制作前检查 · "+state.casting_errors.length+" 项待处理"));for(const message of state.casting_errors)issues.append(el("p",message,"detail-note"));content.append(issues);}
-  else content.append(el("p",state.production_strategy==="autonomous"?"角色参考已就绪。Agent 继续逐镜检查，并在交付前检查整集；参考参与生成不保证完全不漂移。":"角色参考已就绪。生成参考能够提高控制能力，仍须集中验收整集画面。","detail-note"));
+  else content.append(el("p",state.production_strategy==="autonomous"?"角色参考已就绪。自动导演会逐镜检查，并在交付前检查整集。使用参考后画面仍可能发生偏差。":"角色参考已就绪。生成参考能够提高控制能力，仍须集中验收整集画面。","detail-note"));
   const appearances=el("div",undefined,"appearance-links");content.append(el("h3","自动引用本人物的出场镜头"));for(const s of characterShots(c))appearances.append(button(`镜头 ${s.index}`,async()=>{await selectShot(s.index-1);await changeView("storyboard");}));content.append(appearances);layout.append(roster,content);body.append(layout);
-  const detail=detailHeading("身份与服装版本",`剧情角色 ${c.character_id}`);
-  facts(detail,[["视觉身份",c.visual_identity_id],["共享角色",state.characters.filter(x=>x.visual_identity_id===c.visual_identity_id).map(x=>x.name).join("、")],["身份版本",lock?`${lock.reference.asset_id} v${lock.reference.version}`:"尚未确认"]]);
+  const detail=detailHeading("身份与服装版本",c.name);
+  facts(detail,[["共享角色",members.map(x=>x.name).join("、")],["身份版本",lock?`v${lock.reference.version}`:"尚未确认"]]);
+  const versions=el("details",undefined,"casting-versions");
+  versions.append(el("summary","查看版本标识"),el("p",`角色 ${c.character_id} · 视觉身份 ${c.visual_identity_id}`,"detail-note"));
+  const record=(label,ref)=>versions.append(el("p",label+(ref?` · ${ref.asset_id} v${ref.version}`:""),"detail-note"));
+  if(lock){
+    record("身份",lock.reference);
+    if(lock.sha256)versions.append(el("p","SHA-256 · "+lock.sha256,"detail-note"));
+  }
+  for(const item of identity?.supplemental||[])record("补充参考",item.reference);
+  for(const outfit of c.outfits)record(outfit.description+" · "+outfit.outfit_id,outfit.reference_lock?.reference);
+  if(selected)record("所选候选",selected);
+  detail.append(versions);
   const allowed=state.visual_identities.filter(i=>i.visual_identity_id!==c.visual_identity_id&&
     !c.forbidden_identities?.includes(i.visual_identity_id)&&state.characters.some(x=>x.visual_identity_id===i.visual_identity_id));
   const sharing=el("details",undefined,"casting-generator");
@@ -180,7 +219,7 @@ function buildCasting() {
   detail.append(el("h3","确认所选图片"));
   if(selected){
     const reference={...castingScope(c,"character"),reference:asRef(selected,c.character_id)};
-    detail.append(el("p",`${selected.asset_id} v${selected.version}`));
+    detail.append(el("p",`${selected.kind==="character"?"身份":"服装"}候选 v${selected.version}`));
     if(selected.kind==="character"){
       const current=lock&&refKey(lock.reference)===refKey(selected);
       const confirm=castingAction(current?"此身份版本已确认 · 全部镜头共用":"确认此人物身份 · 全部镜头共用","confirm-identity",reference,true);
@@ -190,19 +229,23 @@ function buildCasting() {
     if(selected.kind==="character")detail.append(castingAction("补充半身 / 全身参考（可选）","supplement-identity",reference));
   }
   else detail.append(el("p","在候选图下直接选用，或点开版本查看更多操作。","muted"));
-  if(identity?.supplemental?.length){detail.append(el("p","补充参考："+identity.supplemental.map(l=>`${l.reference.asset_id} v${l.reference.version}`).join("、")),castingAction("移除可选补充视图","clear-supplement",{character_id:c.character_id}));}
+  if(identity?.supplemental?.length){detail.append(el("p",`补充参考 · ${identity.supplemental.length} 张`),castingAction("移除可选补充视图","clear-supplement",{character_id:c.character_id}));}
   detail.append(el("p","每个关键帧最多输入 3 张参考。通过身份和服装审核的单人定妆图可同时用于脸和服装。审核时仍分别对照原始身份图和服装图。","detail-note"));
-  for(const outfit of c.outfits){detail.append(el("h3",outfit.outfit_id),el("p",outfit.description));const stateInput=castingField(detail,"服装状态（如 干燥 / 湿透）",outfit.state);const ol=outfit.reference_lock;detail.append(el("p",ol?`已锁定 ${ol.reference.asset_id} v${ol.reference.version}`:"服装版本待确认","casting-status"));if(ol){const oi=libraryItem(refKey(ol.reference));if(oi)detail.append(libraryPreview(oi,"quality-reference",outfit.description));}
-    if(selected?.kind==="outfit"&&draft.outfitId===outfit.outfit_id){const b=button("确认所选服装版本与状态",()=>perform("confirm-outfit",{...castingScope(c,"outfit",outfit.outfit_id),state:stateInput.value,reference:asRef(selected,outfit.outfit_id)}));b.disabled=state.busy;detail.append(b);}}
+  if(c.outfits.length&&selected?.kind!=="outfit")detail.append(el("p","如需修改服装状态，请在对应的服装候选下点击「查看版本与更多操作」。","detail-note"));
+  for(const outfit of c.outfits){
+    const candidate=selected?.kind==="outfit"&&draft.outfitId===outfit.outfit_id?selected:null;
+    renderOutfit(detail,c,outfit,candidate);
+  }
   const newOutfit=el("details",undefined,"casting-generator");newOutfit.append(el("summary","新增服装 / 状态版本"));const outfitId=castingField(newOutfit,"服装 ID","");const outfitDescription=castingField(newOutfit,"服装说明","");const outfitState=castingField(newOutfit,"服装状态","");const addOutfit=button("添加待确认服装",()=>perform("add-outfit",{character_id:c.character_id,outfit_id:outfitId.value.trim(),description:outfitDescription.value.trim(),state:outfitState.value.trim()},"服装已添加，请选择图片确认版本"));addOutfit.disabled=state.busy;newOutfit.append(addOutfit);detail.append(newOutfit);
-  const generator=el("details",undefined,"casting-generator");generator.append(el("summary",lock?"基于已确认人物生成服装 / 状态候选":"生成一张身份候选"),el("p",lock?`自动用 Qwen 引用 ${lock.reference.asset_id} v${lock.reference.version}，只改变所需服装/状态。结果仍需比较确认。`:"先用 Z-Image 生成初始人物，再确认一张脸。服装变化将在这张脸上编辑。","detail-note"));
+  const route=castingRoute(lock);
+  const generator=el("details",undefined,"casting-generator");generator.append(el("summary",lock?"基于已确认人物生成服装 / 状态候选":"生成一张身份候选"),el("p",route.note,"detail-note"));
   draft.prompts||={};const prompt=castingField(generator,"定妆提示词",draft.prompts[draft.kind]||castingPrompt(c,draft.kind),true);prompt.oninput=()=>draft.prompts[draft.kind]=prompt.value;
   const seed=castingField(generator,"随机种子（修改后生成新候选）",String(draft.seed));seed.type="number";seed.min="0";seed.max="9007199254740991";seed.oninput=()=>draft.seed=Number(seed.value);
-  const route=choice(lock?[["reference","Qwen · 自动引用已确认身份"]]:[["text","Z-Image · 创建初始身份"]],"候选生成路线");generator.append(route);
+  generator.append(choice([route.option],"候选生成路线"));
   let outfitChoice;if(draft.kind==="outfit"){const label=el("label",undefined,"setting-field");outfitChoice=choice(c.outfits.map(o=>[o.outfit_id,o.outfit_id+" · "+(o.state||o.description)]),"选择要生成的服装状态");outfitChoice.value=draft.outfitId;outfitChoice.onchange=()=>draft.outfitId=outfitChoice.value;label.append(el("span","生成哪个服装状态"),outfitChoice);generator.append(label);}
   const retryFailed=el("input"),retryLabel=el("label",undefined,"check");
   retryFailed.type="checkbox";retryLabel.append(retryFailed,el("span","修复错误后重试失败任务"));generator.append(retryLabel);
-  const create=button(lock?"生成同人物变化候选":"生成初始人物候选",()=>{perform("generate-look",{...castingScope(c,draft.kind,outfitChoice?.value),prompt:prompt.value,seed:Number(seed.value),reference:lock?.reference||null,retry_failed:retryFailed.checked});});create.disabled=state.busy||(draft.kind==="outfit"&&(!lock||!c.outfits.length));generator.append(create);if(draft.kind==="outfit"&&!lock)generator.append(el("p","先确认人物身份，再生成服装状态，避免另外造出一张脸。","detail-note"));detail.append(generator);
+  const create=button(lock?"生成同人物变化候选":"生成初始人物候选",()=>{perform("generate-look",{...castingScope(c,draft.kind,outfitChoice?.value),prompt:prompt.value,seed:Number(seed.value),reference:lock?.reference||null,retry_failed:retryFailed.checked});});create.disabled=state.busy||checkRequired||(draft.kind==="outfit"&&(!lock||!c.outfits.length));generator.append(create);if(draft.kind==="outfit"&&!lock)generator.append(el("p","先确认人物身份，再生成服装状态，避免另外造出一张脸。","detail-note"));detail.append(generator);
   for(const input of detail.querySelectorAll("input,textarea,select"))input.disabled=state.busy;
 }
 

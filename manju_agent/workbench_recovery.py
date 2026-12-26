@@ -59,7 +59,9 @@ def tasks(root, store, project, plan, data):
             rows.append(row)
 
     for request in reconciliation.outstanding(root,store,pid):
-        if request.get("recovered"):
+        if request.get("stage") == "upscale" and project.production_mode == "cloud" and data.get("output"):
+            add("recovery", "inspect", "本地放大尚未完成。请回到成片页再次点击本地放大，按原任务恢复。", **request)
+        elif request.get("recovered"):
             add("recovery","resume-original","已找到原提交依据。继续制作时复核原任务，不会重新发送该请求。",**request)
         else:
             add("unknown","reconcile-job","先查询本次提交与本地回执，不重新派发。",**request)

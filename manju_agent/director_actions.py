@@ -147,13 +147,6 @@ def correction_prompt(plan,shot,base,choice,verdict,*,legacy=False,focus=(),comb
 
 def video_correction(payload, recipe, *, legacy=False, guidance=""):
     """Recompile only the visual section. Preserve timing, references and sound fields."""
-    from .h3 import BASE_FIELDS, REF_FIELDS, assemble
-    keys = REF_FIELDS if payload["mode"] == "ref2va" else BASE_FIELDS
-    parts = re.split(r"(?:^|\n\n)("+"|".join(keys)+r"): ", payload["prompt"])
-    if len(parts) != 1 + 2 * len(keys) or tuple(parts[1::2]) != keys:
-        fail("director_h3_structure","原提示词结构无法安全修正")
-    fields = dict(zip(parts[1::2], parts[2::2]))
-    key = "detailed_description" if payload["mode"] == "ref2va" else "integrated_multimodal_description"
     if legacy:
         instruction = "Keep the original reference identity, clothing and props throughout; complete the same action with smaller, restrained motion and a stable camera."
     else:
@@ -168,6 +161,15 @@ def video_correction(payload, recipe, *, legacy=False, guidance=""):
             "restore_geometry": "Stabilize anatomy and object geometry across frames. Keep joint articulation, hand contact, perspective and silhouette continuous without warping.",
         }
         instruction = " ".join(instructions[r] for r in (recipe if isinstance(recipe,list) else [recipe]))
+    if payload.get("provider") == "aliyun":
+        return "\n".join(filter(None, [payload["prompt"], instruction, guidance]))
+    from .h3 import BASE_FIELDS, REF_FIELDS, assemble
+    keys = REF_FIELDS if payload["mode"] == "ref2va" else BASE_FIELDS
+    parts = re.split(r"(?:^|\n\n)("+"|".join(keys)+r"): ", payload["prompt"])
+    if len(parts) != 1 + 2 * len(keys) or tuple(parts[1::2]) != keys:
+        fail("director_h3_structure","原提示词结构无法安全修正")
+    fields = dict(zip(parts[1::2], parts[2::2]))
+    key = "detailed_description" if payload["mode"] == "ref2va" else "integrated_multimodal_description"
     if guidance and assemble(payload["mode"],payload["duration"],fields,payload["references"]) != payload["prompt"]:
         fail("director_h3_structure", "原视频首尾定位或字段结构已改变，不能直接修正")
     fields[key] += " " + instruction + guidance

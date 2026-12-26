@@ -29,6 +29,17 @@ test('seek boundaries, endpoint, negative and overflowing positions resolve cons
   assert.equal(T.locate(items,NaN).time,0);
   assert.equal(T.locate([],1),null);
 });
+test('only explicit shot jumps tolerate a player rounding back across a fractional cut',()=>{
+  const {items}=T.layout([3.583333,3.583333,.012].map(clip_duration=>({clip_duration})));
+  assert.equal(T.shotSeekTime(items[0]),0);
+  for(const row of items.slice(1)){
+    const jump=T.shotSeekTime(row);
+    assert.ok(jump>row.start&&jump<row.end);
+    assert.equal(T.locate(items,Math.floor(jump*1000)/1000).index,row.index);
+    assert.equal(T.locate(items,row.start-.0001).index,row.index-1);
+    assert.equal(T.locate(items,row.start).index,row.index);
+  }
+});
 test('ruler keeps fractional endpoint and bounds mark count for long timelines',()=>{
   const ticks=T.ticks(10.15,48);
   assert.equal(ticks.at(-1).time,10.15);

@@ -3,6 +3,7 @@ import time
 
 from .character_lock import enable
 from .director_budget import Budget, check_episode_jobs
+from .generation import project_generation
 from .models import AutonomySettings
 from .util import AgentError, canonical, digest
 
@@ -19,6 +20,7 @@ def quote(store, settings, plan, *, static_only, reviews=None):
     limits = {**snapshot["limits"], "max_jobs": budget.job_limit(settings)}
     caps = {k: limits[k] for k in ADJUSTABLE}
     estimate = check_episode_jobs(store, settings, plan, static_only=static_only,
+                                  cloud=project_generation(store.path.parent.parent, plan.project_id).production_mode == "cloud",
                                   max_jobs=caps["max_jobs"], funding=snapshot, enforce=False)
     grants = budget.grants()
     progress = store.db.execute("SELECT count(*),max(updated) FROM jobs WHERE project_id=?",

@@ -11,7 +11,7 @@ NONCRITICAL = {"distortion", "motion_drift"}
 def fallback_severity(verdict):
     """An available file may be used for playback without a positive visual verdict."""
     issues = verdict.get("issues", [])
-    if (any(i["code"] in HARD_CODES - {"unclear","other"} for i in issues)
+    if (verdict.get("unexpected_overlay") or any(i["code"] in HARD_CODES - {"unclear","other"} for i in issues)
             or False in (verdict.get("identity_passed"),verdict.get("state_passed"),verdict.get("style_passed"))
             or any(c.get("status") in {"fail","rework"} for c in verdict.get("checks",[]))):
         return "critical"

@@ -54,6 +54,12 @@ class ReviewInputs:
         return digest([VERSION, self.scopes["material"], self.scopes["delivery"] if stage=="export" else None])
 
     def manifest(self, plan, report):
+        if report.get("generation_spec", {}).get("production_mode") == "cloud":
+            from .generation import CloudOptions, project_generation
+            spec = project_generation(self.root, plan.project_id)
+            if spec.model_dump() != report["generation_spec"]:
+                raise AgentError("项目制作规格已改变，请核对原项目。")
+            return spec.route(CloudOptions.load(self.root)), []
         active = frozenset(routes.required(plan,self.settings,static_only=report.get("motion_mode")=="static_comic_camera"))
         if active not in self._routes:
             self._routes[active] = workflows(self.root,self.settings,active,self._workflow)

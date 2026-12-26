@@ -3,6 +3,7 @@
 !.env.example
 /config.json
 /config.local.json
+/cloud_models.json
 
 # Runtime data and user/generated assets.
 /data/

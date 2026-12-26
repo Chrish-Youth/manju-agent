@@ -5,10 +5,12 @@ import json
 import os
 import time
 import threading
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+import requests
 
 from .media import artifact
 from .models import AliyunSettings, DEFAULT_PLANNING_MAX_TOKENS, Plan
@@ -16,6 +18,32 @@ from .util import AgentError, UnknownSubmission, read_json, safe_error, write_js
 
 
 _cosy_constructor_lock = threading.Lock()
+
+
+class _CloudSession(requests.Session):
+    """每次 SDK 调用独占一个会话。断线时服务端可能已受理，禁止自动重发。"""
+
+    def __init__(self, base):
+        super().__init__()
+        self.trust_env = False
+        self.endpoint = base + "/services/aigc/multimodal-generation/generation"
+        self.sent = False
+
+    def post(self, url, **kwargs):
+        if self.sent:
+            raise UnknownSubmission("已向百炼提交过本次请求，禁止自动重发。")
+        if url != self.endpoint:
+            raise AgentError("百炼 SDK 请求地址不匹配，未发送请求。")
+        self.sent = True
+        try:
+            response = super().post(url, allow_redirects=False, **kwargs)
+        except requests.RequestException:
+            # DashScope 1.27.7 在会话外层捕获 ConnectionError 并重试一次。
+            raise UnknownSubmission("百炼请求中断，结果未知，请先核对原请求。") from None
+        if 300 <= response.status_code < 400:
+            response.close()
+            raise UnknownSubmission("百炼返回重定向，已停止跟随，请核对原请求。")
+        return response
 
 
 def _known_rejection(status):
@@ -97,6 +125,8 @@ class AliyunClient:
         self.settings = settings
         self._call = call
         self.transport = transport
+        self.cloud_mode = False
+        self.before_tts_send = None
 
     def http_base(self):
         url = urlsplit(self.settings.base_url)
@@ -143,7 +173,7 @@ class AliyunClient:
         # A job owns its request marker, budget and recovery. Retrying inside the
         # SDK wrapper could submit twice before the job even sees the first loss.
         from .validation_budget import SCOPE
-        bound = SCOPE.get() is not None or getattr(self, "before_planning_send", None) is not None
+        bound = self.cloud_mode or SCOPE.get() is not None or getattr(self, "before_planning_send", None) is not None
         attempts = 3 if "messages" in kwargs and not bound and not getattr(self, "validation_mode", False) else 1
         for number in range(attempts):
             try:
@@ -161,10 +191,19 @@ class AliyunClient:
             call = MultiModalConversation.call
         else:
             call = self._call
+        base = self.http_base()
+        if self.cloud_mode:
+            from .cloud_auth import validate_credentials
+            from .models import Settings
+            base = validate_credentials(Settings(aliyun=self.settings)) + "/api/v1"
         try:
-            response = call(api_key=os.environ.get(self.settings.api_key_env), base_address=self.http_base(), request_timeout=self.settings.timeout_seconds, stream=stream, **kwargs)
-            if stream and not isinstance(response, dict):
-                return self.collect_stream(response, kwargs.get("model"))
+            with (_CloudSession(base) if self.cloud_mode and self._call is None else nullcontext()) as session:
+                if session is not None:
+                    kwargs["session"] = session
+                response = call(api_key=os.environ.get(self.settings.api_key_env), base_address=base,
+                                request_timeout=self.settings.timeout_seconds, stream=stream, **kwargs)
+                if stream and not isinstance(response, dict):
+                    return self.collect_stream(response, kwargs.get("model"))
         except AgentError:
             raise
         except Exception as exc:
@@ -172,6 +211,8 @@ class AliyunClient:
             if not isinstance(exc,(OSError,httpx.TransportError)) and not any(
                     token in type(exc).__name__.lower() for token in ("timeout","connection","disconnect","chunked","protocolerror")):
                 error.problem["code"]="aliyun_non_transport"
+            if self.cloud_mode:
+                raise error from None
             raise error from exc
         return self.check_response(response, kwargs.get("model"))
 
@@ -180,10 +221,14 @@ class AliyunClient:
         if status != 200:
             if not _known_rejection(status):
                 raise UnknownSubmission(f"百炼 HTTP {status if isinstance(status, int) else '状态缺失'}；结果未知")
-            raise AgentError(f"百炼请求失败，HTTP {status}，错误码 {response.get('code', 'unknown')}",
+            code, request_id = response.get("code"), response.get("request_id")
+            if self.cloud_mode:
+                code = safe_error(RuntimeError(code)) if code else None
+                request_id = safe_error(RuntimeError(request_id)) if request_id else None
+            raise AgentError(f"百炼请求失败，HTTP {status}，错误码 {code or 'unknown'}",
                              code="aliyun_request_rejected", category="external_service",
-                             evidence={"http_status": status, "provider_code": response.get("code"),
-                                       "request_id": response.get("request_id"), "model": model,
+                             evidence={"http_status": status, "provider_code": code,
+                                       "request_id": request_id, "model": model,
                                        "provider_message": safe_error(RuntimeError(response.get("message") or ""))})
         return response
 
@@ -432,6 +477,30 @@ project_id 必须为 {project_id}，aspect_ratio 必须为 {aspect}。
             write_json(directory / "plan.json", plan.model_dump())
         return plan
 
+    @contextmanager
+    def _audio_response(self, url):
+        if not self.cloud_mode:
+            with httpx.Client(timeout=120, follow_redirects=True, transport=self.transport) as client:
+                with client.stream("GET", url) as response:
+                    yield response
+            return
+        # 直接使用传输层。签名下载地址不进 HTTP 客户端日志，也不携带百炼密钥。
+        from .bailian import _https
+        request = httpx.Request("GET", _https(url, oss=True),
+                                extensions={"timeout": httpx.Timeout(120, connect=10).as_dict()})
+        try:
+            with (nullcontext(self.transport) if self.transport is not None else
+                  httpx.HTTPTransport(trust_env=False, retries=0)) as transport:
+                response = transport.handle_request(request)
+                try:
+                    if response.status_code not in (200, 401, 403, 404, 410):
+                        raise AgentError("配音下载未成功，请从原回执恢复下载。")
+                    yield response
+                finally:
+                    response.close()
+        except httpx.HTTPError:
+            raise httpx.TransportError("配音下载中断，请从原回执恢复下载。") from None
+
     def synthesize(self, text: str, voice: str, instructions: str, directory: Path):
         self.ready("tts")
         if not voice:
@@ -442,6 +511,8 @@ project_id 必须为 {project_id}，aspect_ratio 必须为 {aspect}。
         manifest = directory / "provider-result.json"
         raw = directory / "raw-audio.bin"
         if not manifest.exists():
+            if self.before_tts_send:
+                self.before_tts_send()
             response = self.call(model=self.settings.tts_model, text=text, voice=voice, language_type="Chinese", instructions=instructions, optimize_instructions=False)
             audio = response.get("output", {}).get("audio")
             if not audio or not (audio.get("url") or audio.get("data")):
@@ -455,18 +526,18 @@ project_id 必须为 {project_id}，aspect_ratio 必须为 {aspect}。
             if data.get("audio_data"):
                 tmp.write_bytes(base64.b64decode(data["audio_data"], validate=True))
             elif data.get("audio_url"):
-                with httpx.Client(timeout=120, follow_redirects=True, transport=self.transport) as client:
-                    with client.stream("GET", data["audio_url"]) as response:
-                        if response.status_code in (401, 403, 404, 410):
-                            raise UnknownSubmission("已生成音频的下载链接失效；需 --retry-unknown 重新合成")
+                with self._audio_response(data["audio_url"]) as response:
+                    if response.status_code in (401, 403, 404, 410):
+                        raise UnknownSubmission("已生成音频的下载链接失效；需 --retry-unknown 重新合成")
+                    if not self.cloud_mode:
                         response.raise_for_status()
-                        count = 0
-                        with tmp.open("wb") as f:
-                            for chunk in response.iter_bytes():
-                                count += len(chunk)
-                                if count > 256 * 1024**2:
-                                    raise AgentError("单段配音超过 256MB 限制")
-                                f.write(chunk)
+                    count = 0
+                    with tmp.open("wb") as f:
+                        for chunk in response.iter_bytes():
+                            count += len(chunk)
+                            if count > 256 * 1024**2:
+                                raise AgentError("单段配音超过 256MB 限制")
+                            f.write(chunk)
             else:
                 raise UnknownSubmission("配音响应已存在，但下载信息不可恢复")
             if tmp.stat().st_size == 0:
@@ -499,6 +570,9 @@ project_id 必须为 {project_id}，aspect_ratio 必须为 {aspect}。
                 synthesizer = SpeechSynthesizer(model=self.settings.tts_model, voice=voice, format=AudioFormat.WAV_24000HZ_MONO_16BIT, url=self.websocket_base())
             finally:
                 dashscope.api_key = previous_key
+        # Keep cancellation outside the SDK exception handler. Nothing was sent.
+        if self.before_tts_send:
+            self.before_tts_send()
         try:
             audio = synthesizer.call(text, timeout_millis=self.settings.timeout_seconds * 1000)
         except Exception as exc:

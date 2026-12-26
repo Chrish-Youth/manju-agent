@@ -4,7 +4,7 @@ const sectionViews=["projects","characters","voice","settings","review"];
 let sectionKey="", sectionProject="", sectionCharacter="", sectionLine="", settingsDirty=false, settingsSaving=false;
 let settingsBuilt=false, settingsReportKey="", settingsDraft=null;
 const sectionTitles={projects:"你的项目",characters:"角色设定",voice:"配音工作台",settings:"制作设置"};
-const sectionDescriptions={projects:"每一个故事，都在这里继续。",characters:"查看人物设定、服装与出场镜头。",voice:"按镜头检查台词，试听每一句声音。",settings:"连接模型与本地工作流，配置会保存在这台电脑。"};
+const sectionDescriptions={projects:"项目保存在本机。选中一项查看详情，打开后再继续制作。",characters:"查看人物设定、服装与出场镜头。",voice:"按镜头检查台词，试听每一句声音。",settings:"连接模型与本地工作流，配置会保存在这台电脑。"};
 
 function detailHeading(title,subtitle=""){
   const aside=$("section-inspector");aside.replaceChildren();
@@ -17,7 +17,32 @@ function selectedRow(row,active){row.classList.toggle("selected",active);row.set
 function resetSection(){sectionKey="";settingsBuilt=false;settingsReportKey="";sectionProject="";sectionCharacter="";sectionLine="";}
 async function flushScript(){
   clearTimeout(draftTimer);if(!formDirty)return true;
-  try{await api("draft",form());formDirty=false;return true;}catch(e){error(e.message);return false;}
+  const f=form();
+  if(!validTarget(f.seconds,f)){toast("请先回到剧本页修正目标时长，当前草稿已保留在编辑器中。");return false;}
+  try{await saveScriptDraft();return !formDirty;}catch(e){error(e.message);return false;}
+}
+async function showScriptDrafts(){
+  if(state.busy||requestBusy||!await flushScript())return;
+  try{
+    const {drafts}=await api("script-drafts",{});
+    const body=recoveryPanel("script-drafts","找回剧本草稿");
+    body.append(el("p",drafts.length?"打开为独立草稿，原项目和当前未归档的剧本都会保留。":"暂无历史草稿。切换或新建项目时，未归档的剧本会自动保存在这里。","muted"));
+    for(const draft of drafts){
+      const row=el("section",undefined,"recovery-row");
+      const restore=button("打开草稿",async()=>{
+        if(restore.disabled||state.busy)return;
+        restore.disabled=true;
+        try{
+          await api("restore-draft",{id:draft.id});
+          await refresh();
+          closePanel();loadForm(state.form);selected=0;resetSection();await changeView("script");
+        }catch(e){row.append(el("p",e.message,"notice"));restore.disabled=false;}
+      });
+      row.append(el("strong",draft.name||"未命名草稿"),el("p",draft.preview),
+        el("p",new Date(draft.saved*1000).toLocaleString(),"muted"),restore);
+      body.append(row);
+    }
+  }catch(e){error(e.message);}
 }
 async function openProject(project){
   if(state.busy||!await flushScript())return;
@@ -27,21 +52,45 @@ async function newProject(){
   if(state.busy||!await flushScript())return;
   if(await perform("new")){loadForm(state.form);selected=0;inspectorKey=previewKey=stripKey="";resetSection();await changeView("script");}
 }
+function projectMode(project){
+  return project.production_mode==="cloud"?["全云端",project.video_resolution].filter(Boolean).join(" · "):"本地制作";
+}
 function buildProjects(){
   const items=state.projects,body=$("section-body");
+  const drafts=button("找回草稿",showScriptDrafts);drafts.disabled=state.busy;$("section-actions").append(drafts);
   if(!items.some(p=>p.id===sectionProject))sectionProject=items.some(p=>p.id===state.project_id)?state.project_id:items[0]?.id||"";
-  const create=button("新建漫剧",newProject,"primary");create.prepend(icon("plus"));create.disabled=state.busy;$("section-actions").append(create);
+  const create=button("新建漫剧",newProject,items.length?"secondary":"primary");create.prepend(icon("plus"));create.disabled=state.busy;$("section-actions").append(create);
   if(!items.length){emptySection("开始你的第一部漫剧","放入一个故事，再把它变成画面与声音。",newProject,"放入剧本");detailHeading("项目详情","创建项目后，制作进度与成片会显示在这里。");return;}
-  const list=el("div",undefined,"project-list");list.setAttribute("aria-label","本机项目");
+  const names=new Map();
+  for(const project of items)names.set(project.name,(names.get(project.name)||0)+1);
+  const list=el("div",undefined,"project-list");list.setAttribute("role","group");list.setAttribute("aria-label","本机项目");
   for(const project of items){
-    const row=button("",()=>{sectionProject=project.id;sectionKey="";renderSection();},"workspace-project");selectedRow(row,project.id===sectionProject);
-    const art=el("span",undefined,"project-art");if(project.id===state.project_id&&state.shots.find(s=>s.image)){const image=el("img");image.src=state.shots.find(s=>s.image).image;image.alt="";art.append(image);}else art.append(icon("clap"));
-    const content=el("span",undefined,"project-info");content.append(el("strong",project.name),el("span",`${project.seconds} 秒 · ${project.aspect}`),el("small",project.id===state.project_id?"当前打开的项目":"保存在本机"));
+    const current=project.id===state.project_id;
+    const row=button("",()=>{
+      if(sectionProject===project.id)return;
+      sectionProject=project.id;sectionKey="";renderSection();
+      body.querySelector(".workspace-project.selected")?.focus();
+    },"workspace-project");
+    selectedRow(row,project.id===sectionProject);
+    const art=el("span",undefined,"project-art"),cover=current&&state.shots.find(s=>s.image);
+    if(cover){const image=el("img");image.src=cover.image;image.alt="";art.append(image);}else art.append(icon("clap"));
+    const content=el("span",undefined,"project-info"),title=el("strong",project.name);
+    if(current){
+      row.classList.add("is-current");row.setAttribute("aria-current","true");
+      title.append(" ",el("span","当前打开","project-current"));
+    }
+    const spec=el("span",`${project.seconds} 秒 · ${project.aspect} · `,"project-spec");
+    spec.append(el("span",projectMode(project),"project-mode"));
+    content.append(title,spec);
+    if(names.get(project.name)>1)content.append(el("small","编号 "+project.id,"project-id"));
     row.append(art,content,el("span",project.stage,"project-stage"));list.append(row);
   }
   body.append(list);
-  const p=items.find(p=>p.id===sectionProject),detail=detailHeading("项目详情");detail.append(el("h3",p.name));
-  facts(detail,[["目标时长",p.seconds+" 秒"],["画幅",p.aspect],["制作状态",p.stage]]);
+  const p=items.find(p=>p.id===sectionProject),detail=detailHeading(p.id===state.project_id?"当前项目":"选中项目");detail.append(el("h3",p.name));
+  const fields=[["目标时长",p.seconds+" 秒"],["画幅",p.aspect],["制作模式",projectMode(p)]];
+  if(p.production_mode==="cloud"&&p.video_model)fields.push(["视频模型",p.video_model]);
+  fields.push(["制作状态",p.stage],["项目编号",p.id]);
+  facts(detail,fields);
   if(p.id===state.project_id)detail.append(el("p",`画面 ${state.image_count}/${state.shots.length} · 配音 ${state.voice_count}/${state.voice_total}`,"muted"));
   const open=button(p.id===state.project_id?"继续当前项目":"打开项目",()=>openProject(p),"primary");open.disabled=state.busy;detail.append(open);
   detail.append(el("p","项目的剧本、分镜和已生成素材会保留。","detail-note"));
@@ -49,7 +98,7 @@ function buildProjects(){
 function characterShots(character){return state.shots.filter(s=>s.characters.some(c=>c.character_id===character.character_id));}
 function buildCharacters(){
   if(libraryMode){buildLibrary();return;}
-  if(state.character_lock_enabled){buildCasting();return;}
+  if(state.character_lock_enabled){buildCasting(needsCloudCheck());return;}
   if(state.characters.length){const enable=button("启用角色版本锁定（迁移副本）",()=>perform("enable-casting",{},"已创建锁定流程副本，原分镜与成片保留"),"primary");enable.disabled=state.busy;$("section-actions").append(enable);}
   $("section-actions").append(button("参考素材库",()=>{libraryMode=true;sectionKey="";renderSection();}));
   if(!state.characters.length){emptySection("人物还未登场","先生成分镜，角色的外貌、服装和出场镜头就会出现在这里。",()=>changeView("script"),"查看剧本");detailHeading("角色详情","人物设定来自当前项目的分镜。");return;}
@@ -81,12 +130,18 @@ function buildVoice(){
     const row=el("article",undefined,"workspace-voice"+(l.line_id===sectionLine?" selected":"")),heading=el("div",undefined,"voice-heading");
     const select=button(l.speaker,()=>{sectionLine=l.line_id;sectionKey="";renderSection();},"voice-speaker");select.setAttribute("aria-label","查看"+l.speaker+"的配音详情");select.setAttribute("aria-pressed",String(l.line_id===sectionLine));heading.append(select,el("span",`镜头 ${String(l.shot_index).padStart(2,"0")}`,"muted"),el("span",l.audio?"已生成":"待制作",l.audio?"voice-ready":"muted"));row.append(heading,el("p",l.text,"voice-dialogue"));
     if(l.audio){const audio=el("audio");audio.controls=true;audio.preload="metadata";audio.src=l.audio;audio.setAttribute("aria-label",l.speaker+"的配音");audio.onplay=()=>{for(const other of body.querySelectorAll("audio"))if(other!==audio)other.pause();};row.append(audio);}else row.append(el("p","制作后可以试听这一句台词。","muted"));
+    row.onclick=event=>{
+      if(l.line_id!==sectionLine&&!event.target.closest("audio,button")&&!window.getSelection()?.toString())select.click();
+    };
     const actions=el("div",undefined,"voice-row-actions"),locate=button("查看镜头",async()=>{await selectShot(l.shot_index-1);await changeView("storyboard");});actions.append(locate);row.append(actions);list.append(row);
   }
   body.append(list);
   const line=lines.find(l=>l.line_id===sectionLine),detail=detailHeading("配音详情");detail.append(el("h3",line.speaker));
   const character=state.characters.find(c=>c.character_id===line.speaker_id);facts(detail,[["所在镜头",String(line.shot_index).padStart(2,"0")],["配音模型",state.settings.tts_model],["音色",state.settings.voices[character?.voice_id]||character?.voice_id],["状态",line.audio?"已生成，可试听":"等待制作"]]);
-  detail.append(el("p",line.text,"selected-dialogue"));const redo=button("重做这句配音",()=>start("regenerate-voice",{line_id:line.line_id},true));redo.prepend(icon("refresh"));redo.disabled=state.busy;detail.append(redo,el("p","重做只更新这句配音，随后重新合成视频。当前 CosyVoice 使用音色的默认语调。","detail-note"));
+  detail.append(el("p",line.text,"selected-dialogue"));
+  const redo=button("重做这句配音",()=>start("regenerate-voice",{line_id:line.line_id},true));
+  redo.prepend(icon("refresh"));redo.disabled=state.busy;
+  detail.append(redo,el("p","重做只更新这句配音，随后重新合成视频。当前 CosyVoice 使用音色的默认语调。","detail-note"));
 }
 function settingField(parent,label,id,value,options={}){
   const field=el("label",undefined,"setting-field"),input=el(options.multiline?"textarea":"input");input.id=id;input.value=value??"";if(!options.multiline)input.type=options.password?"password":"text";input.autocomplete="off";input.spellcheck=false;
@@ -128,34 +183,81 @@ async function saveSettings(){
   Object.assign(values,productionSettings());values.quality={...values.quality,...videoQualitySettings()};
   values.autonomy={};for(const field of ["max_model_calls","max_gpu_tasks","max_repairs_per_problem","max_repairs_per_shot","max_episode_repairs"])values.autonomy[field]=Number($("autonomy-"+field).value);
   try{
-    await api("settings",values);keyInput.value="";if(settingsDraft)settingsDraft["setting-key"]="";settingsDirty=false;await refresh();
+    await api("settings",values);keyInput.value="";if(settingsDraft)settingsDraft["setting-key"]="";settingsDirty=false;settingsReportKey="";await refresh();
     if($("setting-key")){$("setting-key").value="";$("setting-key").placeholder=state.settings.key_present?"已配置 · 留空保留原密钥":"粘贴 API 密钥";}
     if($("settings-save-note"))$("settings-save-note").textContent="设置已保存到本机";
     toast("设置已保存，下一次制作生效");
   }catch(e){error(e.message);}finally{settingsSaving=false;if(view==="settings"&&$("save-settings"))renderSettingsStatus();}
 }
+function settingsUseCloud(){
+  return state.project?.production_mode==="cloud"||$("story-cloud").checked;
+}
+async function checkSettingsEnvironment(){
+  if(settingsDirty){toast("请先保存设置，再检查环境");return;}
+  if(!settingsUseCloud())return perform("doctor");
+  await changeView("script");
+  const check=$("cloud-check");
+  if(view==="script"&&!check.hidden&&!check.disabled)check.focus();
+}
+async function checkLocalUpscale(){
+  if(settingsDirty)return toast("请先保存设置，再检查本地放大环境");
+  const check=$("upscale-check"),note=$("upscale-result");
+  if(state.busy||settingsSaving||check.disabled)return;
+  check.disabled=true;
+  note.textContent="正在核对已保存的放大工作流和 ComfyUI 节点…";
+  note.dataset.status="checking";
+  try{
+    const result=await api("upscale-check",{});
+    note.dataset.status=result.ok?"ok":"error";
+    note.textContent=result.message;
+  }catch(e){
+    note.dataset.status="error";
+    note.textContent=e.message;
+  }finally{check.disabled=state.busy;}
+}
 function renderSettingsStatus(){
+  const cloud=settingsUseCloud();
   for(const input of $("section-body").querySelectorAll("input,textarea,select"))input.disabled=state.busy||settingsSaving;
   $("save-settings").disabled=state.busy||settingsSaving;$("settings-check").disabled=state.busy||settingsSaving;
-  const key=JSON.stringify([state.busy,state.phase,state.comfy,state.report,state.settings.key_present]);if(key===settingsReportKey)return;settingsReportKey=key;
+  const key=JSON.stringify([cloud,state.busy,state.phase,state.comfy,state.report,state.settings.key_present,state.settings.comfy_url,state.settings.upscale]);if(key===settingsReportKey)return;settingsReportKey=key;
+  $("settings-check").textContent=cloud?"去剧本页检查":"检查本地环境";
   const detail=detailHeading("连接与检查");
-  facts(detail,[["ComfyUI",{connected:"已连接",disconnected:"未连接",checking:"检查中"}[state.comfy]],["API 密钥",state.settings.key_present?"已在本机配置":"尚未填写"],["环境检查",state.busy?state.phase:state.report?(state.report.ok?"检查通过":"需要处理"):"尚未检查"]]);
-  if(state.report){const report=el("details",undefined,"inline-report");report.append(el("summary","查看检查详情"),el("pre",JSON.stringify(state.report.report,null,2),"report-view"));detail.append(report);}
-  detail.append(el("p","环境检查不调用付费模型。API 权限会在实际制作时验证。","detail-note"));
+  if(cloud)detail.append(el("p","请在剧本页保存项目，再点击「检查云端环境」核对百炼权限。ComfyUI 仅用于成片本地放大。","detail-note"));
+  const local=state.report?.report?.comfyui?state.report:null;
+  const info=[["ComfyUI",{connected:"已连接",disconnected:"未连接",checking:"检查中",unchecked:"未检查"}[state.comfy]],
+    ["API 密钥",state.settings.key_present?"已在本机配置":"尚未填写"]];
+  if(!cloud)info.push(["本地检查",local?(local.ok?"检查通过":"需要处理"):"尚未检查"]);
+  facts(detail,info);
+  if(local&&!cloud){const report=el("details",undefined,"inline-report");report.append(el("summary","查看本地检查详情"),el("pre",JSON.stringify(local.report,null,2),"report-view"));detail.append(report);}
+  if(!cloud)detail.append(el("p","本地环境检查不调用付费模型。API 权限会在实际制作时验证。","detail-note"));
+  const check=button("检查本地放大环境",checkLocalUpscale);
+  check.id="upscale-check";check.disabled=state.busy;
+  const note=el("p","仅检查已保存的 SeedVR2 工作流与节点，不启动放大。","detail-note");
+  note.id="upscale-result";note.setAttribute("role","status");
+  detail.append(check,note);
 }
 function renderSection(){
   if(!state||!sectionViews.includes(view))return;
   if(view==="review"){if($("section-body").dataset.view==="settings")rememberSettingsDraft();renderHumanReview();return;}
-  $("section-title").textContent=view==="characters"&&state.character_lock_enabled&&!libraryMode?"角色定妆":sectionTitles[view];$("section-description").textContent=view==="characters"&&state.character_lock_enabled&&!libraryMode?"每个人物定妆一次，所有出场镜头自动引用；换装时再确认服装状态。":sectionDescriptions[view];
+  const casting=view==="characters"&&state.character_lock_enabled&&!libraryMode;
+  $("section-title").textContent=casting?"角色定妆":sectionTitles[view];
+  const description=casting?(state.production_strategy==="autonomous"?"自动导演按人物锁定参考，各镜头共用。":"各镜头共用已确认的身份，换装时再确认服装状态。"):sectionDescriptions[view];
+  const needsCheck=(casting||view==="voice")&&needsCloudCheck();
+  $("section-description").textContent=description+(needsCheck?" 可在右上角检查云端环境，确认费用后才会提交。":"");
   if(view==="settings"){
     if($("section-body").dataset.view!==view){$("section-body").replaceChildren();$("section-actions").replaceChildren();$("section-body").dataset.view=view;settingsBuilt=false;settingsReportKey="";}
     buildSettings();
-    if(!$("save-settings")){const note=el("span",settingsDirty?"有未保存的设置":"本机配置","settings-save-note");note.id="settings-save-note";const save=button("保存设置",saveSettings,"primary");save.id="save-settings";const check=button("检查环境",async()=>{if(settingsDirty){toast("请先保存设置，再检查环境");return;}await perform("doctor");});check.id="settings-check";$("section-actions").append(note,check,save);}
+    if(!$("save-settings")){
+      const note=el("span",settingsDirty?"有未保存的设置":"本机配置","settings-save-note");note.id="settings-save-note";
+      const save=button("保存设置",saveSettings,"primary");save.id="save-settings";
+      const check=button("",checkSettingsEnvironment);check.id="settings-check";
+      $("section-actions").append(note,check,save);
+    }
     renderSettingsStatus();return;
   }
   // Preserve an unfinished settings form when switching tools; its values live in this draft.
   if($("section-body").dataset.view==="settings")rememberSettingsDraft();
-  const currentKey=()=>JSON.stringify([view,libraryMode,librarySelected,state.library,state.audio_tracks,state.project_id,sectionProject,sectionCharacter,sectionLine,state.busy,state.projects,state.characters,state.casting_tasks,state.casting_blocker,state.shots,state.settings.voices,state.settings.tts_model]);
+  const currentKey=()=>JSON.stringify([view,libraryMode,librarySelected,state.library,state.audio_tracks,state.project_id,sectionProject,sectionCharacter,sectionLine,state.busy,state.projects,state.characters,state.casting_tasks,state.casting_blocker,state.shots,state.settings.voices,state.settings.tts_model,needsCloudCheck()]);
   const key=currentKey();
   if(key===sectionKey&&$("section-body").dataset.view===view)return;sectionKey=key;$("section-body").replaceChildren();$("section-actions").replaceChildren();$("section-body").dataset.view=view;
   ({projects:buildProjects,characters:buildCharacters,voice:buildVoice}[view])();

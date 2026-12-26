@@ -1,0 +1,33 @@
+{
+  "image_model": "wan2.7-image",
+  "image_api": "wan-image-2.7",
+  "image_yuan_per_output": 0.20,
+  "video_model": "wan3.0-video",
+  "video_resolution": "480P",
+  "video_models": [
+    {
+      "id": "wan3.0-video",
+      "api": "wan-video-3.0",
+      "label": "万相 3.0 标准版",
+      "audio_mode": "separate",
+      "help": "严格首帧，独立配音。此模式不传入驱动音频。",
+      "resolutions": {"480P": 0.30, "720P": 0.60, "1080P": 1.20}
+    },
+    {
+      "id": "wan2.7-i2v",
+      "api": "wan-i2v-2.7",
+      "label": "万相 2.7 I2V",
+      "audio_mode": "driving",
+      "help": "首帧与驱动音频，音频至少 2 秒。",
+      "resolutions": {"720P": 0.60, "1080P": 1.00}
+    },
+    {
+      "id": "wan2.6-i2v-flash",
+      "api": "wan-flash-2.6",
+      "label": "万相 2.6 Flash · 有声",
+      "audio_mode": "driving",
+      "help": "短期备选，驱动音频至少 3 秒。使用前请核对模型下线计划。",
+      "resolutions": {"720P": 0.30, "1080P": 0.50}
+    }
+  ]
+}

@@ -10,7 +10,7 @@ from .episode_limits import resource_estimate, enforce_resources
 
 def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_only=False,
                        no_voice=False, simulated=False, funding=None, voice_used=0, max_jobs=None,
-                       enforce=True):
+                       enforce=True, cloud=False):
     """Estimate this revision's base job slots, not paid calls or review outcomes.
 
     A retry of an existing job doesn't need a second slot. A changed input
@@ -29,7 +29,9 @@ def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_on
             needed.update(("tts",line) for line in shot.dialogue_ids)
         if static_only or shot.workflow_kind=="text_to_image":
             continue
-        needed.update({("video_prompt",sid), ("video",sid), ("director_review",sid+"_video")})
+        if not cloud:
+            needed.add(("video_prompt",sid))
+        needed.update({("video",sid), ("director_review",sid+"_video")})
         if shot.video_mode=="first_last":
             needed.update({("end_frame_asset" if shot.end_frame else "end_frame",sid),
                            ("director_review",sid+"_tail")})
@@ -76,7 +78,7 @@ def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_on
     if funding is not None:
         estimate.update(resource_estimate(store, settings, plan, needed - possible, funding,
                         simulated=simulated, with_voice=not (no_voice or keyframes_only), voice_used=voice_used,
-                        static_only=static_only, keyframes_only=keyframes_only))
+                        static_only=static_only, keyframes_only=keyframes_only, cloud=cloud))
     if enforce and missing and total>limit:
         fail("director_job_budget",
              f"本版 {len(plan.shots)} 镜预计需要 {total} 个任务（已登记 {len(rows)}，"
@@ -280,6 +282,35 @@ class Budget:
     def submitted(self,key,evidence=None):
         with self.store.lock,self.store.db:
             self.store.db.execute("UPDATE director_reservations SET state='submitted',evidence=? WHERE project=? AND key=?",(canonical(evidence or {}),self.project,key))
+
+    def release_unsubmitted(self, key):
+        """Release a root reservation whose job never passed Store.begin()."""
+        if self.preview or not key:
+            return
+        with self.store.lock, self.store.db:
+            self.store.db.execute(
+                "DELETE FROM director_reservations WHERE project=? AND key=? AND state='reserved' AND parent IS NULL",
+                (self.project, key))
+
+    def release_orphaned_unsubmitted(self):
+        """Clean up root job reservations left behind if a prior process died before Store.begin()."""
+        if self.preview:
+            return
+        with self.store.lock, self.store.db:
+            rows = self.store.db.execute(
+                "SELECT key FROM director_reservations WHERE project=? AND state='reserved' AND parent IS NULL",
+                (self.project,)).fetchall()
+            for row in rows:
+                parts = row["key"].split(":")
+                if len(parts) != 3 or parts[0] not in {"job", "asr"}:
+                    continue
+                job = self.store.db.execute(
+                    "SELECT state, attempts, prompt_id, result FROM jobs WHERE job_id=? AND project_id=?",
+                    (parts[1], self.project)).fetchone()
+                if job and job["state"] == "planned" and job["attempts"] == 0 and job["prompt_id"] is None and job["result"] is None:
+                    self.store.db.execute(
+                        "DELETE FROM director_reservations WHERE project=? AND key=? AND state='reserved' AND parent IS NULL",
+                        (self.project, row["key"]))
 
     @staticmethod
     def bundle_key(operation):

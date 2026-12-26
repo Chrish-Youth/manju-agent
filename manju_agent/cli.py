@@ -18,6 +18,7 @@ from .aliyun import AliyunClient
 from .comfy import ComfyClient
 from .demo import demo_plan, image_provider, tts_provider
 from .engine import Production
+from .generation import Generation, require_local_project
 from .media import Media, artifact
 from .models import DEFAULT_PLANNING_MAX_TOKENS, Plan, Settings
 from .store import Store
@@ -60,6 +61,8 @@ def init(root: Path, import_local: bool):
 
 
 def doctor(root, settings, *, for_production=False, plan=None, static_only=False, strategy=None):
+    if plan:
+        require_local_project(root, plan.project_id)
     report = {"workspace": str(root), "aliyun": {"api_key_present": bool(os.environ.get(settings.aliyun.api_key_env)), "base_url_configured": bool(settings.aliyun.base_url), "llm_model_configured": bool(settings.aliyun.llm_model), "tts_model_configured": bool(settings.aliyun.tts_model), "voices_configured": bool(settings.aliyun.voices)}, "workflows": {}, "comfyui": {}}
     errors = []
     client = AliyunClient(settings.aliyun)
@@ -140,13 +143,72 @@ def planning_payload(settings,client,project,story,seconds,aspect,strategy):
     return payload
 
 
-def story_plan(root, settings, args):
+def _cloud_project(root, settings, args, pid):
+    from .cloud_preflight import blocked, require_scope, saved_project
+    project = saved_project(root, pid)
+    if (getattr(args, "strategy", None) not in (None, project.production_strategy)
+            or any(getattr(args, k, False) for k in ("retry_unknown", "hd", "validation_budget", "validation_campaign"))
+            or getattr(args, "static_only", False) and not getattr(args, "keyframes_only", False)):
+        raise blocked("该命令与项目规格不符，或请求了不支持的重试。")
+    if args.command == "plan":
+        if (Path(args.story).resolve() != Path(project.story_file).resolve() or args.seconds != project.seconds
+                or args.aspect != project.aspect or project.plan_path):
+            raise blocked("请按原始剧本、时长和画幅规划，已有分镜请使用续跑。")
+    elif not project.plan_path or (args.command == "render" and
+                                   Path(args.plan).resolve() != Path(project.plan_path).resolve()):
+        raise blocked("必须使用当前项目已保存的分镜。")
+    if getattr(args, "hd_only", False):
+        if (args.command not in ("render", "resume") or args.confirm_cloud or args.accept_unverified
+                or args.no_voice or args.keyframes_only or not project.output_path
+                or project.production_strategy not in {"autonomous", "casting_confirm"}):
+            raise blocked("本地放大只接受已交付的原版，不接受云端制作参数。")
+        return project
+    require_scope(root, settings, pid, args.confirm_cloud, probe=args.command == "plan",
+                  accept_unverified=args.accept_unverified)
+    return project
+
+
+def _publish_cloud_plan(root, project, path, *, output="", stage="分镜就绪"):
+    # DesktopWorker publishes its own snapshot and protects concurrent edits.
+    if project and os.environ.get("MANJU_DESKTOP_KEEP_CANCEL") != "1":
+        from .desktop import DesktopWorkspace
+        from .cloud_preflight import saved_project
+        if saved_project(root, project.project_id).plan_path != project.plan_path:
+            return
+        project.plan_path, project.generation_started = str(path), True
+        project.stage, project.output_path = stage, output
+        DesktopWorkspace(root).save(project)
+
+
+def story_plan(root, settings, args, *, planning_client=None):
+    project = None
+    if getattr(args, "production_mode", None) == "cloud":
+        project = _cloud_project(root, settings, args, args.project)
+        settings = project.production_settings(settings)
+        project.width, project.height = settings.media.width, settings.media.height
+        args.strategy = project.production_strategy
+        if not project.generation_started:
+            from .desktop import DesktopWorkspace
+            project.generation_started = True
+            DesktopWorkspace(root).save(project)
+    elif planning_client is None:
+        require_local_project(root, args.project)
+    else:
+        from .generation import CloudOptions, project_generation, project_settings
+        spec = project_generation(root, args.project)
+        if spec.production_mode == "cloud":
+            if not callable(getattr(planning_client, "_call", None)):
+                spec.require_local()
+            spec.validate_cloud(CloudOptions.load(root))
+            settings = project_settings(root, args.project, settings)
     if not math.isfinite(args.seconds) or args.seconds <= 0 or args.seconds > settings.limits.max_project_seconds:
         raise AgentError("目标时长必须在项目预算范围内")
     story = Path(args.story).read_text(encoding="utf-8-sig")
     if not story.strip() or len(story) > 50000:
         raise AgentError("故事不能为空，首版最多接受 5 万字符")
-    client = AliyunClient(settings.aliyun)
+    client = planning_client if planning_client is not None else AliyunClient(settings.aliyun)
+    if project:
+        client.cloud_mode = True
     client.ready("story")
     strategy=getattr(args,"strategy",None) or settings.autonomy.default_strategy
     if strategy!="manual":
@@ -173,6 +235,7 @@ def story_plan(root, settings, args):
             if all(json.loads(r["payload"]).get(k)==payload.get(k) for k in match_keys)
             and r["revision"].startswith("draft-") and "/" not in r["revision"] and "\\" not in r["revision"]]
         if store.reusable(jid):
+            _publish_cloud_plan(root, project, store.get(jid)["result"]["path"])
             emit({"reused": True, "plan": store.get(jid)["result"]["path"]})
             return
         job = store.get(jid)
@@ -199,8 +262,12 @@ def story_plan(root, settings, args):
             settings.validate_plan(plan)
             write_json(target, plan.model_dump())
             store.update(jid, "succeeded", result={"path": str(target), "files": [artifact(target), artifact(directory / "usage.json")]})
+            _publish_cloud_plan(root, project, target)
             emit({"plan": str(target), "shots": len(plan.shots), "dialogue": len(plan.dialogue)})
         except Exception as exc:
+            if isinstance(exc, AgentError) and exc.problem["code"] == "director_stopped":
+                # The planning guard already preserved any completed stages.
+                raise
             from .diagnostics import from_exception
             problem = from_exception(exc, stage="story_planning", jid=jid)
             state = "unknown" if isinstance(exc, UnknownSubmission) else "failed"
@@ -216,16 +283,56 @@ def story_plan(root, settings, args):
         store.close()
 
 
+def production_plan(path):
+    raw = read_json(Path(path))
+    # Plan ignores unrelated fields. Never silently drop an explicit cloud mode.
+    Generation.read(raw).require_local()
+    return Plan.model_validate(raw)
+
+
 def render(root, settings, args, plan=None):
+    project = None
+    if getattr(args, "production_mode", None) == "cloud":
+        from .cloud_preflight import blocked
+        pid = production_plan(args.plan).project_id if args.command == "render" else args.project
+        project = _cloud_project(root, settings, args, pid)
+        plan = production_plan(project.plan_path)
+        settings = project.production_settings(settings)
+        width, height = ((project.width, project.height) if args.hd_only
+                         else (settings.media.width, settings.media.height))
+        if (plan.project_id != pid or args.width is not None and (args.width, args.height) != (width, height)):
+            raise blocked("项目或输出尺寸不匹配。")
+        settings.media.width, settings.media.height = width, height
+        if args.hd_only:
+            if plan.production_strategy != project.production_strategy or plan.aspect_ratio != project.aspect:
+                raise blocked("原版与当前项目规格不一致。")
+            # Only the local post-production path is allowed here. Never bind a cloud provider.
+            from .director import Director
+            from .upscale import enhance
+            production = Production(root, settings)
+            try:
+                production.retry_failed = args.retry_failed
+                result = asyncio.run(enhance(Director(production), plan, cloud_project=project))
+                emit(result)
+            finally:
+                production.close()
+            return
+        project.width, project.height = width, height
+    elif getattr(args, "project", None):
+        require_local_project(root, args.project)
     if plan is None:
         if args.command == "render":
-            plan = Plan.model_validate(read_json(Path(args.plan)))
+            plan = production_plan(args.plan)
         else:
             store = Store(root / "data/state.db")
             try:
-                plan = Plan.model_validate(read_json(Path(store.current(args.project)["path"])))
+                plan = production_plan(store.current(args.project)["path"])
             finally:
                 store.close()
+    if getattr(args, "project", None) and args.project != plan.project_id:
+        raise AgentError("分镜不属于所选项目，请核对后再继续。")
+    if not project:
+        require_local_project(root, plan.project_id)
     if args.command == "regenerate-shot":
         shot = next((s for s in plan.shots if s.shot_id == args.shot), None)
         if not shot:
@@ -239,6 +346,23 @@ def render(root, settings, args, plan=None):
             raise AgentError("台词 ID 不存在")
         line.generation += 1
         plan.source_revision += 1
+    cloud_scope = args.confirm_cloud if project else None
+    if project and args.command in ("regenerate-shot", "regenerate-line"):
+        from .cloud_preflight import next_plan_scope
+        from .desktop import DesktopWorkspace
+        from .workbench_recovery import require_tails
+        settings.validate_plan(plan, check_dimensions=True)
+        store = Store(root / "data/state.db")
+        try:
+            require_tails(root, store, project, plan)
+        finally:
+            store.close()
+        updated_path = root / "projects" / plan.project_id / "ui" / ("plan-" + digest(plan.model_dump())[:20] + ".json")
+        write_json(updated_path, plan.model_dump())
+        project.plan_path, project.output_path, project.generation_started = str(updated_path), "", True
+        project.stage = "修改待制作"
+        DesktopWorkspace(root).save(project)
+        cloud_scope = next_plan_scope(root, settings, project.project_id, args.confirm_cloud, plan)
     validation_budget=None
     if getattr(args,"validation_budget",None):
         from .validation_budget import ValidationBudget,ValidationLimits
@@ -248,7 +372,9 @@ def render(root, settings, args, plan=None):
         if not args.validation_campaign:raise AgentError("隔离验证需指定固定的 --validation-campaign；重启沿用同一标识")
         validation_budget=ValidationBudget(isolated/"campaign-budget.db",args.validation_campaign,ValidationLimits.model_validate(read_json(args.validation_budget)))
     elif getattr(args,"validation_campaign",None):raise AgentError("验收轮次需同时指定预算文件")
-    production = Production(root, settings,validation_budget=validation_budget)
+    production = Production(root, settings, validation_budget=validation_budget,
+                            **({"cloud_scope": cloud_scope, "accept_unverified": args.accept_unverified} if project else {}))
+    started = time.time()
     try:
         if getattr(args,"strategy",None):plan.production_strategy=args.strategy
         if plan.production_strategy!="manual":
@@ -271,7 +397,18 @@ def render(root, settings, args, plan=None):
         else:
             if args.hd_only or args.hd:raise AgentError("独立高清精修适用于自主制作的直出版")
             result = asyncio.run(production.render(plan, no_voice=args.no_voice, static_only=args.static_only, retry_failed=args.retry_failed, retry_unknown=args.retry_unknown,keyframes_only=getattr(args,"keyframes_only",False)))
+        if project:
+            stage = "制作完成" if result.get("result_state") in {"delivered", "delivered_with_defects"} else "待继续制作"
+            _publish_cloud_plan(root, project, result.get("plan") or project.plan_path,
+                                output=result.get("path", "") if stage == "制作完成" else "", stage=stage)
         emit(result)
+    except Exception:
+        if project:
+            from .director import status
+            report = status(production.store, project.project_id) or {}
+            if report.get("updated", 0) >= started and report.get("snapshot_path"):
+                _publish_cloud_plan(root, project, report["snapshot_path"], stage="待继续制作")
+        raise
     finally:
         production.close()
         if validation_budget:validation_budget.close()
@@ -289,11 +426,16 @@ def export_existing(root, settings, args):
             from .delivery_audit import approved_export
             from .director import status
             report=status(store,args.project)
+            if report and report.get("generation_spec", {}).get("production_mode") == "cloud":
+                from .cloud_preflight import saved_project
+                settings = saved_project(root, args.project).production_settings(settings)
+            # Both editions belong to the original production snapshot.
+            direct_id = report.get("delivery_job") if report else None
             if getattr(args,"hd",False):
                 if not report or not report.get("hd_job"):raise AgentError("尚无可导出的高清版")
                 report={**report,"delivery_job":report["hd_job"],"delivery":report["hd"]}
-            if report and report.get("delivery_job"):
-                media=store.get(report["delivery_job"])["payload"].get("media",{})
+            if direct_id:
+                media=store.get(direct_id)["payload"].get("media",{})
                 if media.get("width") and media.get("height"):
                     settings=settings.model_copy(deep=True)
                     settings.media.width,settings.media.height=media["width"],media["height"]
@@ -340,14 +482,34 @@ def parser():
     cmd = sub.add_parser("init", help="创建空 API 配置，不覆盖已有配置")
     cmd.add_argument("--import-local", action="store_true", help="从已核对的本机 PNG 导入工作流")
     cmd=sub.add_parser("doctor", help="只读诊断；不调用付费模型")
+    cmd.add_argument("--confirm-cloud", help=argparse.SUPPRESS)
+    cmd.add_argument("--accept-unverified", action="store_true", help=argparse.SUPPRESS)
+    cmd.add_argument("--project", type=identifier)
+    cmd.add_argument("--production-mode", choices=("local", "cloud"))
     cmd.add_argument("--for-production",action="store_true",help="按制作阶段检查实际使用的路线")
     cmd.add_argument("--plan",type=Path)
     cmd.add_argument("--static-only",action="store_true")
     cmd.add_argument("--strategy",choices=("manual","casting_confirm","autonomous"))
+    cmd = sub.add_parser("cloud-prepare", help="仅新建全云端草稿，不上传或制作")
+    cmd.add_argument("--video-model", help="配置中的视频模型编号，省略时使用默认模型")
+    cmd.add_argument("--video-resolution", help="配置中该模型支持的清晰度，省略时使用默认清晰度")
+    cmd.add_argument("--name", required=True)
+    cmd.add_argument("--story", required=True, type=Path)
+    cmd.add_argument("--seconds", required=True, type=float)
+    cmd.add_argument("--aspect", required=True, choices=("9:16", "16:9", "1:1"))
+    cmd.add_argument("--strategy", choices=("autonomous", "casting_confirm"), default="autonomous")
+    cmd = sub.add_parser("cloud-make", help="确认上传和费用后，按项目规格制作或续跑")
+    cmd.add_argument("--project", required=True, type=identifier)
+    cmd.add_argument("--confirm-cloud", required=True, metavar="SCOPE")
+    cmd.add_argument("--accept-unverified", action="store_true", help="明确接受权限未核实的风险")
+    cmd.add_argument("--retry-failed", action="store_true")
     sub.add_parser("gui", help="打开中文桌面制作窗口")
     cmd = sub.add_parser("import-workflow", help="从已展开的 PNG 元数据登记工作流")
     cmd.add_argument("--png", type=Path, default=DEFAULT_PNG)
     cmd = sub.add_parser("plan", help="故事文本生成结构化分镜，会调用填写的 API")
+    cmd.add_argument("--accept-unverified", action="store_true", help="明确接受权限未核实的风险")
+    cmd.add_argument("--confirm-cloud", metavar="SCOPE")
+    cmd.add_argument("--production-mode", choices=("local", "cloud"))
     cmd.add_argument("--story", required=True)
     cmd.add_argument("--project", required=True, type=identifier)
     cmd.add_argument("--seconds", type=float, default=30)
@@ -357,6 +519,9 @@ def parser():
     cmd.add_argument("--strategy",choices=("manual","casting_confirm","autonomous"),help="新项目默认自主，旧计划默认手动")
     for name in ("render", "resume", "regenerate-shot", "regenerate-line"):
         cmd = sub.add_parser(name)
+        cmd.add_argument("--accept-unverified", action="store_true", help="明确接受权限未核实的风险")
+        cmd.add_argument("--production-mode", choices=("local", "cloud"))
+        cmd.add_argument("--confirm-cloud", metavar="SCOPE")
         if name == "render":
             cmd.add_argument("--plan", required=True)
         else:
@@ -406,6 +571,38 @@ def parser():
     return p
 
 
+def _cloud_cli(root, settings, args):
+    from .desktop import DesktopWorkspace, DesktopWorker, read_script
+    from .cloud_preflight import require_scope, saved_project
+    from .generation import CloudOptions
+    workspace = DesktopWorkspace(root)
+    if args.command == "cloud-prepare":
+        options = CloudOptions.load(root)
+        from .bailian import live_blocker
+        resolution = options.video_resolution if args.video_resolution is None else args.video_resolution
+        video = options.video(options.video_model if args.video_model is None else args.video_model, resolution)
+        spec = Generation(production_mode="cloud", image_model=options.image_model, video_model=video.id,
+                          video_resolution=resolution, audio_mode=video.audio_mode)
+        with WorkspaceLock(root / "data/worker.lock"):
+            project = workspace.prepare(args.name, read_script(args.story), args.seconds, args.aspect,
+                                        False, settings, generation=spec, draft=True)
+            project.production_strategy = args.strategy
+            workspace.save(project)
+        emit({"project_id": project.project_id, "story_file": project.story_file, **spec.model_dump(),
+              "live_blocker": live_blocker(options, video), "image_yuan_per_output": options.image_yuan_per_output,
+              "video_yuan_per_second": video.resolutions[resolution]})
+        return 0
+    project = saved_project(root, args.project)
+    require_scope(root, settings, args.project, args.confirm_cloud)
+    events = {}
+    DesktopWorker(workspace, project, "make", lambda kind, value: events.update({kind: value}),
+                  retry_failed=args.retry_failed, cloud_scope=args.confirm_cloud, accept_unverified=args.accept_unverified).run()
+    if "complete" not in events:
+        raise AgentError(events.get("failed") or "制作已停止，原任务已保留。")
+    emit(events["complete"])
+    return 0
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -423,7 +620,17 @@ def main(argv=None):
             with WorkspaceLock(root / "data/worker.lock"):
                 emit(extract_local_workflows(args.png, root / "workflows"))
             return 0
+        cloud = getattr(args, "production_mode", None) == "cloud"
+        if getattr(args, "confirm_cloud", None) or getattr(args, "accept_unverified", False):
+            from .cloud_preflight import confirm_permission
+            confirm_permission(args.confirm_cloud, args.accept_unverified)
+        if args.command != "cloud-make" and (
+                cloud and not (args.project if args.command == "doctor" else args.confirm_cloud or getattr(args, "hd_only", False))
+                or not cloud and getattr(args, "confirm_cloud", None)):
+            Generation(production_mode="cloud").require_local()
         settings = Settings.load(root)
+        if args.command in {"cloud-prepare", "cloud-make"}:
+            return _cloud_cli(root, settings, args)
         if args.command=="capabilities":
             from .capabilities import Catalog
             emit(Catalog(root).records());return 0
@@ -436,11 +643,28 @@ def main(argv=None):
         if args.command in ("render", "resume", "regenerate-shot", "regenerate-line"):
             if (args.width is None) != (args.height is None):
                 raise AgentError("导出宽高需一起指定")
-            if args.width is not None:
+            if args.width is not None and not cloud:
                 settings.media = type(settings.media).model_validate(settings.media.model_dump() | {"width": args.width, "height": args.height})
         if args.command == "doctor":
+            if cloud:
+                from .cloud_preflight import blocked, cloud_check, saved_project
+                project = saved_project(root, args.project)
+                if (args.static_only or args.strategy not in (None, project.production_strategy)
+                        or args.plan and args.plan.resolve() != Path(project.plan_path).resolve()):
+                    raise blocked("诊断参数必须与已保存的云端项目一致。")
+                if args.for_production and args.confirm_cloud:
+                    from .cloud_preflight import require_scope
+                    report = require_scope(root, settings, args.project, args.confirm_cloud)
+                    report["checks"].append(dict(name="百炼授权", status="warning",
+                        message="本步仅复核本地配置和已确认规格，派发前再查询权限。"))
+                else:
+                    report = cloud_check(root, settings, args.project)
+                emit(report)
+                return 0 if report["ok"] else 1
+            if args.project:
+                require_local_project(root, args.project)
             return doctor(root,settings,for_production=args.for_production,
-                          plan=Plan.model_validate(read_json(args.plan)) if args.plan else None,
+                          plan=production_plan(args.plan) if args.plan else None,
                           static_only=args.static_only,strategy=args.strategy)
         if args.command in ("status", "cancel"):
             store = Store(root / "data/state.db")
@@ -470,6 +694,8 @@ def main(argv=None):
                 try: emit(adopt_token(store,args.token))
                 finally: store.close()
             elif args.command == "plan":
+                if os.environ.get("MANJU_DESKTOP_KEEP_CANCEL") != "1":
+                    (root / "projects" / args.project / "cancel.request").unlink(missing_ok=True)
                 story_plan(root, settings, args)
             elif args.command == "export":
                 export_existing(root, settings, args)

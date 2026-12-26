@@ -312,9 +312,14 @@ class Director:
                  "seed":(base["seed"]+index*104729)%(2**63-1),"redraw":index,"repair_basis_job":original}
         if replace_video:payload["replace_video"]=shot.video_generation
         cid=p.ensure(plan.project_id,self.report["snapshot_hash"][:20],kind,shot.shot_id,payload,[original])
+        if stage=="outfit" and not p.store.reusable(cid):
+            from .casting_queue import check_pending_look
+            check_pending_look(self.store,plan.project_id,shot.shot_id,p.store.get(original)["payload"])
+            if shot.characters:
+                check_pending_look(self.store,plan.project_id,shot.characters[0].character_id)
         attach(p.store,cid,original)
         def generate(directory):
-            if p.simulated:
+            if p.simulated and not p.cloud:
                 from .text_contracts import composite_result
                 return composite_result(p.image_provider(shot.model_copy(update={"positive_prompt":payload["compiled_prompt"]}),directory),shot.text_requirements,directory,p.settings.media.font_file)
             return p.render_image(plan,shot,cid,wf,prompt,payload["seed"],directory,refs=refs)
@@ -370,15 +375,25 @@ class Director:
         async def repair(index,checked):
             return await self.repaired_image(p,plan,end_shot,jid,wf,refs,index,checked["evidence"]["verdict"],
                                              checked=checked,stage="tail")
-        return await self.check_stage(p,plan,end_shot,jid,"tail",generate=repair if wf else None)
+        return await self.check_stage(p,plan,end_shot,jid,"tail",generate=repair if wf or (p.cloud and refs) else None)
 
     async def video_stage(self,p,plan,shot,jid,handler):
         async def repair(index,checked):
             base=p.store.get(jid)["payload"]
+            legacy = base.get("provider") == "aliyun" and "video_prompt_version" not in base
+            if legacy:
+                from .cloud_generation import video_prompt
+                old_prompt = base["prompt"]
+                clean = video_prompt(plan, shot, base["performance"]["dialogue"], p.cloud.spec.audio_mode)
+                base = {**base, "prompt": clean, "video_prompt_version": 2}
             prompt,targets=director_repair.video_prompt(shot,base,checked["evidence"]["verdict"])
             repair_focus.check_sampling(self.production_settings,shot,base["duration"],targets,24)
             cp={**base,"prompt":prompt,"repair_checks":targets,"seed":(base["seed"]+index*104729)%(2**63-1),
                 "redraw":index,"repair_basis_job":jid}
+            if legacy:
+                # Compare the same repair instructions against the original base video.
+                previous = old_prompt + prompt.removeprefix(clean)
+                cp = p.cloud.video_binding(self.report["snapshot_hash"][:20], previous, cp, "video_candidate")
             deps=[jid]
             if base.get("last_frame_sha256"):
                 deps.extend(row[0] for row in p.store.db.execute(
@@ -411,7 +426,10 @@ class Director:
             await p.execute(job,handler,p.gpu_slot,external=external)
         except Exception as exc:
             state=self.store.get(job)["state"]
-            if submission_unknown(exc) and exc.problem["evidence"].get("job_id",job)!=job:
+            if p.cloud and isinstance(exc,AgentError) and exc.problem["code"]=="director_stopped":
+                # Stopping the local poll does not cancel the accepted cloud job.
+                entry["outcome"]="generating" if state in {"queued","running"} else "not_submitted"
+            elif submission_unknown(exc) and exc.problem["evidence"].get("job_id",job)!=job:
                 entry["outcome"]="not_submitted"
             else:
                 entry["outcome"]="submission_unknown" if submission_unknown(exc) or state=="unknown" else "generation_failed"
@@ -424,7 +442,7 @@ class Director:
         self.stop_check()
         key="job:"+job["job_id"]+":"+str(attempt)
         gpu=job["kind"] in {"image","image_candidate","look_candidate","end_frame","video","video_candidate","upscale"}
-        if gpu and not p.simulated and p.validation_budget is None and attempt>job["attempts"] and not job["prompt_id"]:
+        if gpu and not p.cloud and not p.simulated and p.validation_budget is None and attempt>job["attempts"] and not job["prompt_id"]:
             from .capabilities import require_job
             require_job(self,p,job)
         parent=None
@@ -434,7 +452,7 @@ class Director:
                 parent=existing["parent"]
             else:
                 costs={"gpu":1}
-                if job["payload"].get("redraw"):
+                if job["payload"].get("redraw") and not (p.cloud and "casting_decision" in job["payload"]):
                     costs["repair"]=1
                 self.budget.reserve(key,costs,shot=job["logical_id"],
                                     problem=job["logical_id"]+":"+job["kind"])
@@ -483,7 +501,9 @@ class Director:
         best_coverage=None
         interrupted=""
         limit=min(2,self.budget.policy["max_repairs_per_shot"]) if generate else 0
-        if stage=="identity":
+        if casting and p.cloud and generate:
+            limit = min(2, self.budget.policy["max_cast_candidates"] - 1)
+        elif stage=="identity":
             limit=min(limit,self.budget.policy["max_cast_candidates"]-1)
         for index in range(limit+1):
             try:
@@ -546,9 +566,18 @@ class Director:
         if casting:
             fail("director_visual_blocked",reason,category="generation_content",
                  evidence={**evidence,"candidate_job":jid,"portrait_jobs":[entry[1] for entry in candidates]})
+        verdict = evidence.get("verdict", {})
+        if stage=="video" and verdict.get("unexpected_overlay"):
+            image=self.report["stage_results"][shot.shot_id]["image"]
+            frame=p.store.assessment(image["assessment"])
+            if (not current(p.store,frame) or frame["binding"]["job_id"] != image["job_id"]
+                    or image["job_id"] != p.store.get(jid)["payload"]["keyframe_job"]):
+                fail("review_keyframe_stale","本镜关键帧缺失或采用记录已失效。",category="review_inconclusive")
+            self.warn(shot,stage,reason+" 已改用本镜关键帧运镜，请复看。",jid,evidence,"fallback_image")
+            return None,None
         route="repair_image" if stage=="video" and shot.shot_id in self.redraw_after_video else "stop"
         self.warn(shot,stage,reason,jid,evidence,route)
-        if stage=="video" and director_repair.defects(evidence.get("verdict",{})) & {"identity_mismatch","missing_subject","extra_subject"}:
+        if stage=="video" and director_repair.defects(verdict) & {"identity_mismatch","missing_subject","extra_subject"}:
             image=self.report["stage_results"][shot.shot_id]["image"]
             if p.store.assessment(image["assessment"])["status"] in {"accepted_agent","accepted_manual"}:
                 return None,None
@@ -686,8 +715,13 @@ class Director:
             seconds=(actual_seconds or {}).get(shot.shot_id,shot.estimated_duration_seconds)
             max_seconds=(self.production_settings.comfyui.max_video_seconds if uses_video
                          else self.production_settings.limits.max_project_seconds)
+            if self.p.cloud and uses_video:
+                max_seconds = self.p.cloud.client.max_seconds
             duration_over=uses_video and seconds>max_seconds
             if count<=3 and tail_count<=3 and not duration_over:continue
+            if self.store.has_pending_cloud_shot(self.plan.project_id,shot.shot_id):
+                from .util import UnknownSubmission
+                raise UnknownSubmission("原镜头仍有待核对的云端任务，请先对账后再拆镜。")
             cause="duration" if duration_over else "reference_capacity"
             observation={"stage":"constraints","target_id":shot.shot_id,"candidate_id":None,"evidence_ids":[digest(shot.model_dump()),self.report["snapshot_hash"]],"constraint":{"cause":cause,"image_inputs":count,"tail_inputs":tail_count,"duration":seconds,"max_seconds":max_seconds,"shot":shot.model_dump()},"dialogue":[d.model_dump() for d in self.plan.dialogue if d.line_id in shot.dialogue_ids],"story_facts":self.plan.story_facts.model_dump(),"immutable_constraints":["original_cast_coverage","dialogue_content_order","key_events","identity_locks","story_facts"]}
             did=digest(observation)
@@ -723,6 +757,7 @@ class Director:
             self.plan=candidate;self.save_snapshot()
 
     async def generate_look(self,c,outfit,did,index,*,checked=None):
+        self.p.bind_project(self.plan.project_id)
         p=self.p;plan=portrait_plan(self.plan)
         identity=next(i for i in plan.visual_identities if i.visual_identity_id==c.visual_identity_id)
         refs=[]
@@ -735,15 +770,18 @@ class Director:
                   characters=[ShotCharacter(character_id=c.character_id,outfit_id=clothing.outfit_id if clothing else None)],
                   positive_prompt=prompt,seed=int(digest([c.character_id,did,index])[:12],16),
                   framing="单人正面半身定妆照，人物只出现一次，面部和衣着清晰")
-        wf=None if p.simulated else Workflow(p.settings.local_path(self.root,p.settings.comfyui.reference_image_workflow if refs else p.settings.comfyui.image_workflow))
+        wf=None if p.simulated or p.cloud else Workflow(p.settings.local_path(self.root,p.settings.comfyui.reference_image_workflow if refs else p.settings.comfyui.image_workflow))
         if wf:await p.preflight(wf)
         if outfit:p.image_workflows[shot.shot_id]=wf
         payload={"prompt":prompt,"compiled_prompt":reference_prompt(plan,shot,prompt,refs) if refs else prompt,"refs":fingerprint(refs),"seed":shot.seed,"aspect_ratio":plan.aspect_ratio,"megapixels":p.settings.comfyui.megapixels,"workflow_hash":wf.hash if wf else "simulated","casting_decision":did,"redraw":index}
         jid=p.ensure(plan.project_id,self.report["snapshot_hash"][:20],"look_candidate",shot.shot_id,payload)
         if not p.store.reusable(jid):
             from .casting_queue import check_pending_look
-            check_pending_look(self.store,plan.project_id,shot.shot_id,payload)
+            check_pending_look(self.store,plan.project_id,shot.shot_id,p.store.get(jid)["payload"])
+            check_pending_look(self.store,plan.project_id,c.character_id)
         def generate(directory):
+            if p.cloud:
+                return p.render_image(plan,shot,jid,wf,prompt,shot.seed,directory,refs=refs)
             if p.simulated:
                 if not p.image_provider:fail("simulation_provider_missing","隔离定妆需要注入图片提供方")
                 return p.image_provider(shot,directory)
@@ -779,6 +817,14 @@ class Director:
         self.store.revision(self.plan.project_id,self.report["snapshot_hash"][:20],self.directory/"plan.json")
 
     async def run(self,plan,*,no_voice=False,static_only=False,keyframes_only=False,retry_failed=False,retry_unknown=False):
+        self.p.bind_project(plan.project_id)
+        if self.p.cloud:
+            from .generation import project_settings
+            self.production_settings = project_settings(self.root, plan.project_id, self.production_settings)
+            if self.p.simulated and not (self.decide_provider and self.review_provider):
+                raise AgentError("云端离线验收需要注入导演和审核回执。")
+            if self.p.simulated and not (no_voice or keyframes_only) and plan.dialogue and not self.p.tts_provider:
+                raise AgentError("云端离线验收需要注入配音回执。")
         self.voice_usage=VoiceUsage()
         return await self._run(plan,no_voice=no_voice,static_only=static_only,
                                keyframes_only=keyframes_only,retry_failed=retry_failed)
@@ -794,11 +840,18 @@ class Director:
             self.p.aliyun.ready("story");self.p.aliyun.ready("quality",self.production_settings.quality.vision_model)
         self.plan=enable(plan.model_copy(deep=True))
         self.budget=Budget(self.store,plan.project_id,self.production_settings.autonomy)
+        self.budget.release_orphaned_unsubmitted()
+        if self.p.cloud and self.budget.policy["max_repairs_per_shot"] != self.production_settings.autonomy.max_repairs_per_shot:
+            raise AgentError("项目保存的返工策略与首次制作不符，未派发。")
         source_hash=digest(plan.model_dump());self.directory=self.root/"projects"/plan.project_id/"director"/source_hash[:20]
         self.directory.mkdir(parents=True,exist_ok=True)
         state=self.directory/"state.json"
         self.report=read_json(state) if state.exists() else {"source_hash":source_hash,"exceptions":[],"result_state":"running"}
         director_repair.begin_run(self.directory,self.report)
+        if self.p.cloud:
+            self.report.update(generation_spec=self.p.cloud.spec.model_dump(), cloud_repair_blocks=[],
+                               cloud_simulated=self.p.cloud.client.simulated,
+                               cloud_run_id=self.p.cloud.jobs.run_id)
         for field in ("delivery","delivery_job","job_estimate","delivery_audit","speech_audit","hd","hd_job","edit_timing",
                       "review_coverage","shot_progress","enhanced_shots","prompt_warnings","hd_warnings","shot_warnings","shot_results","stage_results","repair_batch","remaining_problems"):
             self.report.pop(field, None)
@@ -823,7 +876,8 @@ class Director:
                 self.report["job_estimate"]=self.budget.check_episode(
                     self.production_settings,self.plan,static_only=static_only,
                     voice_used=self.voice_usage.used,
-                    keyframes_only=keyframes_only,no_voice=no_voice,simulated=self.p.simulated)
+                    keyframes_only=keyframes_only,no_voice=no_voice,simulated=self.p.simulated,
+                    cloud=bool(self.p.cloud))
                 self.shot_seconds=dict(self.report["job_estimate"]["shot_seconds"])
                 for shot in self.plan.shots:
                     checks = repair_focus.manual_checks(self.store,self.plan.project_id,shot)
@@ -838,6 +892,8 @@ class Director:
         try:
             from .capabilities import precheck
             self.production_settings.validate_plan(self.plan,check_dimensions=True)
+            if self.p.cloud:
+                self.p.cloud.precheck(self.plan, static_only=static_only or keyframes_only, no_voice=no_voice)
             check_capacity()
             if not self.p.simulated:
                 if not no_voice and not keyframes_only and self.plan.dialogue:
@@ -849,7 +905,8 @@ class Director:
                 media=self.p.media.doctor()
                 if not all(media[k] for k in ("subtitle_filter","h264_encoder","font_file_exists")):
                     fail("episode_media_unavailable","请检查 FFmpeg 编码、字幕和字体设置",actions=["doctor"])
-            precheck(self,static_only=static_only,keyframes_only=keyframes_only)
+            if not self.p.cloud:
+                precheck(self,static_only=static_only,keyframes_only=keyframes_only)
             def workload():
                 return ([(s.shot_id,s.workflow_kind,s.video_mode,s.estimated_duration_seconds,tuple(s.dialogue_ids))
                          for s in self.plan.shots],digest([l.model_dump() for l in self.plan.dialogue]))
@@ -899,6 +956,8 @@ class Director:
             self.persist(stage="delivered",result_state=final_state,remaining_problems=remaining,delivery_job=jid,delivery=result)
             self.store.revision(plan.project_id,self.report["snapshot_hash"][:20],self.directory/"plan.json")
             write_json(self.directory/"delivery.json",{"result":result,"director":self.report})
+            if self.p.cloud:
+                self.p.cloud.jobs.finish_round()
             return {**result,"plan":str(self.directory/"plan.json"),"director":self.report}
         except Exception as exc:
             if self.report.get("result_state") not in {"stopped","paused","needs_confirmation"}:

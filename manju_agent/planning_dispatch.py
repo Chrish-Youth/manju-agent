@@ -12,21 +12,35 @@ def install(client, store, settings, job, directory, strategy, *, retry_failed):
 
     jid = job["job_id"]
     prefix = "planning:" + digest(job["payload"]) + ":"
-    attempt = job["attempts"] + 1
+    # A pause between stages continues the same paid attempt and its model slots.
+    continuing = job["state"] == "planned" and (job["result"] or {}).get("planning_paused") is True
+    attempt = job["attempts"] if continuing else job["attempts"] + 1
+    cancel = directory.parent.parent / "cancel.request"
     previous = prefix + str(attempt - 1)
     bundle = prefix + str(attempt)
     budget = None if strategy == "manual" else Budget(store,job["project_id"],settings.autonomy)
     original = client.call
     started = False
+    sent = False
     cached = any(directory.glob("*-response.json"))
 
     def start():
         nonlocal started
         if not started:
-            store.begin(jid)
+            if continuing:
+                store.update(jid, "submitting")
+            else:
+                store.begin(jid)
             started = True
 
     def check_attempt():
+        if cancel.exists():
+            if started:
+                if sent or continuing:
+                    store.update(jid, "planned", result={"planning_paused": True})
+                else:
+                    store.revert_unsubmitted(jid, job["state"], job["attempts"])
+            fail("director_stopped", "已停止后续规划，继续制作时复用已取得的回执。", actions=["resume"])
         if job["state"]=="failed" and not retry_failed:
             fail("planning_retry_required","本地回执已检查，下一步需要新请求，请确认重试。")
         if not started and attempt > 1 + settings.limits.max_retries:
@@ -58,11 +72,14 @@ def install(client, store, settings, job, directory, strategy, *, retry_failed):
         return key
 
     def dispatch(**kw):
+        nonlocal sent
         check_attempt()
         key = reserve(kw) if budget else None
         start()
+        check_attempt()
         if budget:
             budget.submitted(key,{"stage":"dispatch"})
+        sent = True
         response = original(**kw)
         if budget:
             budget.submitted(key,{"request_id":response.get("request_id"),"usage":response.get("usage",{})})

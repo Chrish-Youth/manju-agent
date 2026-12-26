@@ -1,5 +1,6 @@
 """Output-bound visual checks with original masters, keyframes and temporal coverage."""
 import json
+import re
 from pathlib import Path
 from . import review_regions, repair_focus
 from .opening import shot_view
@@ -12,7 +13,7 @@ from .media import artifact
 from .acceptance import attach,output_sha,record,current
 from .quality import image_data,technical_review,visual_request_options
 from .sampling import extract
-from .visual_audit import contract,validate,VERSION
+from .visual_audit import contract,validate,VERSION,VisualIssue
 from .validation_budget import call_marked,pending_marker
 
 PORTRAIT_RULE=("定妆须为单幅单人肖像，面部清晰。person_count 统计画面里人物出现的次数，同一张脸左右并排两次也须计为 2。"
@@ -48,6 +49,85 @@ def response_schema(model, *, text_requirements=(), primary_audition=False, port
                             "style_passed","subjects","issues","portrait"]
         schema["properties"]["subjects"]["items"]["required"]=["character_id","identity","state","visibility","evidence"]
     return schema
+
+
+def _overlay_reported(text):
+    """Older reviews sometimes describe a visible caption but excuse its spelling."""
+    for clause in re.split(r"[，,。；;\n]", text):
+        if re.search(r"上一版|旧版|历史|原先|曾经|已(?:消失|去除|清除|修复)|未见|没有|不存在|不含|未(?:发现|出现|检测|显示)"
+                     r"|无(?:任何|明显)?(?:对白|硬)?(?:字幕|水印|乱码)|禁止|不得|不确定|无法确认", clause):
+            continue
+        if re.search(r"(?:出现|可见|叠加|带有|存在|底部有|下方有)(?:了|明显的?|错误的?|额外的?|多余的?|对白|硬|乱码)*(?:字幕|水印|乱码)"
+                     r"|(?:字幕|画面文字)(?:为|是|呈现|出现)乱码"
+                     r"|字幕(?:显示|内容为|文本)?[‘“「\"]|对白字幕与.{1,80}一致", clause):
+            return True
+    return False
+
+
+def _resolved_missing(verdict, payload, coverage, cast):
+    """Only a fully covered historical absence can be contradicted by current evidence."""
+    if (not payload.get("repair_basis_job") or len(verdict.issues) != 1
+            or verdict.decision == "uncertain" or verdict.person_count != len(cast)
+            or not all((verdict.identity_passed, verdict.state_passed, verdict.style_passed))
+            or {p.character_id for p in verdict.subjects} != cast
+            or len(verdict.subjects) != len(cast)):
+        return False
+    issue = verdict.issues[0]
+    notes = verdict.summary + "。" + issue.evidence
+    if (issue.code != "missing_subject" or issue.character_id not in cast
+            or not re.search(r"repair_check|上一版|旧记录|历史缺陷|误报", notes, re.I)
+            or issue.at_seconds is None or issue.end_seconds is None):
+        return False
+    person = next(p for p in verdict.subjects if p.character_id == issue.character_id)
+    # Frame indices cannot override a reported absence. “未见缺失” describes a correction.
+    absence = r"(?:缺人|缺失|消失|缺席|无人|未入画|不在画|未出现|不见|离开画面)"
+    claims = re.sub(r"(?:无|没有|未见|未发现|未出现|不存在)(?:任何|明显|再)?" + absence,
+                    "", notes + "。" + person.evidence)
+    if re.search(r"未(?:修复|解决|返回)|(?:当前|本次|新版|仍|依旧|再次|依然|\d+帧|帧\d+)[^，。；\n]{0,24}" + absence, claims):
+        return False
+    target = dict(code=issue.code, characters=[issue.character_id],
+                  at_seconds=issue.at_seconds, end_seconds=issue.end_seconds)
+    if (person.visibility != "face_visible" or person.identity != "match"
+            or any(p.visibility == "missing" or "mismatch" in (p.identity, p.state) for p in verdict.subjects)
+            or target not in payload.get("repair_checks", [])):
+        return False
+    for window in coverage.get("repair_windows", []):
+        if window["target"] == target:
+            inside = {p["index"] for p in coverage["points"]
+                      if issue.at_seconds <= p["relative_at"] <= issue.end_seconds}
+            required = set(window["required_indices"])
+            return bool(required) and len(inside) >= 2 and (inside | required).issubset(person.frame_indices)
+    return False
+
+
+def cloud_video_findings(verdict, raw, payload, coverage, cast, solo):
+    """Normalize only the current cloud source video, before normal visual validation."""
+    overlay = raw.get("unexpected_overlay") is True
+    for issue in verdict.issues:
+        if _overlay_reported(issue.evidence):
+            overlay = True
+            if issue.code in {"unclear", "other", "prompt_conflict", "distortion"}:
+                issue.code, issue.noncritical = "distortion", False
+    if overlay or _overlay_reported(verdict.summary):
+        overlay = True
+        if not any(i.code == "distortion" and not i.noncritical for i in verdict.issues):
+            verdict.issues.append(VisualIssue(code="distortion", evidence="原视频含意外文字、字幕或水印。"))
+        verdict.summary = "原视频含意外文字、字幕或水印，须返工。" + verdict.summary
+        verdict.decision = "rework"
+    # A partially visible second person can contradict a reported head count of one.
+    if solo and not any(i.code == "extra_subject" for i in verdict.issues):
+        for person in verdict.subjects:
+            if (person.character_id not in cast and person.visibility in {"face_visible", "partial", "back_view"}
+                    and person.frame_indices and person.evidence):
+                verdict.issues.append(VisualIssue(code="extra_subject", evidence=person.evidence))
+                verdict.summary = "单人镜头出现额外人物。" + verdict.summary
+                verdict.decision = "rework"
+                break
+    if _resolved_missing(verdict, payload, coverage, cast):
+        verdict.issues.clear()
+        verdict.decision = "pass"
+        verdict.summary = "当前人物证据覆盖全部缺人复核帧，上一版缺陷已消失。"
+    return overlay
 
 
 def evidence_limit(d, stage):
@@ -120,9 +200,14 @@ def review_inputs(d,p,plan,shot,jid,stage,*,supplement=0,refs_override=None,cont
     if stage == "video":
         # Use the shot and real voice timing, never the writer's invented dialogue.
         writer = job["payload"].get("prompt_job")
-        source = p.store.get(writer)["payload"].get("context",{}) if writer else {}
-        context["performance"] = {"intent": shot.action,
-                                  "camera": shot.camera, "dialogue": source.get("dialogue", [])}
+        source = p.store.get(writer)["payload"].get("context",{}) if writer else job["payload"].get("performance",{})
+        view = shot
+        if job["payload"].get("provider") == "aliyun" and job["payload"].get("video_prompt_version") == 2:
+            from .cloud_generation import solo_video, video_view
+            view = video_view(plan, shot)
+            context["solo_video"] = solo_video(plan, shot)
+        context["performance"] = {"intent": view.action,
+                                  "camera": view.camera, "dialogue": source.get("dialogue", [])}
     checks = repair_focus.review_targets(d, p.store, shot, job, stage)
     if context.get("source_diagnosis"):
         checks = checks + context["source_diagnosis"]["targets"]
@@ -131,7 +216,7 @@ def review_inputs(d,p,plan,shot,jid,stage,*,supplement=0,refs_override=None,cont
     policy={"version":VERSION,"model":d.production_settings.quality.vision_model,"host":p.settings.aliyun.base_url,
             "supplement":supplement,"sampling":d.production_settings.quality.video_sampling.model_dump()}
     if stage in {"image","video"}:
-        policy["review_prompt_version"]=2
+        policy["review_prompt_version"]=3 if "solo_video" in context else 2
     payload={"source_job":jid,"source_sha256":sha,"context":context,"policy":policy}
     if supplement:
         review_regions.bind(p.store, payload)
@@ -164,6 +249,7 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
     sha,job,paths,basis,anchors,context,policy,payload=review_inputs(d,p,plan,shot,jid,stage,supplement=supplement,refs_override=refs_override,context_extra=context_extra,prior_issues=prior_issues)
     primary=stage=='identity' and context.get('casting_audition')==PRIMARY_AUDITION
     portrait=primary or stage=="outfit"
+    cloud_video = stage == "video" and policy.get("review_prompt_version") == 3
     if portrait:
         from . import portrait_review
     rid=p.ensure(plan.project_id,d.report["snapshot_hash"][:20],"director_review",shot.shot_id+"_"+stage,payload,[jid])
@@ -341,6 +427,9 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
                 d.budget.submitted(key,{"simulated":True});receipt={"value":value,"provider":"injected"}
             else:
                 schema=response_schema(VisualVerdict,text_requirements=shot.text_requirements,primary_audition=primary,portrait=portrait)
+                if cloud_video:
+                    schema["properties"]["unexpected_overlay"] = {"type": "boolean"}
+                    schema["required"] = ["decision", "unexpected_overlay"]
                 requirements_text={"text":json.dumps(request_context,ensure_ascii=False)}
                 content=[] if stage=="image" else [requirements_text]
                 for frame in frames:content.extend([{"text":f"结果帧 {frame['index']}，镜头内时间 {frame['relative_at']}，角色 {frame['role']}："},{"image":image_data(Path(frame["path"]))}])
@@ -399,12 +488,23 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
                     system+=("过肩、背影、手部只核对可见部分，未露脸用identity=not_applicable，完全消失才报缺人。"
                              "服装细节以本人本套已锁定的服装图为准，无图按文字。遵守明确的剧情换装、干湿、污损等变化。"
                              "发尾、衣褶、光影、表情、微动作幅度和轻微时差不算换人或错装，不影响剧情就pass，不据此填mismatch或false。"
-                             "明显换脸、缺人或多出人物、严重错装、场景错误、明显畸变、动态视频关键动作缺失、意外黑闪屏或中断才返工。"
+                             "明显换脸、缺人或多出人物、严重错装、场景错误、明显畸变、动态视频关键动作缺失、意外黑闪屏或中断"
+                             + ("以及意外字幕、乱码或水印须返工。" if cloud_video else "才返工。") +
                              "轻微动作或画面瑕疵如需记录，填noncritical=true，维持pass。")
                 if shot.text_requirements:
                     system+="按text_requirements核对文字，exact对照原文，story_free允许剧情文字，不自行添加拼写要求。"
                 if context.get("repair_checks") or origin:
                     system+="重点核对标注的问题区域、时间窗及其相邻画面，仍审查整体画面。"
+                if stage=="video" and context.get("repair_checks"):
+                    system+=("repair_checks仅标注上一版的历史缺陷和本次复核重点。"
+                             "按当前候选逐人填写实际可见的frame_indices。仍有缺陷时写明当前证据和时段。"
+                             "已解决的问题不得写入issues，不得因与旧记录不一致判rework。当前无其他问题时直接pass。")
+                if cloud_video:
+                    system+=("当前为未加字幕的原始视频。逐帧查看采样画面，尤其画面下方。unexpected_overlay 必填。"
+                             "意外字幕、对白文字、乱码或水印即使和台词一致也须填true，报distortion、noncritical=false、rework，"
+                             "注明时间和可见文字，不得按轻微瑕疵或台词校对放行。剧情要求的场内文字除外。")
+                    if context["solo_video"]:
+                        system+="全程仅允许指定的一个人入画。画外人局部、肩背或拉远后新增人物也计入人数，报extra_subject。"
                 system+="可用字段 "+json.dumps(schema,ensure_ascii=False)
                 from .role_contracts import request_evidence
                 request_evidence(directory,"director-review",request_context,system,schema,policy["model"],content=content,source_paths=[*[f["path"] for f in frames],*labels])
@@ -432,6 +532,8 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
         # Unrequested annotations must not override the visual decision.
         if stage=="video":
             verdict.checks.clear()
+        overlay = cloud_video and cloud_video_findings(
+            verdict, value, job["payload"], coverage, {p.character_id for p in shot.characters}, context["solo_video"])
         if primary and verdict.decision=="pass" and (verdict.identity_passed is not None
                 or any(person.identity in {"match","mismatch"} for person in verdict.subjects)):
             # There is no prior face to match. Keep the original response as evidence.
@@ -448,6 +550,8 @@ async def review(d,p,plan,shot,jid,stage,*,supplement=0,parent=None,refs_overrid
         if portrait and request.get("portrait_policy")==portrait_review.VERSION:
             details["portrait_review"]=portrait_review.apply_portrait_facts(verdict,value,context,sha)
         final=verdict.model_dump()
+        if overlay:
+            final["unexpected_overlay"] = True
         if details and details["portrait_review"]["corrected"]:
             final["portrait_correction"]=digest(details["portrait_review"])
         path=directory/"review.json"

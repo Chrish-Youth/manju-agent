@@ -16,6 +16,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from .models import Plan, Settings
+from .generation import CloudOptions, Generation, require_local_project
 from .util import AgentError, digest, read_json, safe_error, write_json
 
 MAX_STORY_CHARACTERS = 50000
@@ -69,8 +70,9 @@ def read_script(path: Path) -> str:
     return text
 
 
-def frame_dimensions(aspect: str, settings: Settings) -> tuple[int, int]:
-    short = min(settings.media.width, settings.media.height)
+def frame_dimensions(aspect: str, settings: Settings, resolution="") -> tuple[int, int]:
+    """Use the selected cloud short edge, or the original local canvas."""
+    short = int(resolution.removesuffix("P")) if resolution else min(settings.media.width, settings.media.height)
     if aspect == "1:1":
         return short, short
     long = round(short * 16 / 9 / 2) * 2
@@ -99,10 +101,33 @@ class DesktopProject:
     last_error: str = ""
     production_strategy: str = "manual"
     hd: bool = False
+    production_mode: str = "local"
+    image_model: str = ""
+    video_model: str = ""
+    video_resolution: str = ""
+    audio_mode: str = ""
+    # Legacy records were created only on first production, never by saving a draft.
+    generation_started: bool = True
+    max_repairs_per_shot: int | None = None
 
     def __post_init__(self):
         if not PROJECT_ID.fullmatch(self.project_id):
             raise AgentError("保存的项目编号不合法")
+        Generation.read(self)
+        if self.production_mode == "cloud" and self.max_repairs_per_shot is None:
+            self.max_repairs_per_shot = 1
+
+    @property
+    def generation_locked(self):
+        return self.generation_started or bool(self.plan_path or self.output_path)
+
+    def production_settings(self, settings):
+        if self.production_mode != "cloud":
+            return settings
+        frozen = settings.model_copy(deep=True)
+        frozen.media.width, frozen.media.height = frame_dimensions(self.aspect, settings, self.video_resolution)
+        frozen.autonomy.max_repairs_per_shot = self.max_repairs_per_shot
+        return frozen
 
 
 class DesktopWorkspace:
@@ -115,7 +140,16 @@ class DesktopWorkspace:
         project.updated_at = time.time()
         write_json(self.directory / "projects" / (project.project_id + ".json"), asdict(project))
 
-    def prepare(self, name, story, seconds, aspect, static_only, settings, previous=None):
+    def load(self, project_id: str) -> DesktopProject | None:
+        if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
+            return None
+        path = self.directory / "projects" / (project_id + ".json")
+        if not path.is_file():
+            return None
+        return DesktopProject(**read_json(path))
+
+    def prepare(self, name, story, seconds, aspect, static_only, settings, previous=None, *,
+                generation=None, draft=False):
         name, story = name.strip(), story.strip()
         if not name or len(name) > 80:
             raise AgentError("请填写 1–80 个字的项目名称")
@@ -125,10 +159,32 @@ class DesktopWorkspace:
             raise AgentError(f"目标时长需大于 0，且不超过 {settings.limits.max_project_seconds:g} 秒")
         if aspect not in ("9:16", "16:9", "1:1"):
             raise AgentError("请选择竖屏、横屏或方形画幅")
-        fingerprint = digest([name, story, seconds, aspect])
-        width, height = frame_dimensions(aspect, settings)
-        if previous and previous.fingerprint == fingerprint:
+        if previous is not None:
+            disk = self.load(previous.project_id)
+            if disk is not None:
+                if ((disk.generation_locked and not previous.generation_locked)
+                        or disk.plan_path != previous.plan_path
+                        or disk.output_path != previous.output_path):
+                    raise AgentError("项目已在其他窗口或命令行开始制作或更新，请先刷新或复制剧本新建。")
+                if draft and disk.generation_locked:
+                    raise AgentError("项目已开始制作，请先复制剧本新建。")
+                previous = disk
+        spec = Generation.read(generation if generation is not None else previous or {})
+        if previous and previous.generation_locked and spec != Generation.read(previous):
+            raise AgentError("项目已开始制作。请复制剧本新建项目，再更换制作模式或规格。")
+        identity = [name, story, seconds, aspect]
+        if spec.production_mode == "cloud":
+            spec.validate_cloud(CloudOptions.load(self.root))
+            identity.append(spec.model_dump())
+        fingerprint = digest(identity)
+        # A draft keeps the editing canvas. Freeze export dimensions when production starts.
+        width, height = frame_dimensions(aspect, settings, spec.video_resolution if not draft else "")
+        if previous and previous.fingerprint == fingerprint and spec == Generation.read(previous):
+            if draft and previous.production_mode == "cloud" and previous.generation_locked:
+                width, height = previous.width, previous.height
             previous.static_only, previous.width, previous.height = static_only, width, height
+            if not draft:
+                previous.generation_started = True
             self.save(previous)
             return previous
         now = time.time()
@@ -137,7 +193,8 @@ class DesktopWorkspace:
         path = self.directory / "inputs" / (pid + ".txt")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(story, encoding="utf-8")
-        project = DesktopProject(pid, name, fingerprint, str(path), seconds, aspect, static_only, width, height, now, now)
+        project = DesktopProject(pid, name, fingerprint, str(path), seconds, aspect, static_only, width, height, now, now,
+                                 **spec.model_dump(), generation_started=not draft)
         project.production_strategy=settings.autonomy.default_strategy
         self.save(project)
         return project
@@ -176,7 +233,7 @@ def worker_python():
 def run_cli(root, arguments, on_line):
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
-    if arguments and arguments[0] == "render":
+    if arguments and arguments[0] in {"plan", "render"}:
         env["MANJU_DESKTOP_KEEP_CANCEL"] = "1"
     command = [worker_python(), "-u", "-m", "manju_agent", "--root", str(root), *arguments]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -207,7 +264,9 @@ def plan_summary(plan: Plan):
 
 class DesktopWorker:
     """Only this worker touches subprocesses; Tk receives queued events."""
-    def __init__(self, workspace, project, action, emit, *, invoke=run_cli, retry_failed=False, retry_unknown=False):
+    def __init__(self, workspace, project, action, emit, *, invoke=run_cli, retry_failed=False, retry_unknown=False, cloud_scope=None, accept_unverified=False):
+        self.cloud_scope = cloud_scope
+        self.accept_unverified = accept_unverified
         self.workspace, self.project, self.action, self.emit = workspace, project, action, emit
         self.live_project=project
         self.published_plan_path=project.plan_path if project else ""
@@ -246,6 +305,14 @@ class DesktopWorker:
             return True
 
     def command(self, args, *, check=False):
+        if self.action == "enhance" and self.project.production_mode == "cloud":
+            args = [*args, "--production-mode", "cloud"]
+        elif self.cloud_scope:
+            args = [*args, "--production-mode", "cloud", "--confirm-cloud", self.cloud_scope]
+            if self.accept_unverified:
+                args += ["--accept-unverified"]
+            if args[0] == "doctor":
+                args += ["--project", self.project.project_id]
         lines = []
         def on_line(line):
             clean = safe_error(RuntimeError(line))
@@ -269,6 +336,29 @@ class DesktopWorker:
 
     def run(self):
         try:
+            if self.project:
+                try:
+                    if self.action == "enhance" and self.project.production_mode == "cloud":
+                        from .cloud_preflight import blocked, saved_project
+                        if (self.cloud_scope or self.retry_unknown or not self.project.output_path
+                                or self.project != saved_project(self.workspace.root, self.project.project_id)):
+                            raise blocked("请重新打开已交付的原版，再进行本地放大。")
+                    elif self.cloud_scope:
+                        from .cloud_preflight import blocked, require_scope, saved_project
+                        root = self.workspace.root
+                        if (self.action not in {"make", "plan", "render", "keyframes"} or self.retry_unknown
+                                or self.project != saved_project(root, self.project.project_id)):
+                            raise blocked("请重新打开原项目并检查制作操作。")
+                        settings = Settings.load(root)
+                        require_scope(root, settings, self.project.project_id, self.cloud_scope)
+                        self.project.width, self.project.height = frame_dimensions(
+                            self.project.aspect, settings, self.project.video_resolution)
+                    else:
+                        Generation.read(self.project).require_local()
+                        require_local_project(self.workspace.root, self.project.project_id)
+                except (AgentError, OSError, ValueError) as exc:
+                    self.emit("failed", safe_error(exc))
+                    return
             # Clear a previous run's stop marker before dispatch, never in the child
             # after a new stop request has already arrived from the window.
             with self.cancel_lock:
@@ -296,6 +386,10 @@ class DesktopWorker:
                 return
             project = self.project
             if self.action == "plan" or (self.action == "make" and not project.plan_path):
+                # phase() publishes this copy before dispatch. A failed child must
+                # never leave the parent free to overwrite its cloud spec lock.
+                if self.cloud_scope:
+                    project.generation_started = True
                 self.phase("正在生成分镜")
                 args = ["plan", "--story", project.story_file, "--project", project.project_id, "--seconds", str(project.seconds), "--aspect", project.aspect]
                 args.extend(["--strategy",project.production_strategy])
@@ -311,7 +405,13 @@ class DesktopWorker:
                 project.plan_path = str(plan_path)
                 project.production_strategy=plan.production_strategy
                 project.last_error = ""
-                self.publish()
+                published = self.publish()
+                if self.cloud_scope:
+                    from .cloud_preflight import next_plan_scope
+                    if not published:
+                        raise AgentError("项目已有新版本，停止后续云端派发。")
+                    self.cloud_scope = next_plan_scope(self.workspace.root, Settings.load(self.workspace.root),
+                                                       project.project_id, self.cloud_scope, plan)
                 self.emit("plan", {"path": project.plan_path, "shots": len(plan.shots), "dialogue": len(plan.dialogue)})
             if self.cancelled.is_set():
                 project.stage = "已暂停" if self.pause_requested else "已停止"
@@ -337,15 +437,18 @@ class DesktopWorker:
                     self.publish()
                     self.emit("complete", {"character_confirmation": True})
                     return
-            if (self.workspace.root / "config.json").is_file():
+            if project.production_mode == "local" and (self.workspace.root / "config.json").is_file():
                 project.width, project.height = frame_dimensions(project.aspect, Settings.load(self.workspace.root))
                 self.publish()
-            self.phase("正在高清精修，直出版可播放" if self.action=="enhance" else "正在生成画面和配音")
+            if self.action == "enhance" and project.production_mode == "cloud":
+                self.phase("正在本地放大，原版可播放")
+            else:
+                self.phase("正在高清精修，直出版可播放" if self.action=="enhance" else "正在生成画面和配音")
             args = ["render", "--plan", project.plan_path, "--width", str(project.width), "--height", str(project.height)]
             args.extend(["--strategy",project.production_strategy])
             if self.action=="enhance":
                 args.append("--hd-only")
-            elif project.hd and not project.static_only and project.production_strategy!="manual" and self.action!="keyframes":
+            elif project.production_mode == "local" and project.hd and not project.static_only and project.production_strategy!="manual" and self.action!="keyframes":
                 args.append("--hd")
             if self.action == "keyframes":
                 args.extend(["--keyframes-only","--no-voice","--static-only"])

@@ -334,6 +334,51 @@ test('recovery links target distinct warnings on the same shot without dispatchi
   assert.deepEqual(app.calls,[['view','review']]);
 });
 
+function deliveryDesk(){
+  const app=desk([{...item,review_id:'manual'},{...item,shot_id:'s2',review_id:'image'},
+    {...item,shot_id:'s2',review_id:'motion',can_decide:false,category:'delivery_warning'}]);
+  const {ctx,nodes,calls,state}=app,TimelineMath=require('../manju_agent/web/timeline.js');
+  Object.assign(state,{output:'/film',director_current:true,shots:['s1','s2'].map(shot_id=>({shot_id,clip_duration:3.583333})),
+    director:{dynamic_shots:1,shot_warnings:{s2:{video:{}}}},
+    recovery_tasks:[{action:'review-warning',shot_id:'s2',stage:'video',review_id:'motion'}]});
+  nodes['show-pending']={dataset:{action:'review-warning'}};
+  nodes['film-warnings']={querySelectorAll:()=>state.shots.map(({shot_id})=>({dataset:{shotId:shot_id},
+    focus:()=>calls.push(['focus',shot_id]),scrollIntoView:()=>{}}))};
+  Object.assign(ctx,{TimelineMath,timelineLayout:TimelineMath.layout(state.shots),view:'storyboard',
+    changeView:async next=>{ctx.view=next;calls.push(['view',next]);},stopPlayback:()=>{},
+    seekPreview:time=>calls.push(['seek',TimelineMath.locate(ctx.timelineLayout.items,Math.floor(time*1000)/1000).index])});
+  const source=fs.readFileSync(path.join(__dirname,'../manju_agent/web/app.js'),'utf8');
+  vm.runInContext(source.slice(source.indexOf('function locateFilmShot('),source.indexOf('function deliveryFact(')),ctx);
+  vm.runInContext(source.slice(source.indexOf('$("show-pending").onclick='),source.indexOf('$("import").onclick=')),ctx);
+  return app;
+}
+test('delivery banner focuses and seeks the warned shot with no automatic redo',async()=>{
+  const {nodes,calls}=deliveryDesk();
+  await nodes['show-pending'].onclick();
+  assert.deepEqual(calls,[['view','film'],['focus','s2'],['seek',1]]);
+});
+test('delivery banner preserves the exact review fallback and manual review priority',async()=>{
+  for(const manual of [false,true]){
+    const {nodes,state,ctx,calls}=deliveryDesk();
+    if(manual)state.next_action='human-review';else state.director_current=false;
+    await nodes['show-pending'].onclick();
+    assert.deepEqual(calls,[['view','review']]);
+    assert.equal(vm.runInContext('humanReviewSelected',ctx),manual?'manual':'motion');
+  }
+});
+test('cost shortcut returns to delivery at the bottom and resets on scrolling back',()=>{
+  const {ctx,nodes}=deliveryDesk();
+  const jump=nodes['cost-jump']=new Element('button');jump.firstChild={};
+  const panel=nodes['film-inspector']={scrollTop:300,scrollHeight:700,clientHeight:400};
+  nodes['production-cost']={hidden:false};
+  ctx.updateCostJump();
+  assert.equal(jump.firstChild.textContent,'返回交付');
+  assert.equal(jump['aria-controls'],'film-message');
+  panel.scrollTop=0;ctx.updateCostJump();
+  assert.equal(jump.firstChild.textContent,'费用明细');
+  assert.equal(jump['aria-controls'],'production-cost');
+});
+
 test('only unresolved attempts get a lookup button, while the recovered attempt remains visible',async()=>{
   const {app,body,ctx}=recoveryDesk(null);
   app.state.recovery_tasks=[

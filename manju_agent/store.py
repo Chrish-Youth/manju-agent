@@ -1,21 +1,49 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
-from .util import AgentError, canonical, digest, file_hash
+from .util import AgentError, UnknownSubmission, canonical, digest, file_hash
+
+
+def _shot_lineage(logical_id: str) -> set[str]:
+    """Return a shot ID and every split-parent ancestor (e.g. s1_p1_p2 -> s1_p1 -> s1)."""
+    ancestors = {logical_id}
+    current = logical_id
+    while True:
+        parent = re.sub(r"_p\d+$", "", current)
+        if parent == current or not parent:
+            break
+        ancestors.add(parent)
+        current = parent
+    return ancestors
 
 
 class Store:
-    def __init__(self, path: Path, *, preview=False):
+    def __init__(self, path: Path, *, preview=False, read_only=False):
         self.path=Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+        if read_only:
+            self.db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)
+            preview = True
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
+        if not read_only:
+            self._init_tables()
+        # Only share verification results within one read transaction.
+        self._preview_jobs = {} if preview else None
+        self._preview_hashes = {} if preview else None
+        if preview:
+            self.db.execute("PRAGMA query_only=ON")
+            self.db.execute("BEGIN")
+
+    def _init_tables(self):
         with self.db:
             self.db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -84,13 +112,6 @@ class Store:
                 );
             """)
 
-        # The workbench owns this connection for exactly one read transaction.
-        self._preview_jobs = {} if preview else None
-        self._preview_hashes = {} if preview else None
-        if preview:
-            self.db.execute("PRAGMA query_only=ON")
-            self.db.execute("BEGIN")
-
     def close(self):
         self.db.close()
 
@@ -150,11 +171,19 @@ class Store:
 
     def update(self, jid: str, state: str, *, prompt_id=None, result=None, error=None):
         with self.lock, self.db:
+            detail = {"state": state, "error": error}
+            if isinstance(result, dict) and "cloud_usage" in result:
+                # Preserve the confirmed quantity even if a later reset discards the file.
+                from .production_cost import receipt_event
+                receipt, usage = receipt_event(self, jid, state, result["cloud_usage"], prompt_id,
+                                               request_id=result.get("request_id"))
+                detail.update(receipt)
+                result = {**result, "cloud_usage": usage}
             self.db.execute("UPDATE jobs SET state=?,prompt_id=COALESCE(?,prompt_id),result=COALESCE(?,result),error=?,updated=? WHERE job_id=?", (state, prompt_id, canonical(result) if result is not None else None, error, time.time(), jid))
-            self.db.execute("INSERT INTO events(job_id,at,detail) VALUES(?,?,?)", (jid, time.time(), canonical({"state": state, "error": error})))
+            self.db.execute("INSERT INTO events(job_id,at,detail) VALUES(?,?,?)", (jid, time.time(), canonical(detail)))
 
-    def begin(self, jid: str):
-        with self.lock, self.db:
+    def require_dependencies(self, jid: str):
+        with self.lock:
             missing = self.db.execute("SELECT j.state FROM dependencies d JOIN jobs j ON d.dependency=j.job_id WHERE d.job_id=? AND j.state!='succeeded'", (jid,)).fetchall()
             if missing:
                 raise AgentError("上游任务尚未完成")
@@ -170,9 +199,107 @@ class Store:
                 assessment=self.assessment(row["token"]) if row["token"] else None
                 if source["result"]["files"][0]["sha256"] != row["sha256"] or row["token"] and (not current(self,assessment) or assessment["binding"]["job_id"]!=row["dependency"] or assessment["binding"]["output_sha256"]!=row["sha256"]):
                     raise AgentError("上游检查或采用已失效", code="dependency_acceptance_stale", category="review_inconclusive", objects=[row["dependency"]])
-            self.db.execute("UPDATE jobs SET state='submitting',attempts=attempts+1,error=NULL,updated=? WHERE job_id=?", (time.time(), jid))
 
-    def event(self, jid: str, detail: dict):
+    def _cloud_boundary(self, row):
+        payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+        kind, lid = row["kind"], row["logical_id"]
+        casting_decision = payload.get("casting_decision")
+        has_decision = isinstance(casting_decision, str) and bool(casting_decision)
+        is_casting = kind == "look_candidate"
+        if not is_casting and kind == "image_candidate":
+            basis_id = payload.get("repair_basis_job")
+            is_casting = has_decision or (
+                isinstance(basis_id, str) and bool(self.db.execute(
+                    "SELECT 1 FROM jobs WHERE job_id=? AND project_id=? AND logical_id=? AND kind='look_candidate'",
+                    (basis_id, row["project_id"], lid)).fetchone())
+            )
+        if is_casting:
+            keys = {lid}
+            # Workbench manual looks use character_id as logical_id, while director looks
+            # use look_<digest([character_id, outfit_id])[:16]>. Map both into one boundary.
+            if kind == "look_candidate" and not has_decision:
+                oid = (payload.get("outfit_id") or None) if payload.get("kind") != "character" else None
+                keys.add("look_" + digest([lid, oid])[:16])
+            return "casting", keys
+        if kind in ("image", "image_candidate"):
+            return "image", lid
+        if kind in ("video", "video_candidate"):
+            return "video", lid
+        return kind, lid
+
+    def has_pending_cloud_shot(self, project_id: str, shot_id: str) -> bool:
+        """True if this shot or any split ancestor/descendant has an unresolved cloud task."""
+        target = _shot_lineage(shot_id)
+        with self.lock:
+            rows = self.db.execute(
+                """SELECT job_id, project_id, logical_id, kind, payload FROM jobs
+                   WHERE project_id=? AND attempts>0 AND state NOT IN ('failed','succeeded')
+                   AND json_extract(payload,'$.provider')='aliyun'""", (project_id,)).fetchall()
+            for row in rows:
+                family, lid = self._cloud_boundary(row)
+                if family != "casting" and (lid in target or shot_id in _shot_lineage(lid)):
+                    return True
+        return False
+
+    def revert_unsubmitted(self, jid: str, state: str, attempts: int, *, cloud_run=None):
+        """Roll back an attempt that stopped before any external call could be dispatched."""
+        with self.lock, self.db:
+            reverted = self.db.execute(
+                "UPDATE jobs SET state=?,attempts=?,error=NULL,updated=? "
+                "WHERE job_id=? AND state='submitting' AND attempts=? AND prompt_id IS NULL AND result IS NULL",
+                (state, attempts, time.time(), jid, attempts + 1))
+            if cloud_run and reverted.rowcount:
+                # Keep the audit entry without attributing a later POST to this round.
+                self.db.execute(
+                    """UPDATE events SET detail=json_set(detail,'$.type','cloud_not_sent')
+                       WHERE job_id=? AND json_extract(detail,'$.type')='cloud_submission'
+                       AND json_extract(detail,'$.run_id')=? AND json_extract(detail,'$.attempt')=?""",
+                    (jid, cloud_run, attempts + 1))
+
+    def begin(self, jid: str, *, cloud_run=None, repair=False):
+        with self.lock, self.db:
+            self.require_dependencies(jid)
+            sql = "UPDATE jobs SET state='submitting',attempts=attempts+1,error=NULL,updated=? WHERE job_id=?"
+            if cloud_run is None:
+                self.db.execute(sql, (time.time(), jid))
+            else:
+                # Claim once across SQLite connections, even after a generic reset.
+                # The attempt and its round must be durable together before POST.
+                from .production_cost import record_submission
+                claimed = self.db.execute(sql + " AND state='planned' AND attempts=0 AND prompt_id IS NULL "
+                                          "AND result IS NULL", (time.time(), jid))
+                if not claimed.rowcount:
+                    raise UnknownSubmission("云端任务已有提交记录，请核对原任务。")
+                # A repair and its original share a submission boundary: shot
+                # keyframes with shot repairs (and split ancestors), portraits
+                # across workbench/director namespaces with casting repairs, and
+                # videos with video repairs. Tail frames stay independent, and
+                # portraits never collide with shot IDs.
+                cur = self.db.execute(
+                    "SELECT job_id, project_id, logical_id, kind, payload FROM jobs WHERE job_id=?",
+                    (jid,)).fetchone()
+                cur_family, cur_target = self._cloud_boundary(cur)
+                cur_lineage = None if cur_family == "casting" else _shot_lineage(cur_target)
+                others = self.db.execute(
+                    """SELECT job_id, project_id, logical_id, kind, payload FROM jobs
+                       WHERE project_id=? AND job_id<>? AND attempts>0
+                       AND state NOT IN ('failed','succeeded')
+                       AND json_extract(payload,'$.provider')='aliyun'""",
+                    (cur["project_id"], jid)).fetchall()
+                for old in others:
+                    old_family, old_target = self._cloud_boundary(old)
+                    if old_family != cur_family:
+                        continue
+                    if cur_family == "casting":
+                        conflict = bool(cur_target & old_target)
+                    else:
+                        conflict = old_target in cur_lineage or cur_target in _shot_lineage(old_target)
+                    if conflict:
+                        target = "同角色定妆" if cur_family == "casting" else "同镜头"
+                        raise UnknownSubmission(f"{target}原任务仍待核对，不能因输入变化重新提交。")
+                record_submission(self, jid, cloud_run, repair=repair)
+
+    def event(self, jid: str | None, detail: dict):
         with self.lock, self.db:
             self.db.execute("INSERT INTO events(job_id,at,detail) VALUES(?,?,?)", (jid, time.time(), canonical(detail)))
 

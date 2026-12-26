@@ -30,8 +30,8 @@ def migrate(source, facts_path, target):
     return {"plan":str(saved), "issues":issues_for(plan), "ready":False}
 
 
-def review_manually(source, target, note):
-    plan = Plan.model_validate(read_json(Path(source)))
+def confirm_semantics(plan, note):
+    """Bind an explicit human review to this exact, structurally valid plan."""
     if not plan.story_facts or not note.strip():
         fail("manual_review_evidence", "需要统一故事事实和人工检查说明")
     found = issues_for(plan,semantic=False)
@@ -40,4 +40,9 @@ def review_manually(source, target, note):
     if plan.semantic_review and plan.semantic_review.decision == "blocked" and plan.semantic_review.requirements_hash == requirements(plan):
         fail("manual_review_known_error", "当前语义审查已发现明确错误，请先修正要求，不能直接放行")
     plan.semantic_review = SemanticReview(decision="pass", requirements_hash=requirements(plan), actor="user",model="manual",note=note)
+
+
+def review_manually(source, target, note):
+    plan = Plan.model_validate(read_json(Path(source)))
+    confirm_semantics(plan, note)
     return {"plan":str(save_copy(source,target,plan,action="manual_semantic_review")), "review":plan.semantic_review.model_dump()}

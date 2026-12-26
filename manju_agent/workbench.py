@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from contextlib import closing
 from functools import cache
+import hashlib
 import json
 import mimetypes
 import os
@@ -17,6 +18,8 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 import httpx
 from .desktop import DesktopProject, DesktopWorker, DesktopWorkspace, frame_dimensions, read_script
+from .generation import CloudOptions, Generation, require_local_project
+from .production_cost import estimate, production_cost
 from .models import Plan, Settings
 from .references import import_asset,resolve,fingerprint,review_references
 from .routes import status as route_status
@@ -34,8 +37,10 @@ from .util import AgentError, digest, file_hash, read_json, safe_error, write_js
 
 
 class Workbench:
-    def __init__(self, root: Path, *, worker_factory=DesktopWorker):
+    def __init__(self, root: Path, *, worker_factory=DesktopWorker, cloud_transport=None):
         self.root = root.resolve()
+        self.cloud_transport = cloud_transport
+        self.cloud_confirmation = None
         self.workspace = DesktopWorkspace(self.root)
         self.worker_factory = worker_factory
         self.lock = self.workspace.lock
@@ -57,22 +62,28 @@ class Workbench:
         self.form["strategy"]=self.settings.autonomy.default_strategy
         self._import_existing()
         projects = self.workspace.history()
+        draft = {}
         try:
             draft = read_json(self.workspace.directory / "draft.json")
+            if not isinstance(draft, dict):
+                draft = {}
             self.form.update({k: draft[k] for k in self.form if k in draft})
             self.form["aspect"] = {"竖屏 9:16": "9:16", "横屏 16:9": "16:9", "方形 1:1": "1:1"}.get(self.form["aspect"], self.form["aspect"])
             self.project = next((p for p in projects if p.project_id == draft.get("project_id")), None)
         except (OSError, ValueError, TypeError):
             pass
-        if not self.project and not self.form["story"] and projects:
+        if not self.project and not self.form["story"] and projects and "production_mode" not in draft:
             self._select(next((p for p in projects if p.output_path), projects[0]))
         elif self.project:
             self.phase = self.project.stage
             if "strategy" not in draft:self.form["strategy"]=self.project.production_strategy
+            if self.project.generation_locked or "production_mode" not in draft:
+                self.form.update(Generation.read(self.project).model_dump())
 
     @staticmethod
     def empty_form():
-        return {"name": "我的漫剧", "story": "", "seconds": 30, "aspect": "9:16", "static_only": False,"hd":False,"strategy":"autonomous"}
+        return {"name": "我的漫剧", "story": "", "seconds": 30, "aspect": "9:16", "static_only": False,
+                "hd":False, "strategy":"autonomous", **Generation().model_dump()}
 
     def _rows(self, sql, args=()):
         path = self.root / "data/state.db"
@@ -94,11 +105,13 @@ class Workbench:
     def _import_existing(self):
         known = {p.project_id for p in self.workspace.history()}
         for row in self._rows("SELECT * FROM revisions"):
-            if row["project_id"] in known:
+            if row["project_id"] in known or (self.workspace.directory / "projects" / (row["project_id"] + ".json")).exists():
                 continue
             try:
                 path = self._owned(row["path"])
-                plan = Plan.model_validate(read_json(path))
+                raw = read_json(path)
+                Generation.read(raw).require_local()
+                plan = Plan.model_validate(raw)
                 if plan.project_id != row["project_id"]:
                     continue
                 source_story = path.parent / "story.txt"
@@ -124,11 +137,31 @@ class Workbench:
     def _select(self, project):
         self.project = project
         self.form = {"name": project.name, "story": Path(project.story_file).read_text(encoding="utf-8"), "seconds": project.seconds, "aspect": project.aspect, "static_only": project.static_only,"hd":project.hd,"strategy":project.production_strategy}
+        self.form.update(Generation.read(project).model_dump())
         self.selected = 0
         self.phase, self.error, self.logs = project.stage, project.last_error, []
 
     def save_draft(self):
         write_json(self.workspace.directory / "draft.json", {**self.form, "project_id": self.project.project_id if self.project else ""})
+
+    def _keep_script_draft(self):
+        # draft.json is the startup form. Preserve unfiled work before replacing it.
+        if not self.form["story"] or self._current_form(self.form):
+            return
+        path = self.workspace.directory / "script-drafts" / (digest(self.form) + ".json")
+        write_json(path, self.form)
+
+    def _script_drafts(self):
+        rows = []
+        for path in (self.workspace.directory / "script-drafts").glob("*.json"):
+            try:
+                form = read_json(path)
+                if digest(form) == path.stem:
+                    rows.append(dict(id=path.stem, name=form["name"], preview=form["story"][:90],
+                                     saved=path.stat().st_mtime))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return sorted(rows, key=lambda row: row["saved"], reverse=True)
 
     def _plan(self, report=...):
         if self.project and self.project.plan_path:
@@ -155,6 +188,7 @@ class Workbench:
         self.settings.validate_plan(plan)
         path = self.root / "projects" / plan.project_id / "ui" / ("plan-" + digest(plan.model_dump())[:20] + ".json")
         write_json(path, plan.model_dump())
+        self.cloud_confirmation = None
         self.project.plan_path, self.project.output_path = str(path), ""
         self.project.stage = "新版本待制作" if self.busy else "修改待制作"
         if not self.busy:self.phase=self.project.stage
@@ -188,9 +222,69 @@ class Workbench:
                     and form["story"].strip()==Path(project.story_file).read_text(encoding="utf-8-sig").strip()
                     and float(form["seconds"])==project.seconds and form["aspect"]==project.aspect
                     and form.get("strategy",project.production_strategy)==project.production_strategy
+                    and (project.production_mode != "cloud" or form.get("hd") == project.hd)
+                    and Generation.read(form)==Generation.read(project)
                     and form["static_only"]==project.static_only)
-        except (OSError,KeyError,TypeError,ValueError,AttributeError):
+        except (OSError,KeyError,TypeError,ValueError,AttributeError,AgentError):
             return False
+
+    def _generation_state(self, data, store, plan):
+        project = self.project
+        data.update(project=None, generation_locked=False, generation_error="", cloud_options=None,
+                    cloud_available=self.cloud_transport is None,
+                    production_cost=None, cost_estimate=None)
+        if project:
+            data["project"] = {"project_id": project.project_id, **Generation.read(project).model_dump()}
+            data["generation_locked"] = project.generation_locked
+            if project.production_mode == "cloud":
+                # Receipts retain their own prices, even if the model is removed later.
+                data["production_cost"] = production_cost(store, project.project_id)
+        try:
+            from .bailian import live_blocker
+            options = CloudOptions.load(self.root)
+            data["cloud_options"] = options.model_dump()
+            for item, video in zip(data["cloud_options"]["video_models"], options.video_models):
+                item["live_blocker"] = live_blocker(options, video)
+            spec = Generation.read(self.form)
+            if spec.production_mode == "cloud":
+                model = spec.validate_cloud(options)
+                seconds = self.form["seconds"]
+                if type(seconds) in (int, float) and 0 < seconds <= self.settings.limits.max_project_seconds:
+                    requests = {}
+                    if plan and data["current_form"] and not self.form["static_only"] and model.api and options.image_api:
+                        from .cloud_generation import planned_requests
+                        requests = planned_requests(plan, spec, options, project.production_settings(self.settings),
+                                                    store, simulated=self.cloud_transport is not None)
+                    data["cost_estimate"] = estimate(
+                        plan if data["current_form"] else None, seconds, self.form["static_only"],
+                        request_seconds=requests,
+                        image_yuan_per_output=options.image_yuan_per_output,
+                        video_yuan_per_second=model.resolutions[spec.video_resolution])
+                    if live_blocker(options, model):
+                        quote = data["cost_estimate"]
+                        quote["reference_total"], quote["total"] = quote["total"], None
+        except AgentError as exc:
+            data["generation_error"] = str(exc)
+
+    def _prepare_project(self, form, *, draft=False):
+        candidate = {k: form.get(k, v) for k, v in self.form.items()}
+        strategy = candidate["strategy"]
+        if strategy not in {"manual", "casting_confirm", "autonomous"}:
+            raise AgentError("制作策略无效")
+        project = self.workspace.prepare(
+            candidate["name"], candidate["story"], float(candidate["seconds"]), candidate["aspect"],
+            bool(candidate["static_only"]), self.settings, self.project, generation=candidate, draft=draft)
+        project.production_strategy = strategy
+        project.hd = bool(candidate["hd"])
+        self.workspace.save(project)
+        self.project, self.form = project, candidate
+
+    def _require_local(self, form=None):
+        if self.project:
+            Generation.read(self.project).require_local()
+            require_local_project(self.root, self.project.project_id)
+        # A full form can arrive before its debounced draft save.
+        Generation.read(self.form if form is None else {**self.form, **form}).require_local()
 
     def _refresh_config(self):
         path=self.root/"config.json"
@@ -224,6 +318,14 @@ class Workbench:
                     continue
             yield {**item,"url":self._asset(item["path"],library_hash=item["sha256"])}
 
+    def _review_settings(self, settings):
+        """Display and submission must check the same frozen production inputs."""
+        frozen = self.project.production_settings(settings)
+        if frozen is settings:
+            frozen = settings.model_copy(deep=True)
+        frozen.media.width, frozen.media.height = self.project.width, self.project.height
+        return frozen
+
     def snapshot(self, *, include_library=False):
         with self.lock:
             if not self.busy:self._refresh_config()
@@ -239,6 +341,7 @@ class Workbench:
                 workflow=cache(Workflow)
                 data,review_refs=self._snapshot(store,plan,workflow)
                 data["current_form"]=self._current_form(self.form)
+                self._generation_state(data, store, plan)
                 # Use one consistent report for the queue, preview and task statistics.
                 if director and plan and not self.busy:
                     from .casting_queue import current_casting_report
@@ -259,9 +362,10 @@ class Workbench:
                 if plan and plan.production_strategy!="manual":
                     data["output"]=""
                 if director and plan:
+                    frozen = self._review_settings(self.settings)
                     if not self.busy:
                         from .director_budget import Budget
-                        ledger=Budget(store,plan.project_id,self.settings.autonomy,preview=True)
+                        ledger=Budget(store,plan.project_id,frozen.autonomy,preview=True)
                         if ledger.started is not None:director["budget"]=ledger.snapshot()
                     # Count explicit per-shot decisions, including those not yet replayed by production.
                     manual=store.db.execute(
@@ -270,7 +374,6 @@ class Workbench:
                         "AND json_extract(e.detail,'$.type')='human_review' GROUP BY 1",
                         (plan.project_id,)).fetchall()
                     director["manual_decisions"]=dict(manual)
-                    frozen=self.settings.model_copy(deep=True);frozen.media.width=self.project.width;frozen.media.height=self.project.height
                     from .review_scope import ReviewInputs, review_block
                     from .casting_queue import batch_blocker, candidates
                     inputs=ReviewInputs(self.root,frozen,workflow=workflow)
@@ -351,18 +454,24 @@ class Workbench:
                     # Playback depends on the verified export, not the inputs for another render.
                     if approved:
                         data["output"]=self._asset(approved["result"]["path"])
+                        if self.project.production_mode == "cloud":
+                            media = approved["payload"]["media"]
+                            data["direct_size"] = [media["width"], media["height"]]
                         if director.get("hd_job") and director.get("hd"):
                             from .delivery_audit import approved_export
                             enhanced=approved_export(store,frozen,plan,{**director,"delivery_job":director["hd_job"],"delivery":director["hd"]})
                             if enhanced and enhanced["payload"].get("edition")=="hd":
                                 data["hd_output"]=self._asset(enhanced["result"]["path"])
+                                if self.project.production_mode == "cloud":
+                                    media = enhanced["payload"]["media"]
+                                    data["hd_size"] = [media["width"], media["height"]]
                     if not data["output"]:
                         director["result_state"]="blocked"
                         director["last_problem"]={"code":"delivery_evidence_invalid",
                             "message":"当前成片缺少可核验的交付依据，请继续制作并重新核对",
                             "actions":["resume"],"objects":[plan.project_id]}
                 data["library"]=list(self._visible_library(store,plan,include_library))
-                if plan and plan.character_lock_enabled:
+                if plan and (plan.character_lock_enabled or self.project.production_mode == "cloud"):
                     data["casting_scope"]=digest(plan.model_dump())
                 data["routes"]=self.routes
                 data["settings"]["generation"]=self.settings.comfyui.model_dump()
@@ -385,6 +494,14 @@ class Workbench:
             from .story import issues_for, identity_proposals
             try: data["planning_issues"] = issues_for(plan) if plan else []
             except AgentError as exc: data["planning_issues"] = [exc.problem]
+            if plan and not self.busy:
+                review = self._edited_review(plan, data["planning_issues"])
+                if review:
+                    data["edit_review"] = review
+                    data["recovery_tasks"].insert(0, dict(kind="planning", action="confirm-edits",
+                        message="分镜内容已修改，请核对新版动作和台词。人工确认不调用模型。"))
+                    if data["next_action"] != "reconcile-job":
+                        data["next_action"] = "confirm-edits"
             data["story_analysis"] = {"mode":"facts" if plan and plan.story_facts else "legacy_not_analyzed", "review":plan.semantic_review.model_dump() if plan and plan.semantic_review else None}
             data["identity_proposals"] = identity_proposals(plan.story_facts) if plan and plan.story_facts else []
             data["casting_ready"] = data["character_lock_enabled"] and not data["casting_errors"]
@@ -429,10 +546,11 @@ class Workbench:
         quality_gate = True
         production_gate = True
         if plan:
-            dimensions = frame_dimensions(plan.aspect_ratio, self.settings)
+            dimensions = frame_dimensions(plan.aspect_ratio, self.settings, self.project.video_resolution)
             production_gate = (self.project.width, self.project.height) == dimensions
             upscale_hash = ""
-            if self.settings.upscale.enabled:
+            cloud = self.project.production_mode == "cloud"
+            if self.settings.upscale.enabled and not cloud:
                 try:
                     upscale_hash = workflow(self.settings.local_path(self.root, self.settings.upscale.workflow)).hash
                 except (AgentError, OSError, ValueError, KeyError, TypeError):
@@ -481,8 +599,14 @@ class Workbench:
                 if plan.character_lock_enabled and not reference_error:
                     try:
                         simulated = job.get("payload", {}).get("simulated", False)
-                        w = None if simulated else workflow(self.settings.local_path(self.root, self.settings.comfyui.reference_image_workflow if shot.image_route == "reference" else self.settings.comfyui.image_workflow))
+                        w = None if simulated or cloud else workflow(self.settings.local_path(self.root, self.settings.comfyui.reference_image_workflow if shot.image_route == "reference" else self.settings.comfyui.image_workflow))
                         expected_payload = image_payload(self.settings, plan, shot, w, items, simulated)
+                        if cloud:
+                            from .cloud_generation import BailianClient, cloud_payload
+                            route = Generation.read(self.project).route(CloudOptions.load(self.root))
+                            from .cloud_auth import service_url
+                            service = BailianClient.service if simulated else service_url(self.settings)
+                            expected_payload = cloud_payload(expected_payload, route, service, simulated)
                         expected_id = digest([plan.project_id, "image", shot.shot_id, digest(expected_payload)])[:32]
                         if expected_id in by_id:
                             job = store.get(expected_id)
@@ -547,7 +671,7 @@ class Workbench:
                 clip_current = not clip_media or (clip_media.get("width"), clip_media.get("height")) == dimensions
                 if clip_payload.get("is_video"):
                     previous_policy = clip_payload.get("upscale", {"enabled": False})
-                    clip_current = clip_current and previous_policy == upscale_policy(self.settings) and clip_payload.get("upscale_generation", 0) == shot.upscale_generation
+                    clip_current = clip_current and previous_policy == ({"enabled": False} if cloud else upscale_policy(self.settings)) and clip_payload.get("upscale_generation", 0) == shot.upscale_generation
                 if not clip_current:
                     production_gate = False
                     clip = ""
@@ -582,11 +706,13 @@ class Workbench:
                 selected_video = (vqa or {}).get("selected_job") or latest.get(("video", shot.shot_id), {}).get("job_id")
                 up_current = bool(self.settings.upscale.enabled and up_payload.get("source_job") == selected_video and up_payload.get("multiplier") == self.settings.upscale.multiplier and up_payload.get("split_latent") == self.settings.upscale.split_latent and up_payload.get("generation") == shot.upscale_generation and up_payload.get("workflow_hash") == upscale_hash and matches and upscale_job.get("job_id") in bound_jobs)
                 upscale_view = {"state": upscale_job.get("state", "pending") if up_current else "pending", "current": up_current, "metrics": upscale_job.get("result", {}).get("upscale") if up_current else None}
-                if clip_payload.get("is_video") and self.settings.upscale.enabled and (not up_current or upscale_job.get("state") != "succeeded" or clip_payload.get("source_job") != upscale_job.get("job_id")):
+                if not cloud and clip_payload.get("is_video") and self.settings.upscale.enabled and (not up_current or upscale_job.get("state") != "succeeded" or clip_payload.get("source_job") != upscale_job.get("job_id")):
                     production_gate = False
                     clip, clip_duration = "", None
                 prompt_job=latest.get(("video_prompt",shot.shot_id),{})
                 compiled=prompt_job.get("result",{}).get("prompt","") if matches else ""
+                if cloud and matches:
+                    compiled = latest.get(("video", shot.shot_id), {}).get("payload", {}).get("prompt", "")
                 shots.append({**shot.model_dump(), "upscale": upscale_view, "index": index + 1, "image": image_url, "stale": bool(image_url and not fresh_image), "clip": clip, "clip_duration": clip_duration, "quality": quality_view,"video_quality":vqa,"compiled_video_prompt":compiled,"reference_error":reference_error,"scene_description":next(s.description for s in plan.scenes if s.scene_id==shot.scene_id),"prop_descriptions":[p.description for p in plan.props if p.prop_id in shot.prop_ids], "lines": lines, "lighting": meta.get(shot.shot_id, {}).get("lighting", ""), "mood": meta.get(shot.shot_id, {}).get("mood", "")})
                 shots[-1]["editorial"] = editorial
                 shots[-1]["reference_input_map"] = payload.get("reference_input_map", []) if fresh_image else []
@@ -611,7 +737,9 @@ class Workbench:
                     jobs.append({"kind": "plan", "id": job["logical_id"], "state": job["state"],
                                  "attempts": job["attempts"], "error": safe_error(RuntimeError(job["error"] or "")),
                                  "previous": False})
-        projects = [{"id": p.project_id, "name": p.name, "stage": p.stage, "seconds": p.seconds, "aspect": p.aspect} for p in self.workspace.history()]
+        projects = [{"id": p.project_id, "name": p.name, "stage": p.stage, "seconds": p.seconds, "aspect": p.aspect,
+                     "production_mode": p.production_mode, "video_resolution": p.video_resolution,
+                     "video_model": p.video_model} for p in self.workspace.history()]
         phase = self._active_phase(plan, rows) if plan else self.phase
         if shots and plan.production_strategy=="manual" and self.settings.quality.enabled and not quality_gate and not self.busy and phase=="制作完成":
             phase = "画面质检待确认"
@@ -738,6 +866,9 @@ class Workbench:
                 self.save_draft()
 
     def check_connection(self):
+        if self.form.get("production_mode") == "cloud":
+            self.comfy = "unchecked"
+            return
         try:
             response = httpx.get(self.settings.comfyui.base_url.rstrip("/") + "/system_stats", timeout=3, trust_env=False)
             connected = response.status_code == 200 and isinstance(response.json(), dict)
@@ -751,6 +882,38 @@ class Workbench:
             with self.lock: self.routes=routes
         finally:
             if client: client.close()
+
+    def _upscale_snapshot(self):
+        path = self.root / "config.json"
+        if not path.is_file():
+            return None, None
+        raw = path.read_bytes()
+        return Settings.model_validate(json.loads(raw.decode("utf-8-sig"))), hashlib.sha256(raw).hexdigest()
+
+    def _check_upscale(self, settings, config_hash):
+        """Inspect the saved local route outside the workbench lock, with no side effects."""
+        from .upscale import prepare
+        try:
+            if settings is None:
+                raise FileNotFoundError(self.root / "config.json")
+            with closing(ComfyClient(settings.comfyui, None)) as client:
+                client.http.timeout = 5
+                prepare(SimpleNamespace(root=self.root, settings=settings, comfy=client))
+            with self.lock:
+                if self.busy:
+                    return {"ok": False, "message": "制作任务已开始，请等待完成后重新检查本地放大环境。"}
+                path = self.root / "config.json"
+                current_hash = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+            if current_hash != config_hash:
+                return {"ok": False, "message": "设置已更新，请重新检查本地放大环境。"}
+            return {"ok": True, "message": "SeedVR2 工作流与 ComfyUI 节点预检通过，未运行放大。"}
+        except AgentError as exc:
+            message = safe_error(exc)
+        except (httpx.HTTPError, httpx.InvalidURL):
+            message = "无法读取 ComfyUI 节点信息，请确认服务已启动并核对已保存的地址。"
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError):
+            message = "无法核验本地放大环境，请检查已保存的设置、放大工作流及配套的执行图。"
+        return {"ok": False, "message": message}
 
     def edit_shot(self, data):
         plan = self._plan()
@@ -810,13 +973,54 @@ class Workbench:
         meta[shot.shot_id] = {"base_prompt": base, "lighting": lighting, "mood": mood}
         write_json(self.root / "projects" / plan.project_id / "ui/director.json", meta)
 
+    @staticmethod
+    def _edited_review(plan, issues):
+        # Only a previously reviewed plan whose semantic inputs changed is eligible.
+        if not plan.semantic_review or plan.semantic_review.decision != "pass":
+            return None
+        codes = {item["code"] for item in issues}
+        if "semantic_review_stale" not in codes or codes - {"semantic_review_stale", "dialogue_fact_mismatch"}:
+            return None
+        facts = {line.line_id: line for line in plan.story_facts.dialogue}
+        changes = {}
+        for line in plan.dialogue:
+            fact = facts.get(line.line_id)
+            if not fact or (fact.speaker_id, fact.delivery) != (line.speaker_id, line.delivery):
+                return None
+            if fact.text != line.text:
+                changes[line.line_id] = fact.text
+        return {"scope": digest(plan.model_dump()), "previous_lines": changes,
+                "source": plan.story_facts.source_text}
+
+    def _confirm_edits(self, data):
+        from .correctness import confirm_semantics
+        from .story import Claim, issues_for
+        from .util import WorkspaceLock
+        with WorkspaceLock(self.root / "data/worker.lock"):
+            plan = self._plan()
+            review = self._edited_review(plan, issues_for(plan)) if plan else None
+            if (not review or plan.project_id != self.project.project_id
+                    or self.workspace.load(plan.project_id) != self.project
+                    or data.get("project_id") != plan.project_id or data.get("scope") != review["scope"]
+                    or data.get("confirm") is not True):
+                raise AgentError("分镜版本已变化或尚未确认，请重新打开当前项目核对。")
+            # Text changes become explicit user edits, never quotes from the source.
+            lines = {line.line_id: line.text for line in plan.dialogue}
+            for fact in plan.story_facts.dialogue:
+                if fact.line_id in review["previous_lines"]:
+                    fact.text = lines[fact.line_id]
+                    fact.provenance = Claim(basis="creative", note="用户在工作台修改并确认的台词")
+            confirm_semantics(plan, "用户已对照原剧本核对当前分镜和台词")
+            plan.source_revision += 1
+            self._save_plan(plan)
+            self.error = ""
+
     def human_review_action(self,data):
         from .human_review import decide_many, queue_rejections, rejection_route
         from .director import status
         plan=self._plan()
         if not plan:raise AgentError("请先打开项目分镜")
-        settings=self.settings.model_copy(deep=True)
-        settings.media.width=self.project.width;settings.media.height=self.project.height
+        settings=self._review_settings(self.settings)
         if 'reviews' in data:
             if data.get('decision')!='reject' or 'review_id' in data:
                 raise AgentError("批量操作只允许将选中的镜头排入重做")
@@ -828,6 +1032,8 @@ class Workbench:
             report=status(store,plan.project_id)
             settings.validate_plan(plan,check_dimensions=True)
             decisions=decide_many(self.root,store,settings,plan,report,data.get('decision'),reviews)
+            # Passing an item changes the review decisions without revising the plan.
+            self.cloud_confirmation = None
         if data['decision']=='reject':
             queue_rejections(plan,{item['shot_id']:rejection_route(item, decision) for decision,item in decisions})
             self._save_plan(plan)
@@ -881,11 +1087,36 @@ class Workbench:
                 store.put_quality(plan.project_id, revision, shot["shot_id"], report)
                 write_json(self.root / "projects" / plan.project_id / "quality" / (report["run_id"] + ".json"), report)
                 self.phase = "质检已确认 · 待继续制作"
+        self.cloud_confirmation = None
         self.project.output_path = ""
         self.project.stage, self.project.last_error, self.error = self.phase, "", ""
         self.workspace.save(self.project)
 
-    def recovery_action(self,action,data):
+    def _offline_cloud(self):
+        if self.project and self.project.production_mode == "cloud" and self.cloud_transport is not None:
+            import httpx
+            if type(self.cloud_transport) is not httpx.MockTransport:
+                raise AgentError("全云端制作当前仅允许隔离模拟。")
+            from .generation import project_generation
+            spec = project_generation(self.root, self.project.project_id)
+            if spec != Generation.read(self.project):
+                raise AgentError("制作模式或规格已改变，请重新打开原项目。")
+            return spec
+        self._require_local()
+
+    def recovery_action(self,action,data, *, cloud_scope=None):
+        cloud = None
+        if self.project and self.project.production_mode == "cloud" and self.cloud_transport is None:
+            if action == "confirm-resume" and not cloud_scope:
+                self._require_local()
+            from .generation import project_generation
+            cloud = project_generation(self.root, self.project.project_id)
+            if cloud != Generation.read(self.project):
+                raise AgentError("全云端制作项目规格已改变，请重新打开。")
+        elif action == "reconcile-job":
+            cloud = self._offline_cloud()
+        else:
+            self._require_local()
         from .director import status
         from .reconciliation import reconcile
         from .workbench_recovery import resume_preview
@@ -894,8 +1125,17 @@ class Workbench:
             raise AgentError("当前项目已改变，请刷新后再操作。")
         with WorkspaceLock(self.root/"data/worker.lock"), closing(Store(self.root/"data/state.db")) as store:
             settings=Settings.model_validate(read_json(self.root/"config.json"))
+            settings=self.project.production_settings(settings)
             settings.media.width,settings.media.height=self.project.width,self.project.height
             if action=="reconcile-job":
+                if cloud:
+                    from .bailian import BailianClient
+                    from .cloud_auth import create_client
+                    options = CloudOptions.load(self.root)
+                    provider = (BailianClient(cloud, options, transport=self.cloud_transport) if self.cloud_transport
+                                else create_client(settings, cloud, options))
+                    with closing(provider):
+                        return reconcile(self.root,store,settings,self.project.project_id,data,cloud_provider=provider)
                 return reconcile(self.root,store,settings,self.project.project_id,data)
             confirmation,self.resume_confirmation=self.resume_confirmation,None
             if not self._current_form(self.form):
@@ -921,7 +1161,7 @@ class Workbench:
             plan=self._plan()
             if not plan or plan.project_id!=self.project.project_id:
                 raise AgentError("请先生成并打开本项目的分镜")
-            settings=Settings.model_validate(read_json(self.root/"config.json"))
+            settings=self.project.production_settings(Settings.model_validate(read_json(self.root/"config.json")))
             settings.media.width,settings.media.height=self.project.width,self.project.height
             static=self.project.static_only
             if action=="confirm-budget-increase":
@@ -947,8 +1187,7 @@ class Workbench:
         if not plan or plan.project_id!=self.project.project_id:raise AgentError("请先打开项目")
         with closing(Store(self.root/"data/state.db")) as store:
             director=status(store,plan.project_id)
-            settings=Settings.model_validate(read_json(self.root/"config.json"))
-            settings.media.width,settings.media.height=self.project.width,self.project.height
+            settings=self._review_settings(Settings.model_validate(read_json(self.root/"config.json")))
             speech=(director or {}).get("speech_audit",{})
             if not listening_current(self.root,store,settings,plan,director,matches_snapshot(store,settings,plan,director)):
                 raise AgentError("听审依据已变化，请先重新检查当前版本")
@@ -966,7 +1205,28 @@ class Workbench:
                     "remaining":max(0,settings.quality.asr_max_calls-recognition_attempts(
                         SimpleNamespace(store=store,root=self.root),plan.project_id))}
 
+    def _check_cloud_form(self, data):
+        from .cloud_preflight import blocked, saved_project
+        form = {**self.form, **data.get("form", {})}
+        if (not self.project or self.project.production_mode != "cloud" or not self._current_form(form)
+                or not self._current_form(self.form)
+                or self.project != saved_project(self.root, self.project.project_id)):
+            raise blocked("请先保存当前设置或重新打开已保存的云端项目。")
+
     def command(self, action, data):
+        if action == "upscale-check":
+            with self.lock:
+                if self.busy:
+                    raise AgentError("任务正在进行，请等待完成或停止后再修改")
+                if data.get("retry_unknown"):
+                    raise AgentError("请按任务和尝试次数核对未知请求，不能整集重发。")
+                if data:
+                    raise AgentError("本地放大检查只读取已保存的设置。")
+                try:
+                    settings, config_hash = self._upscale_snapshot()
+                except (OSError, ValueError, TypeError, AgentError):
+                    return {"ok": False, "message": "无法核验本地放大环境，请检查已保存的设置、放大工作流及配套的执行图。"}
+            return self._check_upscale(settings, config_hash)
         with self.lock:
             if action in {"stop","pause"}:
                 if self.worker:
@@ -990,6 +1250,50 @@ class Workbench:
                 raise AgentError("任务正在进行，请等待完成或停止后再修改")
             if data.get("retry_unknown"):
                 raise AgentError("请按任务和尝试次数核对未知请求，不能整集重发。")
+            cloud_scope = None
+            accept_unverified = False
+            cloud = self.project and self.project.production_mode == "cloud"
+            if action == "cloud-check":
+                from .cloud_preflight import blocked, cloud_check
+                self.cloud_confirmation = None
+                if (self.cloud_transport is not None or not cloud or data != {"project_id": self.project.project_id}):
+                    raise blocked("请检查当前项目。")
+                self._check_cloud_form(data)
+                self.settings = Settings.load(self.root)
+                report = cloud_check(self.root, self.settings, self.project.project_id)
+                if report["ok"]:
+                    self.cloud_confirmation = report["scope"]
+                return report
+            if action in {"new", "project", "copy_script", "save_project", "settings", "edit",
+                          "approve-quality", "set-reference", "clear-reference", "approve-video",
+                          "approve-keyframe", "approve-episode"}:
+                self.cloud_confirmation = None
+            paid = {"make", "plan", "render", "regenerate", "regenerate-voice", "keyframes",
+                    "regenerate-video", "resume-original", "resolve-references", "retry-plan",
+                    "generate-look", "confirm-resume"}
+            if cloud and self.cloud_transport is None and action in paid | {"resume-preview", "reconcile-job"}:
+                self._check_cloud_form(data)
+                if action in paid:
+                    from .cloud_preflight import blocked, confirm_permission, require_scope
+                    data = dict(data)
+                    cloud_scope = data.pop("cloud_scope", None)
+                    if not cloud_scope or cloud_scope != self.cloud_confirmation:
+                        raise blocked("请重新检查并确认上传和费用。")
+                    accept_unverified = data.pop("accept_unverified", False)
+                    confirm_permission(cloud_scope, accept_unverified)
+                    self.cloud_confirmation = None
+                    self.settings = Settings.load(self.root)
+                    require_scope(self.root, self.settings, self.project.project_id, cloud_scope)
+            elif cloud and action == "enhance":
+                from .cloud_preflight import blocked
+                self._check_cloud_form(data)
+                if (set(data) != {"project_id", "output"} or data["project_id"] != self.project.project_id
+                        or not self.project.output_path or not data["output"]
+                        or data["output"] != self.snapshot().get("output")):
+                    raise blocked("请打开当前已交付的原版，再选择本地放大。")
+            elif action in paid | {"enhance", "doctor", "regenerate-upscale"} and not (
+                    cloud and self.cloud_transport is not None and action == "generate-look"):
+                self._require_local(data.get("form"))
             if action=="resume-original":
                 # The desk may have been left open across a changed receipt or a new pending attempt.
                 from .util import WorkspaceLock
@@ -1003,7 +1307,7 @@ class Workbench:
             if action in {"human-review","resolve-references","retry-plan","confirm-casting-batch","resume-preview","confirm-resume","reconcile-job"}:
                 self._refresh_config()
             if action in {"resume-preview","confirm-resume","reconcile-job"}:
-                result=self.recovery_action(action,data)
+                result=self.recovery_action(action,data,cloud_scope=cloud_scope)
                 if action!="confirm-resume":
                     return result
                 action,data="make",{}
@@ -1014,9 +1318,7 @@ class Workbench:
                 with WorkspaceLock(self.root/"data/worker.lock"), closing(Store(self.root/"data/state.db")) as store:
                     plan=self._plan()
                     if not plan:raise AgentError("请先打开定妆项目。")
-                    settings=Settings.load(self.root)
-                    settings.media.width=self.project.width
-                    settings.media.height=self.project.height
+                    settings=self._review_settings(Settings.load(self.root))
                     updated=candidates(self.root,store,settings,plan,status(store,plan.project_id) or {},decision=data)
                     self._save_plan(updated)
                     self.phase=self.project.stage="本批定妆已确认 · 待继续制作"
@@ -1038,24 +1340,63 @@ class Workbench:
                 return self.project_budget(action,data)
             if action=="listening-review":
                 return self.listening_review()
+            if action == "confirm-edits":
+                self._confirm_edits(data)
+                return
             if action == "human-review":
                 self.human_review_action(data)
                 return
-            if action == "draft":
-                candidate = {**self.form, **{k: data[k] for k in self.form if k in data}}
+            if action == "script-drafts":
+                return {"drafts": self._script_drafts()}
+            if action == "restore-draft":
+                key = data.get("id")
+                if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+                    raise AgentError("请选择已保存的剧本草稿。")
+                fields = read_json(self.workspace.directory / "script-drafts" / (key + ".json"))
+                if digest(fields) != key:
+                    raise AgentError("草稿内容已改变，请重新选择。")
+                self._keep_script_draft()
+                # Restore as a new script, never replace an existing project's plan.
+                action, data = "copy_script", {"form": fields}
+            if action in {"draft", "copy_script"}:
+                fields = data["form"] if action == "copy_script" else data
+                candidate = {k: fields.get(k, v) for k, v in self.form.items()}
                 if len(str(candidate["story"])) > 50000:
                     raise AgentError("剧本最多 5 万字")
+                spec = Generation.read(candidate)
+                if action == "copy_script":
+                    self.project, self.selected = None, 0
+                    self.phase, self.error, self.logs = "等待剧本", "", []
+                elif self.project and self.project.generation_locked and spec != Generation.read(self.project):
+                    raise AgentError("项目已开始制作，请先复制剧本新建。")
                 self.form = candidate
+                self.save_draft()
+                return
+            if action == "save_project":
+                from .util import WorkspaceLock
+                with WorkspaceLock(self.root / "data/worker.lock"):
+                    if self.project:
+                        disk = self.workspace.load(self.project.project_id)
+                        if disk and (disk.generation_locked or disk.plan_path != self.project.plan_path
+                                     or disk.output_path != self.project.output_path):
+                            raise AgentError("项目已在其他窗口或命令行开始制作或更新，请先刷新或复制剧本新建。")
+                    if self.project and self.project.generation_locked:
+                        raise AgentError("项目已开始制作，请先复制剧本新建。")
+                    self._refresh_config()
+                    self._prepare_project(data["form"], draft=True)
+                self.phase, self.error, self.logs = self.project.stage, "", []
                 self.save_draft()
                 return
             if action == "project":
                 project = next((p for p in self.workspace.history() if p.project_id == data.get("id")), None)
                 if not project:
                     raise AgentError("项目不存在")
+                self._keep_script_draft()
                 self._select(project)
                 self.save_draft()
                 return
             if action == "new":
+                self._keep_script_draft()
                 self.project, self.form = None, self.empty_form()
                 self.form["strategy"]=self.settings.autonomy.default_strategy
                 self.error, self.phase, self.logs = "", "等待剧本", []
@@ -1074,7 +1415,7 @@ class Workbench:
                     self.casting_action(action, data)
                 return
             if action == "generate-look":
-                self.generate_look(data)
+                self.generate_look(data, cloud_scope=cloud_scope, accept_unverified=accept_unverified)
                 return
             if action in ("import-asset","asset-from-shot","audio-tracks","approve-video"):
                 self.production_action(action,data)
@@ -1097,17 +1438,13 @@ class Workbench:
                 if not self.project or not self.project.plan_path or self.project.production_strategy=="manual":
                     raise AgentError("请先完成自主制作的直出版")
             elif action != "doctor":
-                if "form" in data:
-                    form = data["form"]
-                    self.project = self.workspace.prepare(form["name"], form["story"], float(form["seconds"]), form["aspect"], bool(form["static_only"]), self.settings, self.project)
-                    strategy=form.get("strategy",self.project.production_strategy)
-                    if strategy not in {"manual","casting_confirm","autonomous"}:raise AgentError("制作策略无效")
-                    self.project.production_strategy=strategy
-                    self.project.hd=bool(form.get("hd",False))
-                    self.workspace.save(self.project)
-                    self.form = {k: form.get(k,self.form[k]) for k in self.form}
+                if "form" in data and not cloud_scope:
+                    self._prepare_project(data["form"])
                 elif not self.project:
                     raise AgentError("请先填写剧本")
+                elif not self.project.generation_locked:
+                    self.project.generation_started = True
+                    self.workspace.save(self.project)
             if action in {"make","render","regenerate-voice","regenerate-video","regenerate-upscale"} and self.project.plan_path:
                 from .workbench_recovery import require_tails
                 with closing(Store(self.root/"data/state.db")) as store:
@@ -1135,12 +1472,17 @@ class Workbench:
                 else: item.generation += 1
                 plan.source_revision += 1
                 self._save_plan(plan)
+                if cloud_scope:
+                    from .cloud_preflight import next_plan_scope
+                    cloud_scope = next_plan_scope(self.root, self.settings, plan.project_id, cloud_scope, plan)
                 action = "keyframes" if plan.production_strategy=="manual" and plan.character_lock_enabled and action == "regenerate" else "make"
             self.error = ""
             self.busy = True
             self.phase = "准备制作" if action != "doctor" else "正在检查环境"
             self.save_draft()
-            self.worker = self.worker_factory(self.workspace, self.project if action != "doctor" else None, action, self._emit, retry_failed=bool(data.get("retry_failed")), retry_unknown=False)
+            self.worker = self.worker_factory(self.workspace, self.project if action != "doctor" else None, action,
+                                              self._emit, retry_failed=bool(data.get("retry_failed")), retry_unknown=False,
+                                              **({"cloud_scope": cloud_scope, "accept_unverified": accept_unverified} if cloud_scope else {}))
             self.thread = threading.Thread(target=self.worker.run, name="manju-production", daemon=False)
             self.thread.start()
 
@@ -1165,6 +1507,7 @@ class Workbench:
                     shot = next(x for x in plan.shots if x.shot_id == s["shot_id"])
                     jid = data.get("job_id") if action == "approve-keyframe" else report["selected_job"]
                     adopt(self.root, store, plan, shot, report, jid)
+                self.cloud_confirmation = None
                 self.project.output_path = ""
                 self.project.stage = self.phase = "关键帧已采用 · 待继续制作"
                 self.workspace.save(self.project)
@@ -1297,7 +1640,8 @@ class Workbench:
                 combined.reference_lock=candidate.model_copy(deep=True)
         return True
 
-    def generate_look(self, data):
+    def generate_look(self, data, *, cloud_scope=None, accept_unverified=False):
+        cloud = Generation.read(self.project) if cloud_scope else self._offline_cloud()
         plan = self._plan()
         c = next((c for c in plan.characters if c.character_id == data.get("character_id")), None) if plan else None
         if not c:
@@ -1336,18 +1680,23 @@ class Workbench:
             import asyncio
             try:
                 with WorkspaceLock(self.root/"data/worker.lock"):
-                    p = Production(self.root, self.settings)
+                    kwargs = {"cloud_scope": cloud_scope, "accept_unverified": accept_unverified} if cloud_scope else (
+                        {"simulated": True, "cloud_transport": self.cloud_transport} if cloud else {})
+                    p = Production(self.root, self.settings, **kwargs)
                     try:
+                        p.bind_project(plan.project_id)
                         p.cancel_path = cancel_path
                         p.retry_failed, p.retry_unknown = bool(data.get("retry_failed")), False
                         shot = Shot(shot_id=c.character_id, scene_id=plan.scenes[0].scene_id, characters=[ShotCharacter(character_id=c.character_id, outfit_id=origin.get("outfit_id"))], positive_prompt=prompt, seed=int(data.get("seed", 1)), image_route="reference" if refs else "text", image_references=refs)
                         from .director import portrait_plan as studio_plan
                         portrait_plan = studio_plan(plan).model_copy(update={"character_lock_enabled": False, "story_facts":None, "semantic_review":None})
-                        path = self.settings.comfyui.reference_image_workflow if refs else self.settings.comfyui.image_workflow
-                        w = Workflow(self.settings.local_path(self.root, path))
-                        if refs:
-                            w.require_reference_count(len(refs))
-                        p.comfy.preflight(w)
+                        w = None
+                        if not cloud:
+                            path = self.settings.comfyui.reference_image_workflow if refs else self.settings.comfyui.image_workflow
+                            w = Workflow(self.settings.local_path(self.root, path))
+                            if refs:
+                                w.require_reference_count(len(refs))
+                            p.comfy.preflight(w)
                         items = resolve(self.root, p.store, refs, media_type="image")
                         payload = image_payload(self.settings, portrait_plan, shot, w, items) | {"kind": kind, "appearance": c.appearance, "outfit_id": origin.get("outfit_id", data.get("outfit_id", "")), "identity_origin": origin}
                         jid = p.ensure(plan.project_id, "casting-candidates", "look_candidate", c.character_id, payload)
@@ -1419,6 +1768,7 @@ class Workbench:
             report["assessment"]=record(store,jid,video_context(plan,shot,original["payload"]),self.settings.quality.model_dump(),scope="video_visual",status="accepted_manual",actor="user")
             report.setdefault("decisions",[]).append({"job_id":jid,"actor":"user","at":time.time()})
             store.put_video_quality(plan.project_id,revision,data["shot_id"],report)
+            self.cloud_confirmation = None
             self.project.output_path="";self.project.stage=self.phase="视频已确认 · 待继续制作";self.workspace.save(self.project)
 
     def import_file(self, data):
@@ -1501,7 +1851,7 @@ class Handler(BaseHTTPRequestHandler):
             self._headers(200, "text/html; charset=utf-8", len(body), {"Set-Cookie": f"manju_session={self.server.cookie}; HttpOnly; SameSite=Strict; Path=/", "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"})
             if not head:
                 self.wfile.write(body)
-        elif path in ("/app.js", "/sections.js", "/timeline.js", "/quality.js", "/production.js", "/casting.js", "/review.js", "/recovery.js", "/styles.css"):
+        elif path in ("/app.js", "/generation.js", "/sections.js", "/timeline.js", "/quality.js", "/production.js", "/casting.js", "/review.js", "/recovery.js", "/styles.css"):
             self._file(web / path[1:], head)
         else:
             self._json(404, {"error": "页面不存在"})

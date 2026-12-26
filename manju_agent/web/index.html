@@ -14,9 +14,10 @@
   <script src="/casting.js" defer></script>
   <script src="/review.js" defer></script>
   <script src="/recovery.js" defer></script>
+  <script src="/generation.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
-<body>
+<body class="loading">
 <!-- THESIS: A director edits a story through its shots, with the artwork leading the workspace.
 OWN-WORLD: Charcoal canvas, warm amber selection, quiet outline tools and a continuous filmstrip.
 STORY: Paste a script, make the film, inspect shots and voices, then watch the export. Projects, characters, voice and settings operate inside this same workspace.
@@ -42,33 +43,41 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
   <symbol id="i-minus" viewBox="0 0 24 24"><path d="M4 12h16"/></symbol>
   <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 3h7v7M21 3 11 13M10 3H3v18h18v-7"/></symbol>
+  <symbol id="i-ok" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  <symbol id="i-attention" viewBox="0 0 24 24"><path d="M12 8v5m0 3v.3"/><circle cx="12" cy="12" r="9"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M6 18a4.5 4.5 0 0 1-.6-9A7 7 0 0 1 19 10a4 4 0 0 1-1 8Z"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8"/></symbol>
 </defs></svg>
 
 <header class="topbar">
-  <button class="brand icon-button" data-panel="projects" title="切换项目" aria-label="切换项目"><svg><use href="#i-clap"/></svg></button>
-  <button id="project-title" class="project-title" data-view="script">我的漫剧</button>
-  <span id="project-meta" class="project-meta">30 秒 · 竖屏 9:16</span>
+  <div class="project-nav">
+    <button class="brand icon-button" data-panel="projects" title="切换项目" aria-label="切换项目"><svg><use href="#i-clap"/></svg></button>
+    <button id="project-title" class="project-title" data-view="script">我的漫剧</button>
+    <span id="project-meta" class="project-meta">30 秒 · 竖屏 9:16</span>
+  </div>
   <nav class="workflow" aria-label="制作步骤">
     <button data-view="script">剧本</button><span></span><button class="active" data-view="storyboard">分镜</button><span></span><button data-view="images">画面</button><span></span><button data-view="film">成片</button>
   </nav>
-  <button id="connection" class="connection" data-panel="settings"><i></i><span>ComfyUI 检查中</span></button>
-  <button class="icon-button header-settings" data-panel="settings" aria-label="设置" title="设置"><svg><use href="#i-settings"/></svg></button>
-  <button id="make" class="primary"><svg><use href="#i-play"/></svg><span>一键制作</span></button>
+  <div class="top-actions">
+    <button id="connection" class="connection" data-panel="settings"><i></i><span>ComfyUI 检查中</span></button>
+    <button class="icon-button header-settings" data-panel="settings" aria-label="设置" title="设置"><svg><use href="#i-settings"/></svg></button>
+    <button id="make" class="primary"><svg><use href="#i-play"/></svg><span>一键制作</span></button>
+  </div>
 </header>
 
 <div class="workspace">
   <aside class="rail" aria-label="工作区导航">
     <button data-panel="projects"><svg><use href="#i-folder"/></svg><span>项目</span></button>
-    <button data-view="storyboard" class="active"><svg><use href="#i-shots"/></svg><span>分镜</span></button>
+    <button id="production-home" class="active"><svg><use href="#i-shots"/></svg><span>制作</span></button>
     <button data-panel="characters"><svg><use href="#i-person"/></svg><span>角色</span></button>
     <button data-panel="voice"><svg><use href="#i-music"/></svg><span>配音</span></button>
     <button data-panel="settings"><svg><use href="#i-settings"/></svg><span>设置</span></button>
-    <span class="rail-wordmark">MANJU</span>
+    <span class="rail-wordmark" aria-hidden="true">MANJU</span>
   </aside>
   <main class="main-stage">
     <section id="director-view" class="director-view" aria-label="导演工作台">
       <div class="canvas">
-        <div class="shot-story"><h1>导演工作台</h1><div class="shot-number" id="shot-number">从一个故事开始</div><p id="shot-framing" class="shot-framing">你的第一部漫剧</p><div class="story-rule"></div><p id="shot-action">把剧本粘贴进来，让每个镜头有自己的画面和声音。</p><span id="shot-state" class="shot-state"></span></div>
+        <div class="shot-story"><h1 id="preview-heading">导演工作台</h1><div class="shot-number" id="shot-number">从一个故事开始</div><p id="shot-framing" class="shot-framing">你的第一部漫剧</p><div class="story-rule"></div><p id="shot-action">把剧本粘贴进来，让每个镜头有自己的画面和声音。</p><span id="shot-state" class="shot-state"></span></div>
         <div class="frame-well">
           <div id="preview-frame" class="preview-frame">
             <img id="preview-image" alt="当前镜头画面" hidden>
@@ -85,14 +94,33 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     </section>
     <section id="keyframe-gallery" class="section-view keyframe-gallery" hidden aria-label="整集关键帧预览"><div class="section-heading"><h1>整集关键帧</h1><div class="section-actions"><button id="make-keyframes" class="secondary">生成整集关键帧</button><button id="continue-gallery" class="primary">继续制作</button></div></div><p class="section-description">集中检查人物、服装、场景、道具与衔接。点击画面进入镜头编辑，修改后可单独重做。</p><div id="keyframe-grid" class="keyframe-grid"></div></section>
     <section id="script-view" class="script-view" hidden>
-      <div class="section-heading"><h1>放入你的剧本</h1><button id="import" class="secondary"><svg><use href="#i-upload"/></svg>导入文件</button></div>
-      <div class="script-options"><label>项目名称<input id="story-name" maxlength="80" placeholder="为这部漫剧取个名字"></label><label>目标时长 <span>秒</span><input id="story-seconds" type="number" min="1" max="600" step="1"></label><label>画幅<select id="story-aspect"><option value="9:16">竖屏 9:16</option><option value="16:9">横屏 16:9</option><option value="1:1">方形 1:1</option></select></label></div>
-      <label class="script-label" for="story-text">剧本正文<span>支持 TXT、Markdown、Word · 最多 5 万字</span></label>
-      <textarea id="story-text" maxlength="50000" spellcheck="false" placeholder="粘贴故事、对白或完整剧本。&#10;&#10;例如：雨夜，林岚在旧信箱里发现一封信。信上写着：今晚十二点，不要开门。"></textarea>
-      <label class="strategy-field">制作策略<select id="story-strategy"><option value="autonomous">自主制作 · 自动检查与采用</option><option value="casting_confirm">只确认定妆 · 之后自动制作</option><option value="manual">手动确认 · 保留原流程</option></select><span class="muted">自主制作需要视觉模型；已确认的人物基准优先保留。</span></label>
-      <div class="script-bottom"><label class="check"><input id="story-static" type="checkbox">漫画画面 + 运镜</label><label class="check"><input id="story-hd" type="checkbox">直出后另存高清版</label><span id="word-count">0 / 50,000 字</span></div>
-      <div class="script-actions"><p id="draft-status">草稿会自动保存到本机</p><button id="plan-only" class="secondary">先生成分镜</button><button id="script-make" class="primary"><svg><use href="#i-play"/></svg>一键制作</button></div>
-      <p id="dynamic-note" class="notice" hidden>默认优先制作动态直出版。可在出片后单独启动 SeedVR2 高清精修。</p>
+      <div class="section-heading"><h1>剧本编辑</h1><p id="draft-status">草稿会自动保存到本机</p><button id="import" class="secondary"><svg><use href="#i-upload"/></svg>导入文件</button></div>
+      <div class="script-editor">
+        <div class="script-options"><label>项目名称<input id="story-name" maxlength="80" placeholder="为这部漫剧取个名字"></label><label>目标时长 <span>秒</span><input id="story-seconds" aria-describedby="seconds-hint" required type="number" min="1" max="600" step="1"></label><label>画幅<select id="story-aspect"><option value="9:16">竖屏 9:16</option><option value="16:9">横屏 16:9</option><option value="1:1">方形 1:1</option></select></label></div>
+        <p class="field-error" role="status" id="seconds-hint" hidden>目标时长请填写 1 到 600 之间的整数秒。</p>
+        <label class="script-label" for="story-text">剧本正文<span class="file-formats">支持 TXT、Markdown、Word</span><span id="word-count">0 / 50,000 字</span></label>
+        <textarea id="story-text" maxlength="50000" spellcheck="false" placeholder="粘贴故事、对白或完整剧本。&#10;&#10;例如：雨夜，林岚在旧信箱里发现一封信。信上写着：今晚十二点，不要开门。"></textarea>
+        <label class="strategy-field">制作策略<select id="story-strategy"><option value="autonomous">自主制作 · 自动检查与采用</option><option value="casting_confirm">只确认定妆 · 之后自动制作</option><option value="manual">手动确认 · 保留原流程</option></select><span class="muted" id="strategy-help">自主制作需要视觉模型，优先保留已确认的角色。</span></label>
+        <div class="script-bottom"><label class="check" id="static-option"><input id="story-static" type="checkbox">漫画画面 + 运镜</label><label id="local-hd-option" class="check"><input id="story-hd" type="checkbox">直出后另存高清版</label></div>
+      </div>
+      <div class="script-controls">
+        <div class="script-actions">
+          <p id="dynamic-note" class="notice" hidden>先生成原版，成片后也可用 SeedVR2 另存高清版。</p>
+          <p id="cloud-note" role="status" hidden></p>
+          <button id="save-project" class="primary" hidden>保存为项目</button>
+          <button id="cloud-check" class="secondary" hidden disabled>检查云端环境</button>
+          <button id="plan-only" class="secondary">先生成分镜</button>
+          <button id="script-make" class="primary"><svg><use href="#i-play"/></svg>一键制作</button>
+        </div>
+        <div id="cloud-help" hidden>
+          <button class="check-link" id="check-key">去设置核对密钥</button>
+          <button class="check-link" id="copy-for-model">复制剧本换模型</button>
+        </div>
+        <details id="cloud-results" hidden>
+          <summary id="cloud-check-label">云端检查详情</summary>
+          <div id="cloud-checks"></div>
+        </details>
+      </div>
     </section>
     <section id="section-view" class="section-view" hidden aria-labelledby="section-title">
       <div class="section-heading"><h1 id="section-title"></h1><div id="section-actions" class="section-actions"></div></div>
@@ -101,50 +129,123 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     </section>
   </main>
   <aside id="inspector" class="inspector">
-    <div class="inspector-heading"><h2>镜头设置</h2><span id="shot-count">00 / 00</span></div>
+    <div class="inspector-heading">
+      <h2>镜头设置</h2><span id="shot-count">00 / 00</span>
+      <button id="check-for-redo" class="check-link" hidden>检查云端环境</button>
+      <button id="cost-jump" aria-controls="production-cost" hidden>费用明细<svg aria-hidden="true" viewBox="0 0 16 16"><path d="m5 6 3 3 3-3"/></svg></button>
+    </div>
     <div class="inspector-body">
-      <label class="field-row">景别<select id="framing"><option value="">尚未生成</option></select></label>
-      <label class="field-row">运镜<select id="camera"><option value="固定机位">固定机位</option></select></label>
-      <label class="field-row">光线<select id="lighting"><option value="">沿用提示词</option><option>低调光</option><option>柔和自然光</option><option>逆光</option><option>暖色侧光</option><option>霓虹夜景</option></select></label>
-      <label class="field-row">情绪<select id="mood"><option value="">沿用提示词</option><option>紧张</option><option>平静</option><option>疑惑</option><option>悲伤</option><option>温暖</option><option>喜悦</option></select></label>
+      <div class="shot-fields">
+        <label class="field-row">景别<select id="framing"><option value="">尚未生成</option></select></label>
+        <label class="field-row">运镜<select id="camera"><option value="固定机位">固定机位</option></select></label>
+        <label class="field-row">光线<select id="lighting"><option value="">沿用提示词</option><option>低调光</option><option>柔和自然光</option><option>逆光</option><option>暖色侧光</option><option>霓虹夜景</option></select></label>
+        <label class="field-row">情绪<select id="mood"><option value="">沿用提示词</option><option>紧张</option><option>平静</option><option>疑惑</option><option>悲伤</option><option>温暖</option><option>喜悦</option></select></label>
+      </div>
       <div class="dialogue-heading"><span>台词</span><span id="dialogue-count"></span></div>
       <div id="dialogue-fields" class="dialogue-fields"><p class="muted">生成分镜后，可在这里编辑台词。</p></div>
       <details id="quality-review" class="quality-review" hidden><summary>画面质检</summary></details>
-      <details id="generation-controls" class="advanced"><summary>生成路线与参考</summary><label>关键帧路线<select id="image-route"><option value="text">Z-Image 文生图</option><option value="reference">参考图生成 / 编辑</option></select></label><label>镜头方式<select id="video-mode"><option value="static">静态漫画运镜</option><option value="first_frame">动态 · 首帧</option><option value="first_last">动态 · 首尾帧</option><option value="ref2va">动态 · Ref2VA 多模态参考</option></select></label><p id="route-note" class="detail-note"></p><div id="image-ref-bindings"></div><div id="video-ref-bindings"></div><label>尾帧素材<select id="end-frame-choice"></select></label><button id="upload-end-frame" class="secondary">导入尾帧并绑定</button><label>或通过参考编辑生成尾帧<textarea id="end-frame-prompt" rows="3" maxlength="6000" placeholder="明确结束姿势、道具状态与构图；需要已配置参考编辑路线"></textarea></label><label>H3 原生声音<select id="native-audio"><option value="mute">静音 · 只使用外置音轨</option><option value="keep">保留混合原声</option><option value="duck">保留 · 外置对白期间降低音量</option></select></label><label class="check"><input id="allow-native-dialogue" type="checkbox">已确认原声与 CosyVoice 对白不会重复，允许混用</label><p class="detail-note">H3 原声包含混合的语音、环境音与音乐，不能自动分离；降低音量也不能去除重复对白。</p></details>
+      <details id="generation-controls" class="advanced"><summary>生成路线与参考</summary><label>关键帧路线<select id="image-route"><option value="text">Z-Image 文生图</option><option value="reference">参考图生成 / 编辑</option></select></label><label>镜头方式<select id="video-mode"><option value="static">静态漫画运镜</option><option value="first_frame">动态 · 首帧</option><option value="first_last">动态 · 首尾帧</option><option value="ref2va">动态 · Ref2VA 多模态参考</option></select></label><p id="route-note" class="detail-note"></p><div id="image-ref-bindings"></div><div id="video-ref-bindings"></div><label>尾帧素材<select id="end-frame-choice"></select></label><button id="upload-end-frame" class="secondary">导入尾帧并绑定</button><label>或通过参考编辑生成尾帧<textarea id="end-frame-prompt" rows="3" maxlength="6000" placeholder="明确结束姿势、道具状态与构图；需要已配置参考编辑路线"></textarea></label><label id="native-audio-field">H3 原生声音<select id="native-audio"><option value="mute">静音 · 只使用外置音轨</option><option value="keep">保留混合原声</option><option value="duck">保留 · 外置对白期间降低音量</option></select></label><label class="check" id="native-dialogue-field"><input id="allow-native-dialogue" type="checkbox">已确认原声与 CosyVoice 对白不会重复，允许混用</label><p class="detail-note" id="native-audio-note">H3 原声包含混合的语音、环境音与音乐，不能自动分离；降低音量也不能去除重复对白。</p></details>
       <details id="video-quality-review" class="quality-review" hidden><summary>视频抽帧检查</summary></details>
-      <details class="advanced"><summary>动作、时长与提示词</summary><label>动作<textarea id="action" rows="2" maxlength="6000"></textarea></label><label>时长（秒）<input id="duration" type="number" min="0.1" max="30" step="0.1"></label><label>画面提示词<textarea id="prompt" rows="5" maxlength="6000"></textarea></label><label>独立视频提示词<textarea id="video-prompt" rows="5" maxlength="12000" placeholder="起始状态 → 连续动作 → 结束状态；制作时按实际时长重写为 H3 官方格式"></textarea></label><label>环境音 / 音效描述<textarea id="soundscape" rows="2" maxlength="2000"></textarea></label><label>原生配乐描述<textarea id="music-prompt" rows="2" maxlength="2000" placeholder="留空表示不生成配乐"></textarea></label><details><summary>查看实际提交的 H3 提示词</summary><pre id="compiled-prompt" class="report-view"></pre></details><button id="redo-video" class="secondary">只重做动态镜头</button></details>
+      <details class="advanced"><summary>动作、时长与提示词</summary>
+        <label>动作<textarea id="action" rows="2" maxlength="6000"></textarea></label>
+        <label>时长（秒）<input id="duration" type="number" min="0.1" max="30" step="any" required aria-describedby="duration-hint"><span id="duration-hint" class="field-error" role="alert" hidden>请输入 0.1 至 30 秒的镜头时长</span></label>
+        <label>画面提示词<textarea id="prompt" rows="5" maxlength="6000"></textarea></label>
+        <label>独立视频提示词<textarea id="video-prompt" rows="5" maxlength="12000" placeholder="起始状态 → 连续动作 → 结束状态；制作时按实际时长重写为 H3 官方格式"></textarea></label>
+        <label>环境音 / 音效描述<textarea id="soundscape" rows="2" maxlength="2000"></textarea></label>
+        <label>原生配乐描述<textarea id="music-prompt" rows="2" maxlength="2000" placeholder="留空表示不生成配乐"></textarea></label>
+        <details><summary id="compiled-prompt-label">查看实际提交的 H3 提示词</summary><pre id="compiled-prompt" class="report-view"></pre></details>
+        <button id="redo-video" class="secondary">只重做动态镜头</button>
+      </details>
       <details class="advanced"><summary>视频放大</summary><p id="upscale-note" class="detail-note"></p><button id="redo-upscale" class="secondary">只重做视频放大</button></details>
       <div id="shot-cast-bindings"></div>
       <details id="editorial-review" class="advanced" hidden></details>
       <p id="edit-note" class="edit-note">修改后需重新生成</p>
     </div>
-    <div class="inspector-actions"><button id="save-shot" class="secondary" hidden>保存修改</button><div class="action-pair"><button id="listen" class="secondary"><svg><use href="#i-play"/></svg>试听配音</button><button id="redo" class="secondary"><svg><use href="#i-refresh"/></svg>重做镜头</button></div></div>
+    <div class="inspector-actions">
+      <div id="shot-edit-actions" class="shot-edit-actions" hidden>
+        <small role="status">有未保存修改 · 切镜或切页会自动保存</small>
+        <button id="discard-shot" class="secondary">放弃修改</button>
+        <button id="save-shot" class="secondary">保存修改</button>
+      </div>
+      <div class="action-pair"><button id="listen" class="secondary"><svg><use href="#i-play"/></svg>试听配音</button><button id="redo" class="secondary"><svg><use href="#i-refresh"/></svg>重做镜头</button></div>
+    </div>
     <div id="film-inspector" hidden>
-      <p class="muted" id="film-message"></p>
+      <p class="muted" id="film-message" tabindex="-1"></p>
+      <div id="delivery-facts" hidden></div>
       <div class="film-actions">
-        <button id="open-output" class="secondary"><svg><use href="#i-external"/></svg>打开直出版</button>
+        <button id="open-output" class="secondary"><svg><use href="#i-external"/></svg><span id="open-direct-label">打开直出版</span></button>
         <button id="open-review" class="secondary" hidden>打开审片预览</button>
         <button id="open-folder" class="secondary"><svg><use href="#i-folder"/></svg>打开素材目录</button>
         <button id="enhance" class="secondary" hidden>高清精修</button>
         <button class="secondary" id="play-hd" hidden>播放高清版</button>
         <a id="hd-output" class="secondary" download="高清精修.mp4" hidden>下载高清版</a>
       </div>
-      <div id="film-warnings"></div>
+      <p id="cloud-hd-note" class="edit-note" hidden></p>
+      <p class="edit-note" id="local-hd-note">直出和高清版分开保存。</p>
+      <div id="film-warnings" tabindex="-1" role="region" aria-label="交付与复看提示"></div>
       <div id="film-pending"></div>
-      <p class="edit-note">直出和高清版分开保存。待复看镜头已合成，可按需单镜重抽。</p>
+      <section id="production-cost" hidden tabindex="-1" aria-label="本次制作费用"></section>
+    </div>
+  </aside>
+  <aside id="script-inspector" class="inspector" hidden aria-labelledby="generation-title">
+    <div class="inspector-heading"><h2 id="generation-title">制作模式</h2><span id="generation-status"></span></div>
+    <div class="generation-body">
+      <div class="generation-switch" role="radiogroup" aria-labelledby="generation-title">
+        <label><input type="radio" name="production-mode" id="story-local" value="local" checked><span><svg aria-hidden="true"><use href="#i-monitor"/></svg>本地制作</span></label>
+        <label><input type="radio" name="production-mode" id="story-cloud" value="cloud"><span><svg aria-hidden="true"><use href="#i-cloud"/></svg>全云端制作</span></label>
+      </div>
+      <div id="locked-note" hidden>
+        <p>规格已锁定<span>。换模式、模型或清晰度需新建项目。</span></p>
+        <button id="copy-script" class="secondary" title="用同一剧本新建项目，更换模式、模型或清晰度"><svg><use href="#i-plus"/></svg>复制剧本新建</button>
+      </div>
+      <div id="local-generation">
+        <h3>图片与视频</h3>
+        <p>在本机用 ComfyUI 生成，画质由所选工作流决定。</p>
+        <h3>编剧、配音与审核</h3>
+        <p>仍可能调用云端服务并产生费用。实际扣费请查看百炼账单。</p>
+      </div>
+      <div id="cloud-generation" hidden>
+        <h3 id="resolution-title">原版清晰度</h3>
+        <div class="generation-switch" role="radiogroup" aria-labelledby="resolution-title">
+          <label><input type="radio" name="video-resolution" id="story-480P" value="480P"><span>480P</span></label>
+          <label><input type="radio" name="video-resolution" id="story-720P" value="720P"><span>720P</span></label>
+          <label><input type="radio" name="video-resolution" id="story-1080P" value="1080P"><span>1080P</span></label>
+        </div>
+        <p>原版按所选清晰度导出，成片页可放大。</p>
+        <label for="story-video-model">视频模型</label>
+        <select id="story-video-model" aria-describedby="model-help"></select>
+        <p id="model-help"></p>
+        <p id="image-model"></p>
+        <p id="generation-error" role="status" hidden></p>
+        <button id="refresh-spec" class="secondary" hidden>使用当前配置的图片和音频参数</button>
+        <div id="cost-estimate" role="status" aria-live="polite" aria-atomic="true"></div>
+        <details class="upload-rules"><summary>上传范围与本地保存</summary><p>按需向百炼发送剧本、参考图、配音指令和审核素材。项目和成片留在本机。</p></details>
+      </div>
     </div>
   </aside>
   <aside id="section-inspector" class="inspector section-inspector" hidden aria-label="当前页面详情"></aside>
   <section class="filmstrip" aria-label="镜头时间线">
-    <div class="timeline-toolbar"><span class="timeline-title">镜头时间线</span><span id="timeline-position" class="timeline-position">00:00.0 / 00:00</span><div class="timeline-scale"><button id="timeline-out" class="icon-button" aria-label="缩小时间线" title="缩小时间线"><svg><use href="#i-minus"/></svg></button><label><span class="sr-only">时间线缩放</span><select id="timeline-scale"><option value="fit">适合窗口</option><option value="12">12 像素/秒</option><option value="24">24 像素/秒</option><option value="48" selected>48 像素/秒</option><option value="96">96 像素/秒</option><option value="192">192 像素/秒</option><option value="384">384 像素/秒</option></select></label><button id="timeline-in" class="icon-button" aria-label="放大时间线" title="放大时间线"><svg><use href="#i-plus"/></svg></button></div></div>
-    <div id="timeline-scroll" class="timeline-scroll"><div id="timeline-content" class="timeline-content"><div id="timeline-ruler" class="timeline-ruler" role="slider" tabindex="0" aria-label="时间线播放位置" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></div><div id="shot-strip" class="shot-strip"><div class="timeline-empty">每一个镜头，都从你的故事开始。</div></div><div id="timeline-cursor" class="timeline-cursor" hidden></div></div></div>
+    <div class="timeline-toolbar"><span class="timeline-title">镜头时间线</span><span id="timeline-position" class="timeline-position">00:00.0 / 00:00</span><div class="timeline-scale"><button id="timeline-out" class="icon-button" aria-label="缩小时间线" title="缩小时间线"><svg><use href="#i-minus"/></svg></button><label><span class="sr-only">时间线缩放</span><select id="timeline-scale"><option value="auto" selected>自动缩放</option><option value="fit">适合窗口</option><option value="12">12 像素/秒</option><option value="24">24 像素/秒</option><option value="48">48 像素/秒</option><option value="96">96 像素/秒</option><option value="192">192 像素/秒</option><option value="384">384 像素/秒</option></select></label><button id="timeline-in" class="icon-button" aria-label="放大时间线" title="放大时间线"><svg><use href="#i-plus"/></svg></button></div></div>
+    <div id="timeline-scroll" class="timeline-scroll empty"><div id="timeline-content" class="timeline-content"><div id="timeline-ruler" class="timeline-ruler" role="slider" tabindex="0" aria-label="时间线播放位置" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></div><div id="shot-strip" class="shot-strip"><div class="timeline-empty">每一个镜头，都从你的故事开始。</div></div><div id="timeline-cursor" class="timeline-cursor" hidden></div></div></div>
   </section>
 </div>
-<footer class="statusbar"><svg><use href="#i-shots"/></svg><span id="progress-summary" role="status" aria-live="polite">等待剧本</span><div id="busy-bar" class="busy-bar" hidden></div><button id="details" class="secondary"><svg><use href="#i-list"/></svg>任务详情</button><button id="pause" class="secondary" disabled>暂停</button><button id="stop" class="secondary" disabled><svg><use href="#i-stop"/></svg>停止</button><span class="local-label">本地工作台</span></footer>
+<footer class="statusbar"><svg><use href="#i-shots"/></svg><span id="progress-summary" role="status" aria-live="polite">等待剧本</span><div id="busy-bar" class="busy-bar" hidden></div><button id="details" class="secondary"><svg><use href="#i-list"/></svg>任务详情</button><button id="pause" class="secondary" disabled>暂停</button><button id="stop" class="secondary" disabled><svg><use href="#i-stop"/></svg>停止</button><span class="local-label" id="mode-label">本地制作</span></footer>
 <div id="error-banner" class="error-banner" role="alert" hidden><span></span><button class="secondary" id="error-details" hidden>查看原因</button><button class="icon-button" id="dismiss-error" aria-label="关闭错误提示"><svg><use href="#i-close"/></svg></button></div>
 <div id="review-notice" class="review-notice" role="status" hidden><span id="review-summary"></span><button id="show-review" class="secondary">查看整集审片预览</button><button id="show-pending" class="secondary">处理待审镜头</button></div>
 <div id="toast" class="toast" role="status" hidden></div>
-<dialog id="panel"><div class="panel-heading"><h2 id="panel-title"></h2><button id="close-panel" class="icon-button" aria-label="关闭面板"><svg><use href="#i-close"/></svg></button></div><div id="panel-body"></div></dialog>
+<dialog id="panel" aria-labelledby="panel-title"><div class="panel-heading"><h2 id="panel-title"></h2><button id="close-panel" class="icon-button" aria-label="关闭面板"><svg><use href="#i-close"/></svg></button></div><div id="panel-body"></div></dialog>
+<dialog id="cloud-confirm" aria-labelledby="cloud-title">
+  <div class="panel-heading"><h2 id="cloud-title"></h2><button id="cloud-close" class="icon-button" aria-label="关闭付费确认"><svg><use href="#i-close"/></svg></button></div>
+  <div id="cloud-summary"></div>
+  <label id="cloud-risk" class="check" hidden>
+    <input type="checkbox" id="cloud-risk-accept">
+    模型权限未核实。我了解制作可能因权限不足而中断，已完成的调用仍可能计费，同意继续。
+  </label>
+  <div class="panel-actions">
+    <button id="cloud-cancel" class="secondary" autofocus>取消</button>
+    <button id="cloud-submit" class="primary">确认上传并付费</button>
+  </div>
+</dialog>
 <input id="file-input" type="file" accept=".txt,.md,.docx" hidden>
 <input id="reference-file" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.wav,.mp3" hidden>
 <audio id="voice-audio" preload="none"></audio>

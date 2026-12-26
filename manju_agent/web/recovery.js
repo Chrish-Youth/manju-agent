@@ -17,7 +17,9 @@ function recoveryCommand(label,action,data,primary=false){
     if(state.busy||b.disabled)return;
     b.disabled=true;
     try{
-      await api(action,data());
+      if(state.project?.production_mode==="cloud"){
+        if(!await submitAction(action,data())){b.disabled=false;return;}
+      }else await api(action,data());
       closePanel();
       await refresh();
       if(action==="confirm-resume")await changeView("storyboard");
@@ -27,6 +29,31 @@ function recoveryCommand(label,action,data,primary=false){
     }
   },primary?"primary":"secondary");
   return b;
+}
+
+function openEditedReview(){
+  const review=state.edit_review,project=state.project_id;
+  if(!review||state.busy||dirty||savingShot||formDirty)return toast("请先保存修改，再核对新版分镜。");
+  const body=recoveryPanel("confirm-edits","核对新版分镜");
+  const source=el("details",undefined,"inline-report");
+  source.append(el("summary","查看原始剧本"),el("pre",review.source,"report-view"));
+  body.append(el("p","请对照原剧本核对人物、动作和台词。确认后以新版台词为准，原剧本不会改写。本次人工复核不上传、不扣费。","muted"),source);
+  for(const shot of state.shots){
+    const row=el("section",undefined,"recovery-row");
+    row.append(el("strong",[`第 ${shot.index} 镜`,shot.framing,shot.camera].filter(Boolean).join(" · ")),
+      el("p",shot.action||shot.scene_description));
+    for(const line of shot.lines){
+      if(Object.hasOwn(review.previous_lines,line.line_id))row.append(el("p","原台词 · "+review.previous_lines[line.line_id],"muted"));
+      row.append(el("p",line.speaker+" · "+line.text));
+    }
+    const prompts=el("details",undefined,"inline-report");
+    prompts.append(el("summary","查看画面与视频提示词"),el("pre",[shot.positive_prompt,shot.video_prompt,shot.end_frame_prompt].filter(Boolean).join("\n"),"report-view"));
+    row.append(prompts);body.append(row);
+  }
+  const submit=recoveryCommand("已核对，确认新版分镜","confirm-edits",()=>({
+    project_id:project,scope:review.scope,confirm:true
+  }),true);
+  body.append(el("p",state.project?.production_mode==="cloud"?"确认后请重新检查云端环境，再确认费用并制作。":"确认后可继续制作。","muted"),submit);
 }
 
 function openReferenceReview(){
@@ -79,6 +106,10 @@ function openReferenceReview(){
   body.append(el("p","先复用本地回执，再按原授权额度校验结构、原文、连续性和语义。此操作仅处理分镜。","muted"),submit);
 }
 
+function submissionLabel(id){
+  return (state.project?.production_mode==="cloud"?"百炼任务编号 ":"ComfyUI 提交编号 ")+id;
+}
+
 async function lookupSubmission(task){
   const body=recoveryPanel("lookup","核对提交结果");
   const {job_id,attempt,scope}=task,project_id=state.project_id;
@@ -88,7 +119,7 @@ async function lookupSubmission(task){
     const result=await api("reconcile-job",{project_id,job_id,attempt,scope});
     if(panelType!=="lookup"||state.project_id!==project_id)return;
     body.append(el("p",result.message,result.status==="unknown"?"notice":""));
-    if(result.prompt_id)body.append(el("p","ComfyUI 提交编号 "+result.prompt_id));
+    if(result.prompt_id)body.append(el("p",submissionLabel(result.prompt_id)));
     await refresh();
   }catch(e){body.append(el("p",e.message,"notice"));}
   body.append(button("返回任务",()=>showPanel("tasks")));
@@ -106,11 +137,12 @@ function renderRecoveryTasks(body){
       const details=el("details",undefined,"inline-report");
       details.append(el("summary",`${kinds[item.stage]||item.stage} · ${item.logical_id} · 第 ${item.attempt} 次尝试 · 查看对账依据`),
         el("code",item.job_id),el("p",item.recovered?"提交依据已核实，仍需复核原任务。":"未核实本次提交，不会自动重发。"));
-      if(item.prompt_id)details.append(el("p","ComfyUI 提交编号 "+item.prompt_id));
+      if(item.prompt_id)details.append(el("p",submissionLabel(item.prompt_id)));
       if(item.last_lookup)details.append(el("p","上次手动核对 · "+({located:"当时已匹配提交",receipt:"当时已找到回执",unknown:"当时尚未找到回执"})[item.last_lookup]));
       row.append(details);
       if(item.action==="reconcile-job")row.append(button("核对本次请求",()=>lookupSubmission(item)));
     }else if(item.action==="replace-tail")row.append(button("处理尾帧",()=>{closePanel();openTailTask(item);}));
+    else if(item.action==="confirm-edits")row.append(button("核对新版分镜",openEditedReview));
     else if(item.action==="resolve-references")row.append(button("查看引用差异",openReferenceReview));
     else if(item.action==="retry-plan")row.append(recoveryCommand("继续分镜校验","retry-plan",()=>({
       project_id:state.project_id,scope:state.planning_review.scope})));

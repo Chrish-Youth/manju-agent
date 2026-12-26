@@ -36,14 +36,14 @@ def timed_duration(shot, media, line_times, dynamic):
     return shot_duration(max(shot.estimated_duration_seconds, voice_end), media.fps, dynamic)
 
 
-def timeline(plan, settings, cached, *, static_only, with_voice):
+def timeline(plan, settings, cached, *, static_only, with_voice, cloud=False):
     media = settings.media
     durations = {}
     dialogue = {line.line_id: line for line in plan.dialogue}
     for shot in plan.shots:
         lines = [dialogue[lid] for lid in shot.dialogue_ids] if with_voice else []
         line_times = list(dialogue_times(lines, media, {line.line_id: cached.get(line.line_id, 0) for line in lines}))
-        dynamic = not static_only and shot.workflow_kind != "text_to_image"
+        dynamic = not cloud and not static_only and shot.workflow_kind != "text_to_image"
         durations[shot.shot_id] = timed_duration(shot, media, line_times, dynamic)
     return durations
 
@@ -127,7 +127,7 @@ def voice_demand(store, settings, plan, simulated):
     return pending, reused, recovering, unknown
 
 
-def possible_reuse(store, settings, plan, needed, simulated):
+def possible_reuse(store, settings, plan, needed, simulated, *, cloud=False):
     """Exclude known mismatches. Final cache validation stays with the worker."""
     from .character_lock import shot_context
     from .workflows import Workflow
@@ -152,9 +152,13 @@ def possible_reuse(store, settings, plan, needed, simulated):
                         "aspect_ratio":plan.aspect_ratio, "megapixels":settings.comfyui.megapixels,
                         "service":settings.comfyui.base_url, "simulated":simulated,
                         "locked_cast":shot_context(plan,shot)}
+            if cloud:
+                expected.pop("megapixels")
+                expected.pop("service")
+                expected["provider"] = "aliyun"
             if any(payload.get(k) != v for k,v in expected.items()):
                 continue
-            if not simulated:
+            if not simulated and not cloud:
                 route = (settings.comfyui.reference_image_workflow if shot.image_route == "reference"
                          else settings.comfyui.image_workflow)
                 if route not in workflows:
@@ -204,11 +208,11 @@ def possible_reuse(store, settings, plan, needed, simulated):
 
 
 def resource_estimate(store, settings, plan, needed, snapshot, *, simulated, with_voice, voice_used,
-                      static_only, keyframes_only):
+                      static_only, keyframes_only, cloud=False):
     """Forecast the clean path. Reservations, never this estimate, admit real calls."""
     pending, reused, recovering, unknown = voice_demand(store, settings, plan, simulated) if with_voice else ({}, {}, [], [])
-    durations = {} if keyframes_only else timeline(plan, settings, reused, static_only=static_only, with_voice=with_voice)
-    possible = possible_reuse(store, settings, plan, needed, simulated)
+    durations = {} if keyframes_only else timeline(plan, settings, reused, static_only=static_only, with_voice=with_voice, cloud=cloud)
+    possible = possible_reuse(store, settings, plan, needed, simulated, cloud=cloud)
     missing = needed - possible
     draws = sum(k in {"image", "end_frame", "video", "upscale"} for k, _ in missing)
     from .character_lock import single_outfit

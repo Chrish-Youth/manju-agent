@@ -1,4 +1,6 @@
 """Registration and node/model availability do not assert generation quality."""
+from pathlib import Path
+
 from .workflows import Workflow
 from .util import safe_error
 
@@ -43,6 +45,9 @@ def status(root,settings,client=None,*,required_routes=None):
                 client.preflight(w)
                 detail.update(available=True,nodes_weights="available",note="节点与权重选项可用；可按项目预算制作，实际结果仍需审片通过后采用")
             result[name]=detail
+        except FileNotFoundError as exc:
+            missing = Path(exc.filename).name if exc.filename else path
+            result[name]={**detail,"note":f"找不到工作流文件 {missing}，请在设置中核对路径及配套的执行图。"}
         except Exception as exc:
             result[name]={**detail,"note":safe_error(exc)}
     return result

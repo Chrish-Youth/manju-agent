@@ -1,5 +1,6 @@
 """Checks and audit records for bounded repairs, separate from output adoption."""
 import json
+import re
 from collections import Counter
 
 from .acceptance import current, output_sha
@@ -62,15 +63,25 @@ def video_prompt(shot, base, verdict):
     from . import repair_focus
     from .director_actions import video_correction
     codes = defects(verdict)
+    issues = [i for i in verdict["issues"] if not i.get("noncritical")]
+    overlay = base.get("provider") == "aliyun" and verdict.get("unexpected_overlay")
+    # Captions share the distortion code. Keep geometry guidance for actual shape defects.
+    if overlay and not any(i["code"] == "distortion"
+            and re.search(r"变形|畸形|扭曲|畸变|肢体|手指|结构|几何|anatom|warp|deform", part, re.I)
+            and not re.search(r"字幕|乱码|文字|叠字|水印|caption|watermark|subtitle", part, re.I)
+            for i in issues for part in re.split(r"[，,；;。]", i.get("evidence", ""))):
+        codes.discard("distortion")
     recipes = [recipe for code,recipe in (
         ("missing_subject","restore_subject"), ("extra_subject","remove_extra"), ("identity_mismatch","restore_identity"),
         ("wrong_state","restore_state"), ("wrong_scene_prop","restore_scene_prop"),
         ("distortion","restore_geometry")) if code in codes]
-    issues = [i for i in verdict["issues"] if not i.get("noncritical")]
-    if not recipes or codes & {"motion_drift","prompt_conflict"}:
+    if (not recipes and not overlay) or codes & {"motion_drift","prompt_conflict"}:
         recipes.append("perform")
     targets = repair_focus.targets(shot, issues, base["duration"])
     focus = repair_focus.instructions(shot,{"targets":targets},base["references"])
+    if overlay:
+        fix = "保持首帧构图，画面干净，不得生成对白字幕、乱码、叠字或水印。"
+        focus = focus + "\n" + fix if recipes else fix
     return video_correction(base, recipes, guidance=focus), targets
 
 
@@ -379,7 +390,7 @@ def begin_run(directory, report):
     from .util import write_json
     if report.get("repair_attempts") or report.get("human_resolutions"):
         history={key:report[key] for key in ("source_hash","snapshot_hash","run_id","updated",
-                 "result_state","repair_attempts","human_resolutions","repair_summary") if key in report}
+                 "result_state","repair_attempts","human_resolutions","repair_summary","cloud_repair_blocks") if key in report}
         write_json(directory/"rounds"/(digest(history)+".json"),history)
     report.update(run_id=uuid4().hex,repair_attempts={},human_resolutions={})
 
