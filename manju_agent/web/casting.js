@@ -193,6 +193,7 @@ function buildCasting(checkRequired=false) {
   else content.append(el("p",state.production_strategy==="autonomous"?"角色参考已就绪。自动导演会逐镜检查，并在交付前检查整集。使用参考后画面仍可能发生偏差。":"角色参考已就绪。生成参考能够提高控制能力，仍须集中验收整集画面。","detail-note"));
   const appearances=el("div",undefined,"appearance-links");content.append(el("h3","自动引用本人物的出场镜头"));for(const s of characterShots(c))appearances.append(button(`镜头 ${s.index}`,async()=>{await selectShot(s.index-1);await changeView("storyboard");}));content.append(appearances);layout.append(roster,content);body.append(layout);
   const detail=detailHeading("身份与服装版本",c.name);
+  if(state.project?.audio_mode==="native_locked")renderNativeSample(detail,c);
   facts(detail,[["共享角色",members.map(x=>x.name).join("、")],["身份版本",lock?`v${lock.reference.version}`:"尚未确认"]]);
   const versions=el("details",undefined,"casting-versions");
   versions.append(el("summary","查看版本标识"),el("p",`角色 ${c.character_id} · 视觉身份 ${c.visual_identity_id}`,"detail-note"));

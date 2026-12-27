@@ -91,11 +91,40 @@ function buildProjects(){
   if(p.production_mode==="cloud"&&p.video_model)fields.push(["视频模型",p.video_model]);
   fields.push(["制作状态",p.stage],["项目编号",p.id]);
   facts(detail,fields);
-  if(p.id===state.project_id)detail.append(el("p",`画面 ${state.image_count}/${state.shots.length} · 配音 ${state.voice_count}/${state.voice_total}`,"muted"));
+  if(p.id===state.project_id)detail.append(el("p",state.project?.audio_mode==="native_locked"?"原生有声 · 样音在角色页管理":`画面 ${state.image_count}/${state.shots.length} · 配音 ${state.voice_count}/${state.voice_total}`,"muted"));
   const open=button(p.id===state.project_id?"继续当前项目":"打开项目",()=>openProject(p),"primary");open.disabled=state.busy;detail.append(open);
   detail.append(el("p","项目的剧本、分镜和已生成素材会保留。","detail-note"));
 }
 function characterShots(character){return state.shots.filter(s=>s.characters.some(c=>c.character_id===character.character_id));}
+function renderNativeSample(detail,c){
+  if(state.project?.audio_mode==="native_locked"){
+    detail.append(el("h3","原生有声 · 角色样音"));
+    if(c.needs_sample){
+      if(c.voice_sample){
+        const player=el("audio");player.controls=true;player.src=c.voice_sample;player.style.width="100%";detail.append(player);
+      }
+      const input=el("input");input.type="file";input.accept=".wav,.mp3";input.hidden=true;
+      const pid=state.project_id;
+      const pick=button(c.voice_sample?"更换样音":"绑定样音",()=>input.click());
+      pick.disabled=state.busy||!state.current_form;
+      input.onchange=async()=>{
+        const file=input.files[0];if(!file)return;
+        try{
+          if(file.size>5*1024*1024)throw Error("样音不能超过 5 MB");
+          const content=await new Promise((resolve,reject)=>{
+            const reader=new FileReader();
+            reader.onload=()=>resolve(String(reader.result).split(",")[1]);
+            reader.onerror=()=>reject(Error("样音读取失败"));reader.readAsDataURL(file);
+          });
+          await api("bind-voice",{project_id:pid,character_id:c.character_id,content});
+          cloudCheck=null;await refresh();toast("已在本机绑定样音，请重新检查云端环境");
+        }catch(ex){error(ex.message);}finally{input.value="";}
+      };
+      detail.append(input,pick,el("p","选择有使用权的单人 WAV / MP3，2–8 秒，建议 3–5 秒。绑定仅存本机，确认制作后上传百炼。","muted"));
+    }else detail.append(el("p","此角色无台词，无需绑定样音。"));
+  }
+}
+
 function buildCharacters(){
   if(libraryMode){buildLibrary();return;}
   if(state.character_lock_enabled){buildCasting(needsCloudCheck());return;}
@@ -111,7 +140,8 @@ function buildCharacters(){
   scene.append(art);const appearances=el("div",undefined,"appearance-links");for(const s of shots){const b=button(`镜头 ${String(s.index).padStart(2,"0")}`,async()=>{await selectShot(s.index-1);await changeView("storyboard");});appearances.append(b);}scene.append(appearances);layout.append(roster,scene);$("section-body").append(layout);
   const detail=detailHeading(c.name);detail.append(el("h3","外貌设定"),el("p",c.appearance));
   detail.append(el("h3","服装"));for(const outfit of c.outfits)detail.append(el("p",outfit.description));
-  detail.append(el("h3","角色音色"),el("p",state.settings.voices[c.voice_id]||c.voice_id||"尚未配置","voice-id"));
+  if(state.project?.audio_mode==="native_locked")renderNativeSample(detail,c);
+  else detail.append(el("h3","角色音色"),el("p",state.settings.voices[c.voice_id]||c.voice_id||"尚未配置","voice-id"));
   detail.append(el("h3","质检参考画面"));
   if(c.reference){const reference=el("img");reference.src=c.reference;reference.alt=c.name+"的质检参考";reference.className="quality-reference";detail.append(reference);}else detail.append(el("p","选择你认可的出场画面，用于后续镜头的人物比对。","muted"));
   const available=shots.filter(s=>s.image&&!s.stale),referenceChoice=el("select");referenceChoice.setAttribute("aria-label","角色参考镜头");referenceChoice.className="quality-reference-choice";
@@ -125,6 +155,25 @@ function buildVoice(){
   const lines=state.shots.flatMap(s=>s.lines.map(l=>({...l,shot_index:s.index}))),body=$("section-body");
   if(!lines.some(l=>l.line_id===sectionLine))sectionLine=lines[0]?.line_id||"";
   if(!lines.length){emptySection("还没有台词","生成分镜后，在这里逐句试听角色配音。",()=>changeView("script"),"查看剧本");detailHeading("配音详情",state.settings.tts_model||"配音模型尚未配置");return;}
+  if(state.project?.audio_mode==="native_locked"){
+    const reports=state.director_current&&state.director?.native_speech;
+    if(reports){
+      const list=el("div",undefined,"voice-list");
+      for(const shot of state.shots){
+        const r=reports[shot.shot_id];if(!r)continue;
+        const row=el("article",undefined,"workspace-voice");
+        const status=r.audio_origin==="missing"?"静态回退无原声":r.status==="matched"?"识别与原文一致":r.status==="speech_partial_mismatch"?"台词有差异，请试听":"字幕时间估算";
+        row.append(el("strong","镜头 "+shot.index+" · "+status));
+        for(const [i,c] of r.cues.entries())row.append(el("p",c.start.toFixed(2)+"–"+c.end.toFixed(2)+" 秒"+(c.timing==="estimated_native"?"（估算）":"")+"　"+r.expected[i],"voice-dialogue"));
+        row.append(el("p",r.heard?"识别结果　"+r.heard:({disabled:"未开启识别",limit:"识别次数已用完",static_fallback_audio_missing:"请重做本镜"}[r.reason]||"无可用识别结果"),"muted"));
+        if(shot.native_audio){const player=el("audio");player.controls=true;player.preload="none";player.src=shot.native_audio;row.append(player);}
+        list.append(row);
+      }
+      body.append(list);detailHeading("逐镜台词核查","时间从每镜开头计算。字幕保留剧本原文，音色和口型请自行复看。");return;
+    }
+    emptySection("对白随视频生成","请在角色页绑定样音，在对应镜头中试听或重做视频。",()=>changeView("characters"),"查看角色");
+    detailHeading("原生有声","可在设置中填写识别模型及次数上限。未开启时字幕时间为估算。");return;
+  }
   const list=el("div",undefined,"voice-list");
   for(const l of lines){
     const row=el("article",undefined,"workspace-voice"+(l.line_id===sectionLine?" selected":"")),heading=el("div",undefined,"voice-heading");

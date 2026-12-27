@@ -553,7 +553,8 @@ class Production:
         tech = self.media.doctor()
         if not (tech["subtitle_filter"] and tech["h264_encoder"] and tech["font_file_exists"]):
             raise AgentError("FFmpeg 缺少字幕/H.264 支持，或中文字体路径无效；运行 doctor 检查")
-        if not no_voice and plan.dialogue and not self.simulated:
+        native = bool(self.cloud and self.cloud.spec.native and not keyframes_only)
+        if not native and not no_voice and plan.dialogue and not self.simulated:
             self.aliyun.ready("tts")
             for line in plan.dialogue:
                 if not self.voice(plan, line):
@@ -566,7 +567,7 @@ class Production:
                 from .human_review import check_tail_source
                 item = resolve(self.root,self.store,[shot.end_frame],media_type="image")[0]
                 check_tail_source(self.store, plan.project_id, shot.shot_id, item["sha256"])
-            if not no_voice and shot.dialogue_ids and shot.native_audio!="mute" and not shot.allow_native_dialogue and not static_only and not keyframes_only and shot.workflow_kind!="text_to_image":
+            if not native and not no_voice and shot.dialogue_ids and shot.native_audio!="mute" and not shot.allow_native_dialogue and not static_only and not keyframes_only and shot.workflow_kind!="text_to_image":
                 raise AgentError(f"镜头 {shot.shot_id} 有 CosyVoice 对白。H3 原声为不可分离混合音轨，请静音或明确允许混用；淡化也不能去除重复对白")
             if not requested["static_only"] and not requested["keyframes_only"] and shot.workflow_kind != "text_to_image" and shot.video_mode == "first_last" and not shot.end_frame:
                 if not shot.end_frame_prompt.strip():
@@ -647,7 +648,7 @@ class Production:
                     return composite_result(self.image_provider(draw, directory),shot.text_requirements,directory,self.settings.media.font_file)
                 return self.render_image(plan,shot,jid,shot_workflow,shot.positive_prompt,shot.seed,directory)
             pending.append((jid, image_handler, self.gpu_slot, None if self.simulated else "comfy"))
-        if not no_voice:
+        if not no_voice and not native:
             audio_jobs,voices=self.voice_requests(plan,revision)
             pending.extend(voices)
         if not self.director and len(images) + len(audio_jobs) + 2 * len(plan.shots) + len(video_workflows) * int(s.upscale.enabled) + 1 > s.limits.max_jobs:
@@ -701,6 +702,10 @@ class Production:
             line.speaker_id for line in plan.dialogue if line.delivery=="on_screen"), 1)}
         durations, local_dialogues = {}, {}
         for shot in plan.shots:
+            if native:
+                from .native_voice import timing as native_timing
+                durations[shot.shot_id], local_dialogues[shot.shot_id] = native_timing(shot, line_lookup)
+                continue
             audio = {lid:self.store.get(audio_jobs[lid])["result"] for lid in shot.dialogue_ids} if not no_voice else {}
             line_times = list(dialogue_times((line_lookup[lid] for lid in audio), s.media,
                                              {lid:r["duration"] for lid,r in audio.items()}))
@@ -719,6 +724,10 @@ class Production:
                 fail("director_duration_split","实际配音及帧网格需要拆镜，完整对白尚未裁剪",objects=[sid],evidence={"duration":durations[sid],"dialogue_ids":next(x.dialogue_ids for x in plan.shots if x.shot_id==sid)})
             raise AgentError(f"配音及帧网格对齐后动态镜头超过 {max_seconds} 秒预算；请拆镜头或改为静态运镜")
         video_jobs = {}
+        if native:
+            from .native_voice import fallback_audio
+            from .native_subtitles import check as check_speech
+            self.native_donors = {}
         if video_workflow:
             async def prepare_video(shot):
                 duration = durations[shot.shot_id]
@@ -893,6 +902,8 @@ class Production:
                         await self.director.execute_candidate(self,shot,"video",originals[sid][1],jid,handler)
                     else:
                         await self.execute(jid,handler,self.gpu_slot,external="comfy")
+                    if native:
+                        self.native_donors.setdefault(sid, []).append(jid)
                     if self.director:
                         selected,accepted=await self.director.video_stage(self,plan,shot,jid,handler)
                         if selected:
@@ -1014,17 +1025,22 @@ class Production:
             is_video = shot.shot_id in video_jobs
             payload = {"source_sha256": source["files"][0]["sha256"], "duration": durations[shot.shot_id], "is_video": is_video, "camera": shot.camera, "media": {"width": s.media.width, "height": s.media.height, "fps": s.media.fps, "renderer_version": 2}, "simulated": self.simulated,"native_audio":shot.native_audio}
             if is_video:
+                if native:
+                    payload["native_audio"] = "wan_native"
                 payload.update(source_job=source_jid, upscale=upscale_policy(s), upscale_generation=shot.upscale_generation)
             elif self.director and shot.shot_id in video_workflows:
                 payload.update(camera=shot.camera if any(x in shot.camera for x in ("推","拉","平移")) else "缓慢推近",native_audio="mute")
             acceptance = video_acceptance.get(shot.shot_id) if is_video else editorial.get(shot.shot_id,{}).get("assessment")
             if not is_video and not acceptance and s.quality.enabled:
                 acceptance=self.store.quality_reports(plan.project_id,revision).get(shot.shot_id,{}).get("assessment")
-            jid = register(plan.project_id, revision, "clip", shot.shot_id, payload, [source_jid])
+            deps = [source_jid]
+            donor = fallback_audio(self, shot.shot_id, payload, deps) if native and not is_video and shot.dialogue_ids else {}
+            jid = register(plan.project_id, revision, "clip", shot.shot_id, payload, deps)
             attach(self.store,jid,source_jid,acceptance)
             clip_jobs[shot.shot_id] = jid
-            def clip_handler(directory, source=source, duration=durations[shot.shot_id], is_video=is_video, camera=payload["camera"],native_audio=payload["native_audio"], crop=payload.get("crop_position")):
+            def clip_handler(directory, source=source, duration=durations[shot.shot_id], is_video=is_video, camera=payload["camera"],native_audio=payload["native_audio"], crop=payload.get("crop_position"), donor=donor):
                 options = {"crop_position":crop} if crop else {}
+                options.update(donor)
                 return self.media.make_clip(Path(source["path"]), directory / "clip.mp4", duration, is_video, camera,native_audio,**options)
             async def cut(shot=shot,jid=jid,handler=clip_handler,is_video=is_video):
                 try:
@@ -1040,10 +1056,12 @@ class Production:
                     still=self.store.get(origin)["result"]
                     data={"source_sha256":still["files"][0]["sha256"],"duration":durations[sid],
                           "is_video":False,"camera":"缓慢推近","media":s.media.model_dump(),"native_audio":"mute"}
-                    fallback_id=register(plan.project_id,revision,"clip",sid,data,[origin])
+                    deps = [origin]
+                    options = fallback_audio(self, sid, data, deps) if native and shot.dialogue_ids else {}
+                    fallback_id=register(plan.project_id,revision,"clip",sid,data,deps)
                     attach(self.store,fallback_id,origin,editorial[sid]["assessment"])
                     await self.execute(fallback_id,lambda directory:self.media.make_clip(
-                        Path(still["path"]),directory/"clip.mp4",durations[sid],False,data["camera"]),self.edit_slot)
+                        Path(still["path"]),directory/"clip.mp4",durations[sid],False,data["camera"],data["native_audio"],**options),self.edit_slot)
                     clip_jobs[sid]=fallback_id
             requests.append(cut())
         await self.batch(requests)
@@ -1053,7 +1071,16 @@ class Production:
         for shot in plan.shots:
             clip = self.store.get(clip_jobs[shot.shot_id])["result"]
             clips.append({"shot_id": shot.shot_id, "path": clip["path"], "duration": clip["duration"], "start": offset,"native_audio":clip.get("native_audio"),"native_policy":clip.get("native_policy")})
-            for line in local_dialogues[shot.shot_id]:
+            cues = local_dialogues[shot.shot_id]
+            if native and cues:
+                if not clip.get("native_audio"):
+                    if shot.shot_id in video_jobs:
+                        raise AgentError(f"{shot.shot_id} 缺少原生对白音轨，请检查视频或重做本镜。未调用额外配音。")
+                    clips[-1]["audio_origin"] = "static_fallback_audio_missing"
+                elif clip.get("audio_origin"):
+                    clips[-1]["audio_origin"] = clip["audio_origin"]
+                cues = await check_speech(self, plan.project_id, revision, shot, clip, cues)
+            for line in cues:
                 dialogue.append({**line, "start": line["start"] + offset, "end": line["end"] + offset})
             offset += clip["duration"]
         self.review_partial = {"clips":clips,"dialogue":dialogue,"duration":offset,"dependencies":list(clip_jobs.values())+list(audio_jobs.values()),"clip_acceptance":clip_acceptance}
@@ -1065,6 +1092,9 @@ class Production:
             quality["editorial"] = {"scope": "episode_keyframes", "automatic_check_enabled": s.quality.enabled,
                                      "shots": {sid: {k: r[k] for k in ("review_id", "status", "selected_job", "automatic_check")} for sid, r in editorial.items()}}
         payload = {"clip_hashes": [self.store.get(clip_jobs[x.shot_id])["result"]["files"][0]["sha256"] for x in plan.shots], "dialogue": dialogue, "audio_hashes": [self.store.get(jid)["result"]["files"][0]["sha256"] for jid in audio_jobs.values()], "media": s.media.model_dump(), "title": plan.title, "preview": no_voice, "simulated": self.simulated, "quality": quality,"tracks":fingerprint(tracks)}
+        if native:
+            from .util import file_hash
+            payload["native_hashes"] = [file_hash(Path(c["native_audio"])) if c.get("native_audio") else None for c in clips]
         dependencies = list(clip_jobs.values()) + list(audio_jobs.values())
         jid = self.store.ensure(plan.project_id, revision, "export", "film", payload, dependencies)
         for dep in dependencies:

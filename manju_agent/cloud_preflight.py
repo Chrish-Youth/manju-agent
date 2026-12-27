@@ -108,6 +108,14 @@ def cloud_check(root, settings, pid, *, probe=True, options=None):
         plan = _validate_project(root, settings, project, spec)
         options = options or CloudOptions.load(root)
         video = spec.validate_cloud(options)
+        samples = {}
+        if spec.native:
+            report["uploads"][-1] = "角色参考样音（百炼临时存储）、完整台词与情绪指令；原生有声，不逐句配音"
+            if plan:
+                from .native_voice import validate_samples
+                samples = project.voice_samples or {}
+                validate_samples(root, plan, samples)
+            report["voice_samples"] = samples
         reason = live_blocker(options, video)
         if reason:
             raise AgentError(reason)
@@ -128,27 +136,42 @@ def cloud_check(root, settings, pid, *, probe=True, options=None):
         quote = estimate(plan, project.seconds, False, request_seconds=requests,
                          image_yuan_per_output=image_rate, video_yuan_per_second=video_rate)
         report.update(estimate=quote, max_repairs_per_shot=project.max_repairs_per_shot)
-        checks.append(dict(name=name, status="ok", message=f"{video.label} · {spec.video_resolution} · 独立配音 · 本地合成"))
+        audio_label = "原生有声 · 字幕时间估算" if spec.native else "独立配音"
+        q = settings.quality
+        align = spec.native and q.asr_model and q.asr_max_calls
+        if align:
+            audio_label = "原生有声 · 逐镜识别对齐"
+            report["uploads"].append("对白镜头的原声音轨（语音识别）")
+            checks.append(dict(name="台词核查", status="warning",
+                               message=f"每个对白镜头识别一次，项目共用上限 {q.asr_max_calls} 次。识别费用另计，失败时估算字幕。"))
+        checks.append(dict(name=name, status="ok", message=f"{video.label} · {spec.video_resolution} · {audio_label} · 本地合成"))
         if not plan:
             checks.append(dict(name="估算范围", status="warning", message="尚无分镜，当前仅按目标时长估算视频，规划后按镜头申请秒数和图片数重算。"))
+        elif spec.native:
+            checks.append(dict(name="估算范围", status="ok", message="按台词与停顿估算并逐镜向上取整，样音已校验。"))
         elif plan.dialogue:
             checks.append(dict(name="估算范围", status="ok", message="按可复用配音时长校正，待配音镜头的申请秒数可能增加。"))
         name = "百炼配置"
         if os.environ.get("DASHSCOPE_LOGGING_LEVEL") == "debug":
             raise AgentError("请关闭 DashScope 调试日志再制作，避免记录原始请求与素材。")
         cloud_auth.validate_credentials(settings)
-        models = list(dict.fromkeys([settings.aliyun.llm_model, settings.quality.vision_model,
-                                    settings.aliyun.tts_model, spec.image_model, spec.video_model]))
+        models = [settings.aliyun.llm_model, settings.quality.vision_model]
+        if align:
+            models.append(q.asr_model)
+        if not spec.native:
+            models.append(settings.aliyun.tts_model)
+        models = list(dict.fromkeys([*models, spec.image_model, spec.video_model]))
         if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", m) or m.startswith("sk-") for m in models):
             raise AgentError("请填写有效的编剧、审核、配音、图片和视频模型编号。")
         report["models"] = models
         client = AliyunClient(settings.aliyun)
         client.ready("story")
         client.ready("quality", settings.quality.vision_model)
-        client.ready("tts")
-        if (not plan and not any(v.strip() for v in settings.aliyun.voices.values())
-                or plan and any(not voice_for(settings, plan, line).strip() for line in plan.dialogue)):
-            raise AgentError("请先配置所需角色的配音音色。")
+        if not spec.native:
+            client.ready("tts")
+            if (not plan and not any(v.strip() for v in settings.aliyun.voices.values())
+                    or plan and any(not voice_for(settings, plan, line).strip() for line in plan.dialogue)):
+                raise AgentError("请先配置所需角色的配音音色。")
         checks.append(dict(name=name, status="ok", message="北京地域、密钥格式、模型及音色配置已检查。"))
         name = "成片环境"
         media = Media(settings.media).doctor()
@@ -158,6 +181,10 @@ def cloud_check(root, settings, pid, *, probe=True, options=None):
         # The worker may advance only the plan part after it produces the first plan.
         base = digest([pid, project.fingerprint, project.production_strategy, spec.route(options),
                        image_rate, video_rate, settings.model_dump()])
+        if align:
+            base = digest([base, "native-shot-asr-v1"])
+        if samples:
+            base = digest([base, samples])
         scope = base + "." + digest(plan.model_dump() if plan else None)
         if probe:
             name = "百炼授权"

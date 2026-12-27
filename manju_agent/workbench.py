@@ -445,6 +445,8 @@ class Workbench:
                             clip=director.get("shot_results",{}).get(shot.shot_id,{})
                             selected=store.verified_job(clip["clip_job"],invalidate=False) if clip else None
                             if selected and selected["result"]["files"][0]["sha256"]==clip["clip_sha256"]:
+                                if selected["result"].get("native_policy") == "wan_native" and selected["result"].get("native_audio"):
+                                    view["native_audio"] = self._asset(selected["result"]["native_audio"])
                                 view.update(clip=self._asset(selected["result"]["path"]),clip_duration=selected["result"]["duration"])
                         data["image_count"]=sum(bool(v["image"] and not v["stale"]) for v in data["shots"])
                     from .speech_audit import listening_current
@@ -726,6 +728,13 @@ class Workbench:
             for entry,role in zip(characters,cast_plan.characters):
                 entry["forbidden_identities"]=sorted(forbidden_identities(cast_plan,role))
             for character in characters:
+                if Generation.read(self.project).native:
+                    from .native_voice import sample_path
+                    cid = character["character_id"]
+                    character["needs_sample"] = any(line.speaker_id == cid for line in plan.dialogue)
+                    sha = (self.project.voice_samples or {}).get(cid)
+                    if sha:
+                        character["voice_sample"] = self._asset(sample_path(self.root, plan.project_id, sha))
                 character["reference"] = self._asset(quality_references.get(character["character_id"], {}).get("path"))
             for job in latest.values():
                 jobs.append({"kind": job["kind"], "id": job["logical_id"], "state": job["state"], "attempts": job["attempts"], "error": safe_error(RuntimeError(job["error"] or "")), "previous": not matches})
@@ -1253,6 +1262,28 @@ class Workbench:
             cloud_scope = None
             accept_unverified = False
             cloud = self.project and self.project.production_mode == "cloud"
+            if action == "bind-voice":
+                from .native_voice import import_sample
+                from .media import Media
+                from .util import WorkspaceLock
+                with WorkspaceLock(self.root / "data/worker.lock"):
+                    self._check_cloud_form(data)
+                    plan = self._plan()
+                    cid = data.get("character_id")
+                    if (not plan or not Generation.read(self.project).native
+                            or data.get("project_id") != plan.project_id or plan.project_id != self.project.project_id
+                            or not any(line.speaker_id == cid for line in plan.dialogue)):
+                        raise AgentError("请选择当前原生有声项目中有台词的角色。")
+                    sha = import_sample(self.root, plan.project_id, data.get("content"), Media(self.settings.media))
+                    samples = self.project.voice_samples or {}
+                    if samples.get(cid) != sha:
+                        self.project.voice_samples = {**samples, cid:sha}
+                        plan.source_revision += 1
+                        self._save_plan(plan)
+                    self.cloud_confirmation = None
+                return
+            if cloud and Generation.read(self.project).native and action == "regenerate-voice":
+                raise AgentError("原生对白随视频生成，请重做对应镜头的视频。")
             if action == "cloud-check":
                 from .cloud_preflight import blocked, cloud_check
                 self.cloud_confirmation = None

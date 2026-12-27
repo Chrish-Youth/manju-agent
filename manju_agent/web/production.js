@@ -20,10 +20,10 @@ function buildProductionSettings(){
   for(const [id,label,value,min,max]of [["setting-video-calls","项目累计视频检查次数上限",q.max_video_review_calls??20,1,200],["setting-video-repairs","项目累计视频重做上限",q.max_video_repairs??3,0,30]]){const input=settingField(review,label,id,value);input.type="number";input.min=String(min);input.max=String(max);}
   const sampling=q.video_sampling||{};
   for(const [key,label,value,min,max]of [["base_frames","基础采样帧数（含首尾）",8,2,32],["max_frames","单次检查最多输入帧数",20,2,64],["interval_frames","每个问题区间采样帧数",5,3,12],["risk_window_seconds","问题前后扩展时间（秒）",1,.1,5],["max_extra_reviews","最多补充视觉请求",1,0,3],["frame_width","采样图片宽度",512,128,1024]]){const input=settingField(review,label,"sampling-"+key,sampling[key]??value);input.type="number";input.min=String(min);input.max=String(max);input.step=key==="risk_window_seconds"?"0.1":"1";}
-  const speech=settingsGroup("独立听审","一键制作导出后只做本地技术检查。以下识别设置仅供独立听审使用。");
+  const speech=settingsGroup(cloud?"语音识别与听审":"独立听审",cloud?"原生有声模式下，填写模型且上限大于 0 时，将上传每镜对白音轨进行识别，费用另计。与独立听审共用上限。":"一键制作导出后只做本地技术检查。以下识别设置仅供独立听审使用。");
   settingField(speech,"识别模型（留空关闭）","setting-asr-model",q.asr_model||"",{note:"本地已接入 Recognition SDK；具体模型的账号权限与识别效果尚待真实验证。"});
   const asr=settingField(speech,"项目识别请求上限","setting-asr-calls",q.asr_max_calls??0);asr.type="number";asr.min="0";asr.max="200";
-  const media=settingsGroup("预览、精修与混音",cloud?"云端成片使用独立配音。H3 原声音量只用于本地制作。":"快速预览沿用已有 FL2VA Turbo 工作流；精修使用独立20步基础采样工作流。Ref2VA 不加载 FL2VA Turbo LoRA。两种配置均可在镜头确认后执行 SeedVR2 放大。");
+  const media=settingsGroup("预览、精修与混音",cloud?"云端原声按原音量保留。H3 原声音量只用于本地制作。":"快速预览沿用已有 FL2VA Turbo 工作流；精修使用独立20步基础采样工作流。Ref2VA 不加载 FL2VA Turbo LoRA。两种配置均可在镜头确认后执行 SeedVR2 放大。");
   const profile=choice([["preview","快速预览"],["fine","精修 · 基础采样 / 高质量编码"]],"制作与导出配置");profile.id="setting-export-profile";profile.value=s.media?.export_profile||"preview";profile.onchange=()=>{settingsDirty=true;$("settings-save-note").textContent="有未保存的设置";};media.append(profile);
   for(const [name,label,value]of [["native_audio_gain","H3 原声音量",0.35],["ambience_gain","环境音 / 音效音量",0.35],["music_gain","配乐音量",0.18]]){const i=settingField(media,label,"setting-"+name,s.media?.[name]??value);i.type="number";i.min="0";i.max="2";i.step="0.05";}
 }

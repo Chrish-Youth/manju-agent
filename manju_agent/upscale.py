@@ -125,6 +125,14 @@ async def enhance(d,plan,*,cloud_project=None):
     d.persist(stage="upscale",hd_warnings=warnings)
     try:
         timeline=read_json(Path(result["path"]).parent/"timeline.json")
+        native = bool(cloud_project and Generation.read(cloud_project).native)
+        if native:
+            # SeedVR2 receives silent normalized pictures. Bind the original WAV before GPU work.
+            for shot, clip in zip(plan.shots, timeline["clips"], strict=True):
+                original = d.store.verified_job(d.report["shot_results"][shot.shot_id]["clip_job"], invalidate=False)
+                if not original or original["result"].get("native_audio") != clip.get("native_audio"):
+                    raise AgentError("原声音轨缺失或已变化，请检查直出版。")
+                clip["native_policy"] = original["result"].get("native_policy")
         sources,accepted={},{}
         for shot in plan.shots:
             sid=shot.shot_id
@@ -159,10 +167,13 @@ async def enhance(d,plan,*,cloud_project=None):
                          "source_sha256":data["files"][0]["sha256"],"upscale":policy(p.settings)}
                 if cloud_project:
                     payload["media"]={**old_payload["media"],"width":width,"height":height}
+                if native and clip.get("native_audio"):
+                    from .util import file_hash
+                    payload["original_audio_sha256"] = file_hash(Path(clip["native_audio"]))
                 jid=p.ensure(plan.project_id,revision,"clip",sid,payload,[source])
                 attach(d.store,jid,source,scaler.assessments[sid])
                 cut=await p.execute(jid,lambda folder:p.media.make_clip(Path(data["path"]),folder/"clip.mp4",
-                    clip["duration"],True,shot.camera,shot.native_audio),p.edit_slot)
+                    clip["duration"],True,shot.camera,"mute" if native else shot.native_audio),p.edit_slot)
                 deps[deps.index(old)]=jid
                 clip["path"] = cut["path"]
                 if not cloud_project:

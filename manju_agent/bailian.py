@@ -120,7 +120,7 @@ def _protocol(spec, options):
         raise AgentError("当前视频接口尚未适配，请核对云端配置。")
     if api != _STD and spec.video_resolution == "480P":
         raise AgentError("当前视频接口不支持 480P，不会自动升档。")
-    if api == _STD and spec.audio_mode != "separate":
+    if api == _STD and spec.audio_mode != "separate" and not spec.native:
         raise AgentError("严格首帧模式不支持驱动音频，请使用独立配音。")
     return api
 
@@ -237,12 +237,47 @@ class BailianClient:
             content.insert(-1, {"image": uri})
         return body
 
+    def upload_voice(self, data, check_stop):
+        """Only the temporary object gets the sample. Never log or persist credentials."""
+        if not self.spec.native:
+            raise AgentError("当前模式不上传样音。")
+        check_stop()
+        reply = self._call("/api/v1/uploads?action=getPolicy&model=wan3.0-video")
+        check_stop()
+        try:
+            policy = reply.get("data") or reply.get("output") or reply
+            host = policy["upload_host"]
+            url = urlsplit(host)
+            if (url.scheme != "https" or not url.hostname or not url.hostname.endswith(".aliyuncs.com")
+                    or url.username or url.password or url.port not in (None, 443)):
+                raise ValueError
+            key = policy["upload_dir"] + "/sample.wav"
+            form = {"key":key, "OSSAccessKeyId":policy["oss_access_key_id"],
+                    "Signature":policy["signature"], "policy":policy["policy"],
+                    "x-oss-object-acl":policy["x_oss_object_acl"],
+                    "x-oss-forbid-overwrite":policy["x_oss_forbid_overwrite"],
+                    "x-oss-content-type":"audio/wav", "success_action_status":"200"}
+            request = httpx.Request("POST", host, data=form, files={"file":("sample.wav",data,"audio/wav")},
+                                    extensions={"timeout":self._timeout})
+            response = self._transport.handle_request(request)
+            try:
+                if response.is_success:
+                    return "oss://" + key
+            finally:
+                response.close()
+        except (KeyError, ValueError, TypeError, AttributeError, httpx.HTTPError, OSError):
+            pass
+        raise AgentError("样音临时上传失败，未提交视频。")
+
     def build_video(self, prompt, first_frame, seconds, *, last_frame=None, audio_url=None,
-                    audio_seconds=None, seed=None):
+                    audio_seconds=None, seed=None, voice_urls=(), aspect=None):
         params = _parameters(prompt, _MAX_PROMPT[self.api], seed)
         duration = request_seconds(self.spec, self.options, seconds)
         params.update(resolution=self.spec.video_resolution, duration=duration, prompt_extend=False)
         driving = self.spec.audio_mode == "driving"
+        if voice_urls and (not self.spec.native or last_frame is not None or len(voice_urls) > 5
+                           or any(not u.startswith("oss://") for u in voice_urls) or aspect not in _SIZES):
+            raise AgentError("请检查参考样音、画幅，原生对白不能同时指定尾帧。")
         if last_frame is not None and not self.supports_last_frame:
             raise AgentError("当前视频接口不支持尾帧，不能忽略尾帧提交。")
         if driving:
@@ -269,7 +304,10 @@ class BailianClient:
                 media.append({"type": "driving_audio", "url": audio_url})
             inputs["media"] = media
             if self.api == _STD:
-                params.update(audio=False, ratio="adaptive")
+                params.update(audio=self.spec.native, ratio=aspect if voice_urls else "adaptive")
+                if voice_urls:
+                    media[0]["type"] = "reference_image"
+                    media.extend({"type":"reference_audio", "url":url} for url in voice_urls)
         body = {"model": self.spec.video_model, "parameters": params, "input": inputs}
         if (self.service == "https://dashscope.aliyuncs.com"
                 and len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()) > 16 * 1024 * 1024):
@@ -280,6 +318,8 @@ class BailianClient:
         headers = {"Authorization": "Bearer " + self._api_key}
         if path == _VIDEO:
             headers["X-DashScope-Async"] = "enable"
+            if self.spec.native and any(m["type"] == "reference_audio" for m in body["input"]["media"]):
+                headers["X-DashScope-OssResourceResolve"] = "enable"
         post = body is not None
         request = httpx.Request("POST" if post else "GET", self.service + path, headers=headers, json=body,
                                 extensions={"timeout": self._timeout})

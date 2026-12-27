@@ -2,7 +2,8 @@
 import re
 from pathlib import Path
 
-from . import opening
+from . import opening, native_voice
+from threading import Lock
 from .acceptance import attach
 from .bailian import BailianClient, request_seconds
 from .character_lock import input_map
@@ -90,7 +91,7 @@ def legacy_video_prompt(plan, shot, lines):
 
 def video_prompt(plan, shot, lines, audio_mode):
     delivery = {d.line_id: d.delivery for d in plan.dialogue}
-    if audio_mode == "separate":
+    if audio_mode in ("separate", native_voice.MODE):
         # A writer may also have copied dialogue into an action or camera description.
         fields = {key: getattr(shot, key) for key in ("video_prompt", "action", "camera")}
         texts = {d.text for d in plan.dialogue if d.line_id in shot.dialogue_ids}
@@ -106,9 +107,20 @@ def video_prompt(plan, shot, lines, audio_mode):
     parts = list(dict.fromkeys(filter(None, [view.video_prompt, view.action, view.camera])))
     names = {c.character_id: c.name for c in plan.characters}
     cast = {c.character_id for c in shot.characters}
+    if audio_mode == native_voice.MODE:
+        parts.insert(0, "以图1为构图、人物造型和光线基准，延续原有画风。" if lines else "延续首帧画风，不要生成任何人声。")
+        speakers = list(dict.fromkeys(line["speaker_id"] for line in lines))
+        for i, speaker in enumerate(speakers, 1):
+            parts.append(f"{names[speaker]}的音色参考音频{i}，只参考声线和年龄感，不复述样音。")
+        parts.append("仅说指定台词一次，不增删、不重复。自然普通话，口型随发音同步，说完闭嘴。无背景音乐、无额外人声，仅保留轻微环境声与动作音。")
     speaking = False
     for line in lines:
         speaker = line["speaker_id"]
+        if audio_mode == native_voice.MODE:
+            emotion = next(d.emotion for d in plan.dialogue if d.line_id == line["line_id"])
+            cue = "画外音，画内人物不跟读。" if delivery[line["line_id"]] != "on_screen" else ""
+            parts.append(f"{cue}{names[speaker]}（{emotion}）说：“{line['text']}”")
+            continue
         if audio_mode != "separate":
             cue = f"{names.get(speaker, '旁白')} {line['text']}"
         elif speaker in cast and delivery.get(line["line_id"]) == "on_screen":
@@ -131,7 +143,9 @@ def video_prompt(plan, shot, lines, audio_mode):
 def planned_requests(plan, spec, options, settings=None, store=None, *, simulated=False):
     """Apply the same voice reuse, pauses and frame grid as the cloud renderer."""
     durations = {}
-    if settings is not None:
+    if spec.native:
+        durations = native_voice.durations(plan)
+    elif settings is not None:
         reused = voice_demand(store, settings, plan, simulated)[1] if store else {}
         durations = timeline(plan, settings, reused, static_only=False, with_voice=True, cloud=True)
     return {shot.shot_id: request_seconds(spec, options, durations.get(shot.shot_id, shot.estimated_duration_seconds))
@@ -141,13 +155,18 @@ def planned_requests(plan, spec, options, settings=None, store=None, *, simulate
 def check_shots(plan, spec, options, *, supports_last_frame, no_voice=False, audio_source=None,
                 settings=None, store=None):
     for shot in plan.shots:
+        if spec.native and shot.dialogue_ids:
+            if shot.workflow_kind == "text_to_image" or no_voice:
+                raise AgentError("原生对白需要动态有声镜头。")
+            if shot.video_mode == "first_last" or shot.end_frame:
+                raise AgentError("原生对白使用参考图和样音，不能同时指定尾帧。")
         if shot.workflow_kind == "text_to_image":
             continue
         if shot.video_mode == "ref2va" or shot.video_references:
             raise AgentError("全云端制作只支持首帧或首尾帧，不能忽略额外视频参考。")
         if shot.video_mode == "first_last" and not supports_last_frame:
             raise AgentError("所选模型不支持尾帧，请核对制作规格。")
-        if shot.native_audio != "mute" or shot.allow_native_dialogue:
+        if not spec.native and (shot.native_audio != "mute" or shot.allow_native_dialogue):
             raise AgentError("云端成片只混入原配音，请关闭视频原声和原生对白。")
         if spec.audio_mode == "driving":
             if no_voice or len(shot.dialogue_ids) != 1 or audio_source is None:
@@ -162,13 +181,20 @@ class CloudGeneration:
         self.options = CloudOptions.load(production.root)
         video = spec.validate_cloud(self.options)
         self.route = spec.route(self.options)
+        self.samples = {}
+        self._voices = {}
+        self._upload_lock = Lock()
         if transport is None:
             from .cloud_auth import create_client
             from .cloud_preflight import require_scope
-            require_scope(production.root, production.settings, project, production.cloud_scope,
+            confirmed = require_scope(production.root, production.settings, project, production.cloud_scope,
                           probe=True, options=self.options, accept_unverified=production.accept_unverified)
+            self.samples = confirmed.get("voice_samples", {})
             self.client = create_client(production.settings, spec, self.options)
         else:
+            if spec.native:
+                from .cloud_preflight import saved_project
+                self.samples = saved_project(production.root, project).voice_samples or {}
             self.client = BailianClient(spec, self.options, transport=transport)
         self.audio_source = audio_source
         self.p = production
@@ -193,6 +219,8 @@ class CloudGeneration:
 
     def precheck(self, plan, *, static_only, no_voice):
         if not static_only:
+            if self.spec.native:
+                native_voice.validate_samples(self.p.root, plan, self.samples)
             check_shots(plan, self.spec, self.options, supports_last_frame=self.client.supports_last_frame,
                         no_voice=no_voice, audio_source=self.audio_source)
 
@@ -238,6 +266,14 @@ class CloudGeneration:
                 return old
         return payload
 
+    def voice_url(self, sha):
+        with self._upload_lock:
+            self.check_stop()
+            if sha not in self._voices:
+                data = native_voice.read_sample(self.p.root, self.project, sha)
+                self._voices[sha] = self.client.upload_voice(data, self.check_stop)
+            return self._voices[sha]
+
     def video(self, plan, shot, revision, duration, items, dialogue, deps, assessments):
         # The approved frames encode the looks. Preserve the scripted action and
         # actual line timing without issuing a separate prompt-rewriter request.
@@ -256,7 +292,14 @@ class CloudGeneration:
                    "seed": (shot.seed + shot.video_generation) % (2**31)}
         if self.spec.audio_mode == "driving":
             payload["audio_sha256"] = file_hash(Path(dialogue[0]["audio_path"]))
-        payload = self.video_binding(revision, legacy_video_prompt(plan, shot, lines), payload)
+        if self.spec.native:
+            ids = dict.fromkeys(line["speaker_id"] for line in lines)
+            payload.update(native_audio="keep", video_prompt_version=3,
+                           voice_references=[dict(character_id=cid, sha256=self.samples[cid]) for cid in ids])
+            if lines:
+                frames[0]["label"] = "reference_image"
+        else:
+            payload = self.video_binding(revision, legacy_video_prompt(plan, shot, lines), payload)
         jid = self.p.ensure(plan.project_id, revision, "video", shot.shot_id, payload, deps)
         for dep in deps:
             attach(self.p.store, jid, dep, assessments.get(dep))
@@ -264,6 +307,9 @@ class CloudGeneration:
         def generate(directory, jid=jid, *, candidate_payload=None):
             current = candidate_payload or payload
             audio = {}
+            if self.spec.native:
+                audio = dict(aspect=plan.aspect_ratio,
+                             voice_urls=[self.voice_url(r["sha256"]) for r in current["voice_references"]])
             if self.spec.audio_mode == "driving":
                 wav = checked_path({"path": dialogue[0]["audio_path"], "sha256": payload["audio_sha256"]})
                 if wav.stat().st_size > 15 * 1024 * 1024:

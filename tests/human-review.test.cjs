@@ -413,3 +413,39 @@ test('a partially invalid casting batch offers repair and cannot submit the good
   await save.onclick();
   assert.deepEqual(app.calls,[]);
 });
+
+test("locked casting desk exposes native samples for the active speaker only",()=>{
+  const {ctx,state,side}=portraitDesk();
+  const selected=ctx.selectedRow;
+  vm.runInContext(fs.readFileSync(path.join(__dirname,"../manju_agent/web/sections.js"),"utf8"),ctx);
+  ctx.selectedRow=selected;
+  state.project={production_mode:"cloud",audio_mode:"native_locked"};
+  state.current_form=true;
+  state.characters[1].needs_sample=true;
+  ctx.buildCasting();
+  assert.ok(side.querySelectorAll("button").some(b=>b.textContent==="绑定样音"&&!b.disabled));
+  vm.runInContext('sectionCharacter="a"',ctx);
+  ctx.buildCasting();
+  assert.match(side.text(),/无需绑定样音/);
+});
+
+test("native desk shows current script, ASR evidence and shot audio only for a current cut",()=>{
+  const {ctx,state,nodes}=desk([]);
+  const {detailHeading,emptySection}=ctx;
+  vm.runInContext(fs.readFileSync(path.join(__dirname,"../manju_agent/web/sections.js"),"utf8"),ctx);
+  Object.assign(ctx,{detailHeading,emptySection});
+  state.project={production_mode:"cloud",audio_mode:"native_locked"};
+  state.shots=[{index:1,shot_id:"s1",native_audio:"/fixture.wav",lines:[{line_id:"l1"}]}];
+  state.director_current=true;
+  state.director={native_speech:{s1:{status:"speech_partial_mismatch",expected:["不去！"],heard:"去",
+    cues:[{start:1.2,end:2,timing:"asr_aligned"}]}}};
+  ctx.buildVoice();
+  const body=nodes["section-body"];
+  assert.match(body.text(),/台词有差异/);
+  assert.match(body.text(),/1.20–2.00 秒.*不去！/);
+  assert.match(body.text(),/识别结果.*去/);
+  assert.equal(body.querySelectorAll("audio")[0].src,"/fixture.wav");
+  body.replaceChildren();state.director_current=false;ctx.buildVoice();
+  assert.doesNotMatch(body.text(),/识别结果/);
+  assert.equal(body.querySelectorAll("audio").length,0);
+});

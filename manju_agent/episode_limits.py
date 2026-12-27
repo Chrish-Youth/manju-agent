@@ -182,7 +182,7 @@ def possible_reuse(store, settings, plan, needed, simulated, *, cloud=False):
             policy = payload.get("policy", {})
             if policy.get("model") != settings.quality.vision_model or policy.get("host") != settings.aliyun.base_url:
                 continue
-        elif kind == "speech_audit" and payload.get("model") != settings.quality.asr_model:
+        elif kind in {"speech_audit", "subtitle_align"} and payload.get("model") != settings.quality.asr_model:
             continue
         possible.add((kind, target))
     for sid in shots:
@@ -208,10 +208,13 @@ def possible_reuse(store, settings, plan, needed, simulated, *, cloud=False):
 
 
 def resource_estimate(store, settings, plan, needed, snapshot, *, simulated, with_voice, voice_used,
-                      static_only, keyframes_only, cloud=False):
+                      static_only, keyframes_only, cloud=False, native=False):
     """Forecast the clean path. Reservations, never this estimate, admit real calls."""
     pending, reused, recovering, unknown = voice_demand(store, settings, plan, simulated) if with_voice else ({}, {}, [], [])
     durations = {} if keyframes_only else timeline(plan, settings, reused, static_only=static_only, with_voice=with_voice, cloud=cloud)
+    if native and not keyframes_only:
+        from .native_voice import durations as native_durations
+        durations = native_durations(plan)
     possible = possible_reuse(store, settings, plan, needed, simulated, cloud=cloud)
     missing = needed - possible
     draws = sum(k in {"image", "end_frame", "video", "upscale"} for k, _ in missing)
@@ -235,6 +238,7 @@ def resource_estimate(store, settings, plan, needed, snapshot, *, simulated, wit
     reviews = sum(k == "director_review" for k, _ in missing)
     writing = sum(k in {"video_prompt", "prompt_semantic_review"} for k, _ in missing)
     speech = int(("speech_audit", "film") in missing and settings.quality.asr_max_calls > 0)
+    speech += sum(kind == "subtitle_align" for kind, _ in missing)
     model = reviews + writing + speech + len(pending) + new_looks
     gpu = draws + new_looks
     available = snapshot["remaining"]

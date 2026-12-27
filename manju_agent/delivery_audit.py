@@ -101,10 +101,22 @@ def timelines(plan,timeline,*,no_voice=False):
         original=byid.get(line["line_id"])
         if not original or line["text"]!=original.text:errors.append({"code":"dialogue_text","line_id":line["line_id"]})
         if not 0<=line["start"]<line["end"]<=offset+tol:errors.append({"code":"dialogue_time","line_id":line["line_id"]})
-        if not Path(line["audio_path"]).is_file():errors.append({"code":"dialogue_audio_missing","line_id":line["line_id"]})
+        if line.get("timing") in {"estimated_native","asr_aligned"}:
+            clip = next((c for c in clips if c["shot_id"] == line.get("shot_id")), {})
+            missing = (clip.get("audio_origin") == "static_fallback_audio_missing"
+                       and line["timing"] == "estimated_native" and not clip.get("native_audio"))
+            if missing:
+                warnings.append({"code":"static_fallback_audio_missing","line_id":line["line_id"]})
+            if (not missing and (clip.get("native_policy") != "wan_native" or not Path(clip.get("native_audio") or "").is_file())
+                    or line["line_id"] not in next((s.dialogue_ids for s in plan.shots if s.shot_id == clip.get("shot_id")), [])
+                    or line["start"] < clip["start"] or line["end"] > clip["start"] + clip["duration"] + tol):
+                errors.append({"code":"native_dialogue_missing","line_id":line["line_id"]})
+        elif not Path(line["audio_path"]).is_file():errors.append({"code":"dialogue_audio_missing","line_id":line["line_id"]})
     signatures=[(l.get("audio_path"),round(l["start"],3)) for l in lines]
     if len(signatures)!=len(set(signatures)):errors.append({"code":"duplicate_audio_placement"})
-    if lines and any(c.get("native_audio") for c in clips):warnings.append({"code":"native_joint_audio_and_tts","status":"not_checked","message":"H3音轨为联合混音；可能含人声，内容重复需识别或独立听审"})
+    if any(l.get("timing") == "estimated_native" for l in lines):
+        warnings.append({"code":"native_subtitle_estimated","status":"not_checked","message":"原生对白字幕时间为估算，请试听核对。"})
+    elif any(l.get("audio_path") for l in lines) and any(c.get("native_audio") for c in clips):warnings.append({"code":"native_joint_audio_and_tts","status":"not_checked","message":"H3音轨为联合混音；可能含人声，内容重复需识别或独立听审"})
     return {"status":"passed" if not errors else "failed","errors":errors,"warnings":warnings,"shot_order":actual,"dialogue_counts":dict(counts),"audio_content":"not_checked","lip_sync":"not_checked"}
 
 

@@ -477,6 +477,11 @@ function render() {
   if(!state)return;
   selected=Math.min(selected,Math.max(0,state.shots.length-1));
   let progressText=state.shots.length?`${state.phase} · 画面 ${state.image_count}/${state.shots.length} · 配音 ${state.voice_count}/${state.voice_total}`:state.phase;
+  if(state.project?.audio_mode==="native_locked"&&state.shots.length){
+    const speakers=state.characters.filter(c=>c.needs_sample);
+    progressText=state.phase+" · 画面 "+state.image_count+"/"+state.shots.length+
+      (speakers.length?" · 样音 "+speakers.filter(c=>c.voice_sample).length+"/"+speakers.length:" · 原生环境音");
+  }
   if(state.director_current&&state.director?.result_state==="delivered_with_defects"){
     const count=Object.keys(state.director.shot_warnings||{}).length;
     progressText+=count?` · ${state.shots.length} 镜中 ${count} 镜待复看`:" · 有镜头待复看";
@@ -736,7 +741,10 @@ function renderAuditStatus(body,d){
     submission_unknown:"识别请求结果未知，需先对账",unresolved_prior_review:"上次听审问题仍未解决",
     simulation_provider_not_configured:"模拟环境没有识别回执"};
   const audioStatus=reasons[speech?.reason]||({matched:"识别文本与时间线匹配，尚未独立听审",needs_review:"发现待听审内容"})[speech?.status]||"未检查";
-  group.append(el("p",`音频内容 · ${audioStatus}。口型同步未检查。`,speech?.status==="needs_review"?"notice":"muted"));
+  if(d.native_speech){
+    const checks=Object.values(d.native_speech),matched=checks.filter(x=>x.status==="matched").length;
+    group.append(el("p",`对白镜头共 ${checks.length} 镜，识别与原文一致 ${matched} 镜。请在配音页核对，口型同步未检查。`,"muted"));
+  }else group.append(el("p",`音频内容 · ${audioStatus}。口型同步未检查。`,speech?.status==="needs_review"?"notice":"muted"));
   if(d.validation_budget){const b=d.validation_budget;group.append(el("h4","本轮隔离验收预算"),el("p",`云端尝试 ${b.cloud_request_attempts}/${b.limits.cloud_calls} · 图片 ${b.reserved.image_tasks}/${b.limits.image_tasks} · 视频 ${b.reserved.video_tasks}/${b.limits.video_tasks} · 放大 ${b.reserved.upscale_tasks}/${b.limits.upscale_tasks}`),el("p",`GPU占用 ${Math.ceil(b.reserved.gpu_seconds)}/${b.limits.gpu_seconds}秒；包含失败与未知提交，重启不清零。`,"muted"));}
   body.append(group);
 }

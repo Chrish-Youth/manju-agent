@@ -214,6 +214,11 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
         <p>原版按所选清晰度导出，成片页可放大。</p>
         <label for="story-video-model">视频模型</label>
         <select id="story-video-model" aria-describedby="model-help"></select>
+        <label id="story-audio-label" for="story-audio-mode" hidden>声音模式</label>
+        <select id="story-audio-mode" hidden>
+          <option value="separate">独立配音 · 严格首帧</option>
+          <option value="native_locked">原生有声 · 角色样音参考</option>
+        </select>
         <p id="model-help"></p>
         <p id="image-model"></p>
         <p id="generation-error" role="status" hidden></p>

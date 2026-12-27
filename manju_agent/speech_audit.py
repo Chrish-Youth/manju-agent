@@ -90,7 +90,8 @@ def local_alignment(p, job_id, marker):
 
 
 def recognition_attempts(p,project):
-    count=0
+    with p.store.lock:
+        count=p.store.db.execute("SELECT COALESCE(SUM(attempts),0) FROM jobs WHERE project_id=? AND kind='subtitle_align'", (project,)).fetchone()[0]
     for row in recognition_jobs(p,project):
         for attempt in range(1,row["attempts"]+1):
             marker=p.root/"projects"/project/"assets"/row["job_id"]/f"attempt-{attempt}"/"request.json"

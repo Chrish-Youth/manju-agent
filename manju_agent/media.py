@@ -130,7 +130,7 @@ class Media:
         self.run(["-v","error","-i",str(source),"-an","-vf","fps=24,scale=512:-2","-c:v","libwebp_anim","-lossless","0","-q:v","80","-loop","0",str(target)])
         return target
 
-    def make_clip(self, source: Path, target: Path, duration: float, is_video: bool, camera: str, native_audio="mute", *, crop_position=None):
+    def make_clip(self, source: Path, target: Path, duration: float, is_video: bool, camera: str, native_audio="mute", *, crop_position=None, audio_source_path=None):
         s = self.settings
         frames = max(1, math.ceil(duration * s.fps - 1e-8))
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -160,9 +160,12 @@ class Media:
         if abs(info["duration"] - frames / s.fps) > 2 / s.fps:
             raise AgentError("规范化视频时长异常")
         result={"path": str(target.resolve()), "duration": frames / s.fps, "files": [artifact(target)]}
-        if is_video and native_audio!="mute" and self.has_audio(source):
+        audio_source = audio_source_path or (source if is_video else None)
+        if audio_source and native_audio!="mute" and self.has_audio(audio_source):
+            if audio_source_path:
+                result["audio_origin"] = "fallback_video_native"
             native=target.parent/"native.wav"
-            self.run(["-v","error","-i",str(source),"-map","0:a:0","-vn","-af",f"apad,atrim=duration={frames/s.fps}","-ar",str(s.audio_sample_rate),"-ac","2","-c:a","pcm_s16le",str(native)])
+            self.run(["-v","error","-i",str(audio_source),"-map","0:a:0","-vn","-af",f"apad,atrim=duration={frames/s.fps}","-ar",str(s.audio_sample_rate),"-ac","2","-c:a","pcm_s16le",str(native)])
             result.update(native_audio=str(native.resolve()),native_policy=native_audio)
             result["files"].append(artifact(native))
         return result
@@ -183,7 +186,8 @@ class Media:
         audio = destination / "dialogue.wav"
         args = ["-v", "error", "-f", "lavfi", "-t", str(total), "-i", f"anullsrc=r={s.audio_sample_rate}:cl=mono"]
         filters, names = [], ["[0:a]"]
-        for index, line in enumerate(dialogues, 1):
+        external = [line for line in dialogues if line.get("timing") not in {"estimated_native","asr_aligned"}]
+        for index, line in enumerate(external, 1):
             args.extend(["-i", line["audio_path"]])
             delay = round(line["start"] * 1000)
             filters.append(f"[{index}:a]adelay={delay}:all=1[a{index}]")
@@ -194,7 +198,7 @@ class Media:
         buses={"dialogue":str(audio.resolve()),"ambience":[],"music":[]}
         for clip in clips:
             if clip.get("native_audio"):
-                buses["ambience"].append({"path":clip["native_audio"],"start":clip["start"],"gain":s.native_audio_gain,"duck":clip.get("native_policy")=="duck","loop":False})
+                buses["ambience"].append({"path":clip["native_audio"],"start":clip["start"],"gain":1.0 if clip.get("native_policy") == "wan_native" else s.native_audio_gain,"duck":clip.get("native_policy")=="duck","loop":False})
         for track in tracks:
             bus="music" if track["purpose"]=="music" else "ambience"
             buses[bus].append({"path":track["path"],"start":0,"gain":getattr(s,bus+"_gain"),"duck":True,"loop":True})
@@ -239,7 +243,7 @@ class Media:
         write_json(text_manifest,{"version":"subtitle-composition-v1","source":"dialogue_timeline","dialogue":[{"line_id":line.get("line_id"),"text":line["text"],"start":line["start"],"end":line["end"],"source_sha256":digest(line)} for line in dialogues],"ass":artifact(ass),"srt":artifact(srt),"font_name":s.font_name,"font_file":artifact(Path(s.font_file)) if s.font_file and Path(s.font_file).is_file() else None,"output":artifact(output),"render":"FFmpeg ass filter, decoded result","text_recognition":"not_performed","watermark_detection":"not_performed"})
         write_json(timeline, {"title": title, "duration": total, "fps": s.fps, "width": s.width, "height": s.height, "preview": preview, "simulated": simulated, "clips": clips, "dialogue": dialogues,"audio_buses":buses,"mix":str(mix.resolve()),"profile":s.export_profile})
         qa = destination / "qa.json"
-        write_json(qa, {"video_decodable": True, "duration": info["duration"], "audio_duration": self.audio_duration(audio), "keyframe_review": quality or {"enabled": False}, "visual_identity_review": "see_keyframe_report" if quality and quality.get("enabled") else "not_performed", "video_motion_review": quality.get("video_review",{"enabled":False}) if quality else {"enabled":False}, "speech_content_review": "not_performed", "lip_sync": "not_performed", "audio_reference":"not_implemented","native_audio":"joint_mix_not_separated_stems", "simulated": simulated, "silent_preview": preview and not any(c.get("native_audio") for c in clips) and not tracks})
+        write_json(qa, {"video_decodable": True, "duration": info["duration"], "audio_duration": self.audio_duration(audio), "keyframe_review": quality or {"enabled": False}, "visual_identity_review": "see_keyframe_report" if quality and quality.get("enabled") else "not_performed", "video_motion_review": quality.get("video_review",{"enabled":False}) if quality else {"enabled":False}, "speech_content_review": "not_performed", "lip_sync": "not_performed", "audio_reference":"native_unverified" if len(external)!=len(dialogues) else "not_implemented","native_audio":"joint_mix_not_separated_stems", "simulated": simulated, "silent_preview": preview and not any(c.get("native_audio") for c in clips) and not tracks})
         if review:
             write_json(qa, {"video_decodable": True, "duration": info["duration"], "review_only": True, "adopted": False, "quality_status":"needs_review", "speech_content_review":"not_performed", "lip_sync":"not_performed", "simulated":simulated})
             write_json(timeline, {"title":title, "duration":total, "clips":clips, "dialogue":dialogues, "review_only":True, "adopted":False})

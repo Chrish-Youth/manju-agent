@@ -19,8 +19,9 @@ def quote(store, settings, plan, *, static_only, reviews=None):
     snapshot = budget.snapshot()
     limits = {**snapshot["limits"], "max_jobs": budget.job_limit(settings)}
     caps = {k: limits[k] for k in ADJUSTABLE}
+    spec = project_generation(store.path.parent.parent, plan.project_id)
     estimate = check_episode_jobs(store, settings, plan, static_only=static_only,
-                                  cloud=project_generation(store.path.parent.parent, plan.project_id).production_mode == "cloud",
+                                  cloud=spec.production_mode == "cloud", native=spec.native,
                                   max_jobs=caps["max_jobs"], funding=snapshot, enforce=False)
     grants = budget.grants()
     progress = store.db.execute("SELECT count(*),max(updated) FROM jobs WHERE project_id=?",

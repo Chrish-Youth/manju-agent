@@ -109,6 +109,7 @@ class DesktopProject:
     # Legacy records were created only on first production, never by saving a draft.
     generation_started: bool = True
     max_repairs_per_shot: int | None = None
+    voice_samples: dict[str, str] | None = None
 
     def __post_init__(self):
         if not PROJECT_ID.fullmatch(self.project_id):
@@ -138,7 +139,10 @@ class DesktopWorkspace:
 
     def save(self, project: DesktopProject):
         project.updated_at = time.time()
-        write_json(self.directory / "projects" / (project.project_id + ".json"), asdict(project))
+        record = asdict(project)
+        if project.voice_samples is None:
+            record.pop("voice_samples")
+        write_json(self.directory / "projects" / (project.project_id + ".json"), record)
 
     def load(self, project_id: str) -> DesktopProject | None:
         if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
@@ -406,7 +410,11 @@ class DesktopWorker:
                 project.production_strategy=plan.production_strategy
                 project.last_error = ""
                 published = self.publish()
-                if self.cloud_scope:
+                if Generation.read(project).native and plan.dialogue:
+                    # New speakers require local samples and a fresh upload confirmation.
+                    self.action = "plan"
+                    project.voice_samples = None
+                elif self.cloud_scope:
                     from .cloud_preflight import next_plan_scope
                     if not published:
                         raise AgentError("项目已有新版本，停止后续云端派发。")
@@ -420,6 +428,8 @@ class DesktopWorker:
                 return
             if self.action == "plan":
                 project.stage = "角色定妆待确认" if plan.character_lock_enabled else "分镜就绪"
+                if Generation.read(project).native and plan.dialogue:
+                    project.stage = "分镜就绪 · 请在角色页绑定样音"
                 self.publish()
                 self.emit("complete", {"plan_only": True, "character_confirmation": plan.character_lock_enabled})
                 return

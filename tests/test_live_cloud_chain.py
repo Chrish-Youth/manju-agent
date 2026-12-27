@@ -117,6 +117,184 @@ class LiveCloudChainTests(unittest.TestCase):
         self.assertFalse(self.app.thread.is_alive())
         self.assertFalse(self.app.busy)
 
+    def test_native_voice_planning_binding_and_audible_export(self):
+        self.native_film(False)
+
+    def test_native_alignment_static_reuse_and_hd(self):
+        self.native_film(True)
+
+    def test_no_audible_donor_and_asr_timeout_still_delivers_with_warnings(self):
+        self.native_film(True, silent=True)
+
+    def native_film(self, align, silent=False):
+        import base64
+        from manju_agent.util import digest
+        from manju_agent.generation import Generation
+        from manju_agent.cloud_preflight import require_scope
+        from manju_agent.native_voice import sample_path
+        e = self.episode
+        project = self.app.project
+        project.audio_mode = "native_locked"
+        fields = Generation.read(project).model_dump()
+        project.fingerprint = digest([project.name, Path(project.story_file).read_text(encoding="utf8").strip(),
+                                      project.seconds, project.aspect, fields])
+        self.app.form.update(fields)
+        self.app.workspace.save(project)
+        e.settings.aliyun.voices = {}
+        e.settings.aliyun.tts_model = ""
+        if align:
+            e.settings.quality.asr_model = "offline-recognition"
+            e.settings.quality.asr_max_calls = 2
+            original = e.review
+            def review(context, frames, refs):
+                result = original(context, frames, refs)
+                if context["stage"] == "video" and context["requirements"]["shot_id"] == "s1":
+                    result.update(unexpected_overlay=True, decision="pass",
+                        issues=[dict(code="unclear", evidence="底部出现字幕‘错误对白’", noncritical=True)])
+                return result
+            e.review = review
+        write_json(self.root / "config.json", e.settings.model_dump())
+        self.make(self.check())
+        plan = self.app._plan()
+        self.assertIsNotNone(plan, self.app.error)
+        self.assertFalse(e.videos)
+        self.assertFalse(self.tts.called)
+        self.assertNotIn("cosyvoice-v1", self.permissions)
+        self.assertFalse(self.app.command("cloud-check", {"project_id":self.pid})["ok"])
+        def bind(cid, hz):
+            wav = self.root / "tone.wav"
+            e.media.run(["-f","lavfi","-i",f"sine=frequency={hz}:duration=3",wav])
+            self.app.command("bind-voice",dict(character_id=cid,project_id=self.pid,
+                              content=base64.b64encode(wav.read_bytes()).decode()))
+        for cid in {line.speaker_id for line in plan.dialogue}:
+            bind(cid, 330)
+        old = self.check()
+        bind(plan.dialogue[0].speaker_id, 440)
+        with self.assertRaises(AgentError):
+            require_scope(self.root,e.settings,self.pid,old)
+        self.app = Workbench(self.root, worker_factory=partial(DesktopWorker, invoke=self.invoke))
+        project = self.app.project
+        self.assertTrue(all(c.get("voice_sample") for c in self.app.snapshot()["characters"] if c["needs_sample"]))
+        scope = self.check()
+        self.assertNotEqual(old, scope)
+        calls = []
+        def dispatch(transport, req):
+            if req.url.path == "/api/v1/uploads":
+                self.assertEqual(req.url.params["model"],"wan3.0-video")
+                return httpx.Response(200,json={"data":dict(upload_host="https://test.oss-cn-beijing.aliyuncs.com",
+                    upload_dir="test/private-path",policy="mockPolicy",signature="temporarySignature",
+                    oss_access_key_id="temporary-id",x_oss_object_acl="private",x_oss_forbid_overwrite="true")})
+            if req.url.host.startswith("test.oss-"):
+                self.assertNotIn("authorization",req.headers)
+                self.assertIn(b"RIFF",req.read())
+                return httpx.Response(200)
+            if req.url.path.endswith("video-synthesis"):
+                self.assertEqual(req.headers["X-DashScope-OssResourceResolve"],"enable")
+                calls.append(json.loads(req.read()))
+            if req.url.path.endswith(".mp4"):
+                path = self.root / (Path(req.url.path).stem + "-native.mp4")
+                e.media.run(["-f","lavfi","-i","color=c=steelblue:s=480x854:r=30:d=4",
+                             "-f","lavfi","-i","anullsrc=d=4" if silent else "sine=frequency=550:duration=4","-c:v","libx264","-c:a","aac",path])
+                return httpx.Response(200,content=path.read_bytes(),headers={"Content-Type":"video/mp4"})
+            return self.respond(req)
+        receipts = iter([plan.dialogue[0].text, plan.dialogue[1].text+"多"])
+        def recognize(client, model, path):
+            self.assertEqual(path.stat().st_size, 4*16000*2)
+            if silent:
+                raise TimeoutError()
+            return {"sentences":[dict(text=next(receipts),begin_time=1200,end_time=2800)]}
+        asr = self.enterContext(patch("manju_agent.speech_audit.recognize",side_effect=recognize))
+        with patch.object(httpx.HTTPTransport,"handle_request",new=dispatch):
+            self.make(scope)
+        self.assertTrue(project.output_path, (self.app.error,self.app.phase))
+        self.assertFalse(self.tts.called)
+        self.assertEqual(len(calls),3 if align else 2)
+        for body in calls:
+            self.assertEqual([m["type"] for m in body["input"]["media"]],["reference_image","reference_audio"])
+            self.assertTrue(body["parameters"]["audio"])
+            self.assertEqual(body["parameters"]["ratio"],project.aspect)
+            self.assertEqual(body["parameters"]["duration"],4)
+            self.assertIn("音色参考音频1",body["input"]["prompt"])
+        self.assertTrue(all(any(line.text in b["input"]["prompt"] for b in calls) for line in plan.dialogue))
+        with closing(Store(self.root/"data/state.db")) as store:
+            jobs=store.listing(self.pid)
+            self.assertFalse(any(j["kind"]=="tts" for j in jobs))
+            self.assertNotRegex(str(jobs),r"oss://|temporarySignature|test/private-path")
+        if silent:
+            state = self.app.snapshot()
+            self.assertTrue(state["output"])
+            self.assertEqual(state["director"]["result_state"],"delivered_with_defects")
+            self.assertEqual(asr.call_count,1)
+            reports = state["director"]["native_speech"]
+            self.assertEqual(reports["s1"]["reason"],"static_fallback_audio_missing")
+            self.assertEqual(reports["s2"]["reason"],"recognition_failed")
+            self.assertTrue(all(r["cues"][0]["timing"] == "estimated_native" for r in reports.values()))
+            return
+        result=e.media.run(["-i",project.output_path,"-af","volumedetect","-f","null","-"])
+        import re
+        self.assertGreater(float(re.search(r"max_volume: ([-.0-9]+) dB",result.stderr)[1]), -35)
+        timeline = json.loads((Path(project.output_path).parent/"timeline.json").read_text(encoding="utf8"))
+        self.assertTrue(all(c["native_policy"] == "wan_native" for c in timeline["clips"]))
+        self.assertEqual(asr.call_count, 2 if align else 0)
+        self.assertEqual([d["timing"] for d in timeline["dialogue"]], ["asr_aligned" if align else "estimated_native"]*2)
+        if align:
+            state = self.app.snapshot()
+            self.assertEqual(state["director"]["fallback_shots"], ["s1"])
+            self.assertEqual(timeline["clips"][0]["audio_origin"],"fallback_video_native")
+            self.assertTrue(state["shots"][0]["native_audio"])
+            self.assertEqual([d["start"] for d in timeline["dialogue"]],[1.2,5.2])
+            self.assertEqual([d["text"] for d in timeline["dialogue"]],[l.text for l in plan.dialogue])
+            self.assertEqual(state["director"]["native_speech"]["s2"]["status"],"speech_partial_mismatch")
+            self.check_native_hd(state, timeline)
+            self.assertEqual(asr.call_count,2)
+        self.assertEqual(self.app.snapshot()["cost_estimate"]["seconds"],8)
+        sha=project.voice_samples[plan.dialogue[0].speaker_id]
+        sample_path(self.root,self.pid,sha).write_bytes(b"changed")
+        self.assertFalse(self.app.command("cloud-check", {"project_id":self.pid})["ok"])
+
+    def check_native_hd(self, state, timeline):
+        import shutil
+        from manju_agent.comfy import ComfyClient
+        from manju_agent.media import artifact
+        from manju_agent.util import read_json
+        e = self.episode
+        clips = {Path(c["path"]) for c in timeline["clips"]}
+        folder = self.root / "workflows"
+        folder.mkdir()
+        for name in ("seedvr2-upscale.json", "seedvr2-upscale.api.json"):
+            shutil.copyfile(Path(__file__).resolve().parents[1] / "workflows" / name, folder / name)
+        graph = read_json(folder / "seedvr2-upscale.api.json")
+        models = Path(e.settings.comfyui.models_path)
+        self.assertTrue(models.resolve().is_relative_to(self.root.resolve()))
+        models.mkdir(exist_ok=True)
+        for node in graph.values():
+            for value in node["inputs"].values():
+                if isinstance(value, str) and value.endswith(".safetensors"):
+                    (models / Path(value).name).write_bytes(b"offline")
+        supplied = []
+
+        def render(jid, workflow, values, directory, *, source_video):
+            supplied.append(source_video)
+            self.assertIn(source_video, clips)
+            self.assertEqual(values["multiplier"], 2)
+            target = directory / "local.mp4"
+            e.media.run(["-v", "error", "-i", source_video, "-vf", "scale=2*iw:2*ih", "-an",
+                         "-c:v", "libx264", "-preset", "ultrafast", target])
+            return {"path": str(target), "files": [artifact(target)]}
+
+        routes = {"/object_info": {node["class_type"]: {"input": {}} for node in graph.values()},
+                  "/system_stats": {"system": {}, "devices": []}}
+        with patch.object(ComfyClient, "json", side_effect=routes.__getitem__), patch.object(ComfyClient, "run", side_effect=render):
+            self.app.command("enhance", {"project_id": self.pid, "output": state["output"]})
+            self.app.thread.join(120)
+            self.assertFalse(self.app.busy or self.app.error, self.app.error)
+        hd = self.app.snapshot()["director"]["hd"]
+        result = read_json(Path(hd["path"]).parent / "timeline.json")
+        self.assertEqual(result["dialogue"], timeline["dialogue"])
+        self.assertEqual([c["native_audio"] for c in result["clips"]],[c["native_audio"] for c in timeline["clips"]])
+        self.assertTrue(all(not e.media.has_audio(path) for path in supplied))
+        self.assertTrue(e.media.has_audio(hd["path"]))
+
     def test_workbench_checks_permissions_then_cli_makes_real_branch_film(self):
         e = self.episode
         scope = self.check()

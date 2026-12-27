@@ -44,6 +44,14 @@ function selectableVideo(options,model,resolution){
   return supportsResolution(model,resolution)&&(!state.cloud_available||!liveBlocker(model)&&priced(options,model,resolution));
 }
 
+function supportsNative(model){
+  return model?.id==="wan3.0-video"&&model.api==="wan-video-3.0"&&model.audio_mode==="separate";
+}
+
+function matchesAudio(model,f){
+  return model.audio_mode===f.audio_mode||(supportsNative(model)&&f.audio_mode==="native_locked");
+}
+
 function changeGeneration(target){
   const options=state.cloud_options||{};
   if(target.id==="story-cloud"&&!cloudDraft){
@@ -57,6 +65,8 @@ function changeGeneration(target){
       cloudDraft.video_model="";
       cloudDraft.audio_mode="";
     }
+  }else if(target.id==="story-audio-mode"){
+    cloudDraft.audio_mode=target.value;
   }else if(target.id==="story-video-model"){
     cloudDraft.video_model=target.value;
     cloudDraft.audio_mode=videoModel(options,target.value)?.audio_mode||"";
@@ -146,7 +156,7 @@ function cloudBlocker(f){
   if(f.hd)return "请先保存原版制作规格。原版交付后可手动放大。";
   const options=state.cloud_options||{}, model=videoModel(options,f.video_model);
   if(!supportsResolution(model,f.video_resolution))return "请选择支持当前清晰度的视频模型。";
-  if(options.image_model!==f.image_model||model.audio_mode!==f.audio_mode)return "模型配置已改变，请核对制作规格。";
+  if(options.image_model!==f.image_model||!matchesAudio(model,f))return "模型配置已改变，请核对制作规格。";
   const blocker=liveBlocker(model);
   if(blocker)return blocker;
   if(!priced(options,model,f.video_resolution))
@@ -304,12 +314,13 @@ function confirmCloud(action,result,body={}){
   const video=videoModel(state.cloud_options||{},state.form.video_model);
   const models=result.models.map(id=>video?.label&&video.id===id&&video.label!==id?video.label+"（"+id+"）":id);
   $("cloud-summary").replaceChildren(
-    el("strong",state.form.name+" · "+state.form.video_resolution+(state.form.audio_mode==="driving"?" · 驱动音频":" · 独立配音")),
+    el("strong",state.form.name+" · "+state.form.video_resolution+(state.form.audio_mode==="native_locked"?" · 原生有声":state.form.audio_mode==="driving"?" · 驱动音频":" · 独立配音")),
     el("p",models.join(" · "),"muted"),line,
     ...(quoted?[el("p","仅估算本镜一次视频申请，图片、配音和返工另计。整集参考 "+yuan(e.total)+"。","cloud-estimate-note")]:
       retake?[el("p","以上为整集参考金额。本次重做的新增费用尚未估算。","cloud-scope-note cost-unknown")]:[]),
-    el("p",e.planned?(quoted?"":plannedSummary(e))+plannedBasis:
+    el("p",e.planned?(quoted?"":plannedSummary(e))+(state.form.audio_mode==="native_locked"?"对白按语速和停顿估算，无逐句配音。":plannedBasis):
       `按目标 ${e.seconds} 秒估算，图片张数和视频实际申请秒数待分镜确定。`,"cloud-estimate-note"),
+    ...(state.form.audio_mode==="native_locked"&&!e.planned?[el("p","先生成分镜。有台词时会停下，绑定角色样音并重新确认后再生成视频。","cloud-scope-note")]:[]),
     uploadScope(result.uploads),
     cloudDetail("自动返工",`每镜关键帧、尾帧和视频共用 ${result.max_repairs_per_shot} 次自动返工，续跑不重置。定妆另计。`),
     el("p","本次操作可能产生费用。整集粗估未计编剧、配音、审核、额外候选与返工。实付以百炼账单为准。","cost-unknown")
@@ -389,9 +400,16 @@ function renderGeneration(f){
   const model=videoModel(options,f.video_model), compatible=supportsResolution(model,f.video_resolution);
   const selected=selectableVideo(options,model,f.video_resolution);
   videoMenu(options,f,selected);
-  $("model-help").textContent=selected?model.help||"":"";
+  const audio=$("story-audio-mode");
+  if(audio){
+    audio.hidden=$("story-audio-label").hidden=!selected||!supportsNative(model);
+    audio.disabled=busy||locked;
+    audio.value=f.audio_mode;
+  }
+  $("model-help").textContent=f.audio_mode==="native_locked"?
+    "先生成分镜，在角色页绑定样音后再继续。对白采用参考图，构图可能变化。原生音轨随视频生成，开启语音识别可对齐字幕，未开启时估算时间。":selected?model.help||"":"";
   $("model-help").hidden=!$("model-help").textContent;
-  const changed=!!options.image_model&&(options.image_model!==f.image_model||(compatible&&model.audio_mode!==f.audio_mode));
+  const changed=!!options.image_model&&(options.image_model!==f.image_model||(compatible&&!matchesAudio(model,f)));
   const current=Object.keys(f).every(key=>f[key]===state.form[key]);
   const issue=!options.image_model?"云端模型配置不可用，请检查 cloud_models.json。":
     f.video_model&&!compatible?"所选模型不支持当前清晰度。":
@@ -417,7 +435,7 @@ function renderGeneration(f){
       const rules=el("details",undefined,"estimate-rules");
       rules.open=!!estimate.querySelector?.("details")?.open;
       rules.append(el("summary","估算说明 · 返工等费用另计"));
-      if(planned)rules.append(el("p",plannedBasis));
+      if(planned)rules.append(el("p",f.audio_mode==="native_locked"?"原生对白按语速和停顿逐镜估算，字幕优先采用已开启的语音识别时间。":plannedBasis));
       rules.append(el("p","更换模型、画质或音频后请核对单价。未计额外候选、返工、编剧、配音与审核，实付以百炼账单为准。"));
       rows.push(rules);
     }

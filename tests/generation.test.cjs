@@ -140,3 +140,24 @@ test("invoice shows returned costs independently of current rates and distinguis
   assert.match(area.text(),/本次未调用云端图像或视频模型/);
   assert.doesNotMatch(area.text(),/¥/);
 });
+
+test("native voice is opt-in on Wan 3.0 and persists across a compatible resolution change",()=>{
+  const {ctx,$,options,change,form}=fixture();
+  options.video_model="wan3.0-video";
+  Object.assign(options.video_models[0],{id:options.video_model,api:"wan-video-3.0"});
+  change("story-cloud");
+  assert.equal(form().audio_mode,"separate");
+  assert.equal($("story-audio-mode").hidden,false);
+  change("story-audio-mode","native_locked");
+  assert.equal(form().audio_mode,"native_locked");
+  assert.equal($("save-project").disabled,false);
+  change("resolution","1080P");
+  assert.equal(form().audio_mode,"native_locked");
+  ctx.loadGeneration(form());
+  assert.equal(form().audio_mode,"native_locked");
+  change("story-video-model","video-b");
+  assert.equal($("story-audio-mode").hidden,true);
+  assert.equal(form().audio_mode,"driving");
+  change("story-local");
+  assert.equal(form().audio_mode,"");
+});

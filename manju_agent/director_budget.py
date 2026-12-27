@@ -10,7 +10,7 @@ from .episode_limits import resource_estimate, enforce_resources
 
 def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_only=False,
                        no_voice=False, simulated=False, funding=None, voice_used=0, max_jobs=None,
-                       enforce=True, cloud=False):
+                       enforce=True, cloud=False, native=False):
     """Estimate this revision's base job slots, not paid calls or review outcomes.
 
     A retry of an existing job doesn't need a second slot. A changed input
@@ -19,16 +19,20 @@ def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_on
     """
     revision = digest(plan.model_dump())[:20]
     needed = set()
+    align_left = settings.quality.asr_max_calls if native and settings.quality.asr_model and not simulated else 0
     for shot in plan.shots:
         sid = shot.shot_id
         needed.update({("image",sid), ("director_review",sid+"_image")})
         if keyframes_only:
             continue
         needed.add(("clip",sid))
-        if not no_voice:
+        if not no_voice and not native:
             needed.update(("tts",line) for line in shot.dialogue_ids)
         if static_only or shot.workflow_kind=="text_to_image":
             continue
+        if shot.dialogue_ids and align_left:
+            needed.add(("subtitle_align",sid))
+            align_left -= 1
         if not cloud:
             needed.add(("video_prompt",sid))
         needed.update({("video",sid), ("director_review",sid+"_video")})
@@ -77,7 +81,7 @@ def check_episode_jobs(store, settings, plan, *, static_only=False, keyframes_on
                 "estimated_jobs":total, "max_jobs":limit, "shortfall":max(0,total-limit)}
     if funding is not None:
         estimate.update(resource_estimate(store, settings, plan, needed - possible, funding,
-                        simulated=simulated, with_voice=not (no_voice or keyframes_only), voice_used=voice_used,
+                        simulated=simulated, native=native, with_voice=not (no_voice or keyframes_only or native), voice_used=voice_used,
                         static_only=static_only, keyframes_only=keyframes_only, cloud=cloud))
     if enforce and missing and total>limit:
         fail("director_job_budget",

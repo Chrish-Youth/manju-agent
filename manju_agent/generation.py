@@ -74,11 +74,18 @@ class Generation(BaseModel):
             raise AgentError("本地项目不能使用云端生成规格。")
         return spec
 
+    @property
+    def native(self):
+        return self.production_mode == "cloud" and self.audio_mode == "native_locked"
+
     def validate_cloud(self, options):
         if self.image_model != options.image_model:
             raise AgentError("项目图片模型与当前配置不符，请恢复配置或复制剧本新建。")
         video = options.video(self.video_model, self.video_resolution)
-        if self.audio_mode != video.audio_mode:
+        if self.native:
+            if (video.id, video.api, video.audio_mode) != ("wan3.0-video", "wan-video-3.0", "separate"):
+                raise AgentError("原生有声仅支持万相 3.0 标准版。")
+        elif self.audio_mode != video.audio_mode:
             raise AgentError("项目音频模式与视频模型不符，请核对原规格。")
         return video
 

@@ -202,7 +202,7 @@ def review_inputs(d,p,plan,shot,jid,stage,*,supplement=0,refs_override=None,cont
         writer = job["payload"].get("prompt_job")
         source = p.store.get(writer)["payload"].get("context",{}) if writer else job["payload"].get("performance",{})
         view = shot
-        if job["payload"].get("provider") == "aliyun" and job["payload"].get("video_prompt_version") == 2:
+        if job["payload"].get("provider") == "aliyun" and job["payload"].get("video_prompt_version") in (2, 3):
             from .cloud_generation import solo_video, video_view
             view = video_view(plan, shot)
             context["solo_video"] = solo_video(plan, shot)

@@ -341,6 +341,8 @@ def render(root, settings, args, plan=None):
         shot.seed = (shot.seed + 1) % (2**63 - 1)
         plan.source_revision += 1
     elif args.command == "regenerate-line":
+        if project and Generation.read(project).native:
+            raise AgentError("原生对白随视频生成，请重做对应视频。")
         line = next((line for line in plan.dialogue if line.line_id == args.line), None)
         if not line:
             raise AgentError("台词 ID 不存在")

@@ -402,6 +402,8 @@ class Director:
             cid=p.ensure(plan.project_id,self.report["snapshot_hash"][:20],"video_candidate",shot.shot_id,cp,deps)
             for dep in deps:attach(p.store,cid,dep)
             await self.execute_candidate(p,shot,"video",checked,cid,lambda directory:handler(directory,cid,candidate_payload=cp))
+            if p.cloud and p.cloud.spec.native:
+                p.native_donors[shot.shot_id].append(cid)
             return cid
         return await self.check_stage(p,plan,shot,jid,"video",generate=repair)
 
@@ -823,7 +825,7 @@ class Director:
             self.production_settings = project_settings(self.root, plan.project_id, self.production_settings)
             if self.p.simulated and not (self.decide_provider and self.review_provider):
                 raise AgentError("云端离线验收需要注入导演和审核回执。")
-            if self.p.simulated and not (no_voice or keyframes_only) and plan.dialogue and not self.p.tts_provider:
+            if self.p.simulated and not (no_voice or keyframes_only) and plan.dialogue and not self.p.tts_provider and not self.p.cloud.spec.native:
                 raise AgentError("云端离线验收需要注入配音回执。")
         self.voice_usage=VoiceUsage()
         return await self._run(plan,no_voice=no_voice,static_only=static_only,
@@ -852,7 +854,7 @@ class Director:
             self.report.update(generation_spec=self.p.cloud.spec.model_dump(), cloud_repair_blocks=[],
                                cloud_simulated=self.p.cloud.client.simulated,
                                cloud_run_id=self.p.cloud.jobs.run_id)
-        for field in ("delivery","delivery_job","job_estimate","delivery_audit","speech_audit","hd","hd_job","edit_timing",
+        for field in ("delivery","delivery_job","job_estimate","delivery_audit","speech_audit","native_speech","hd","hd_job","edit_timing",
                       "review_coverage","shot_progress","enhanced_shots","prompt_warnings","hd_warnings","shot_warnings","shot_results","stage_results","repair_batch","remaining_problems"):
             self.report.pop(field, None)
         self.report["result_state"]="running"
@@ -871,13 +873,14 @@ class Director:
         self.p.retry_failed=retry_failed
         self.p.retry_unknown=False  # No blanket resend of unaccounted requests.
         self.install(self.p);self.save_snapshot();self.stop_check()
+        native = bool(self.p.cloud and self.p.cloud.spec.native)
         def check_capacity():
             try:
                 self.report["job_estimate"]=self.budget.check_episode(
                     self.production_settings,self.plan,static_only=static_only,
                     voice_used=self.voice_usage.used,
                     keyframes_only=keyframes_only,no_voice=no_voice,simulated=self.p.simulated,
-                    cloud=bool(self.p.cloud))
+                    cloud=bool(self.p.cloud), native=native)
                 self.shot_seconds=dict(self.report["job_estimate"]["shot_seconds"])
                 for shot in self.plan.shots:
                     checks = repair_focus.manual_checks(self.store,self.plan.project_id,shot)
@@ -896,7 +899,7 @@ class Director:
                 self.p.cloud.precheck(self.plan, static_only=static_only or keyframes_only, no_voice=no_voice)
             check_capacity()
             if not self.p.simulated:
-                if not no_voice and not keyframes_only and self.plan.dialogue:
+                if not native and not no_voice and not keyframes_only and self.plan.dialogue:
                     self.p.aliyun.ready("tts")
                     for line in self.plan.dialogue:
                         if not self.p.voice(self.plan,line):
@@ -911,7 +914,7 @@ class Director:
                 return ([(s.shot_id,s.workflow_kind,s.video_mode,s.estimated_duration_seconds,tuple(s.dialogue_ids))
                          for s in self.plan.shots],digest([l.model_dump() for l in self.plan.dialogue]))
             admitted=workload()
-            if not no_voice and not keyframes_only and self.plan.dialogue and self.plan.production_strategy!="casting_confirm":
+            if not native and not no_voice and not keyframes_only and self.plan.dialogue and self.plan.production_strategy!="casting_confirm":
                 await self.p.batch([self.casting(),self.p.voice_batch(self.plan,self.report["snapshot_hash"][:20])])
             else:
                 await self.casting()
@@ -970,6 +973,8 @@ class Director:
         check_duration(self.production_settings.limits.max_project_seconds,clips)
         tracks=resolve(self.root,self.store,self.plan.audio_tracks,media_type="audio")
         payload={"snapshot_hash":self.report["snapshot_hash"],"clips":[{"sha256":file_hash(Path(c["path"])),"duration":c["duration"]} for c in clips],"dialogue":dialogue,"media":self.p.settings.media.model_dump(),"tracks":fingerprint(tracks),"policy":POLICY}
+        if self.p.cloud and self.p.cloud.spec.native:
+            payload["native_hashes"] = [file_hash(Path(c["native_audio"])) if c.get("native_audio") else None for c in clips]
         payload.update(edition=edition,preview=no_voice,dependencies=deps)
         jid=self.p.ensure(plan.project_id,self.report["snapshot_hash"][:20],"export","film",payload,deps)
         for dep in deps:attach(self.store,jid,dep)
